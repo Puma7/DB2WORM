@@ -460,134 +460,134 @@ pub async fn run_doctor_with_options(
         }),
     }
 
-    // 2b. Optional external LZLab 0.7.2 (CLI 3) Beta check: contract, SHA-256 pin, codecs, SIMD & self-test
-    if cfg.lzlab.enabled_beta || cfg.lzlab.binary_path.is_some() {
-        match crate::config::resolve_lzlab_archiver_for_restore(cfg) {
-            Ok(Some(lz)) => match lz.run_self_test().await {
-                Ok(report) => {
-                    let has_pin = cfg
-                        .lzlab
-                        .expected_sha256
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty());
-                    let has_unencrypted_lzl_job = cfg.jobs.iter().any(|j| {
-                        j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
-                    });
-                    let mut fatal_errors = Vec::new();
-                    for j in cfg.jobs.iter().filter(|j| {
-                        j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
-                    }) {
-                        if j.compression.lzlab_codec == db2worm_core::LzLabCodec::Lz4
-                            && !report.capabilities.supports_lz4()
-                        {
-                            fatal_errors.push(format!(
-                                "job '{}' requests LZ4, but lzlab binary does not advertise LZ4 methods [0,6,7,8]",
-                                j.name
-                            ));
-                        } else if j.compression.lzlab_codec == db2worm_core::LzLabCodec::ZstdFast1
-                            && !report.capabilities.supports_fast1()
-                        {
-                            fatal_errors.push(format!(
-                                "job '{}' requests Zstd Fast 1, but lzlab binary does not advertise fast1",
-                                j.name
-                            ));
-                        }
-                        if j.compression.lzlab_profile == db2worm_core::LzLabProfile::Adaptive
-                            && !report.capabilities.supports_adaptive()
-                        {
-                            fatal_errors.push(format!(
-                                "job '{}' requests 'adaptive' profile, which requires LZLab 0.7.3+ (found v{})",
-                                j.name, report.capabilities.version
-                            ));
-                        }
-                        if j.compression.lzlab_profile == db2worm_core::LzLabProfile::Hybrid
-                            && !report.capabilities.supports_hybrid()
-                        {
-                            fatal_errors.push(format!(
-                                "job '{}' requests 'hybrid' profile, which requires LZLab 0.7.5+ with LZ4 methods (found v{})",
-                                j.name, report.capabilities.version
-                            ));
-                        }
-                    }
-                    if let Some(req_audit) = cfg.lzlab.audit_threads
-                        && req_audit > report.capabilities.effective_max_audit_threads()
+    // 2b. LZLab: contract, SHA-256 pin, codecs, SIMD & self-test. A server that only restores has
+    // no LZLab job of its own, so the bundled program is checked everywhere it is found.
+    let lzlab_problem = if cfg.uses_lzlab() {
+        CheckStatus::Fail
+    } else {
+        CheckStatus::Warn
+    };
+    match crate::config::resolve_lzlab_archiver(cfg, None, true) {
+        Ok(Some(lz)) => match lz.run_self_test().await {
+            Ok(report) => {
+                let has_pin = cfg
+                    .lzlab
+                    .expected_sha256
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty());
+                let has_unencrypted_lzl_job = cfg.jobs.iter().any(|j| {
+                    j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
+                });
+                let mut fatal_errors = Vec::new();
+                for j in cfg.jobs.iter().filter(|j| {
+                    j.enabled && j.compression.format == crate::jobs::ArchiveFormat::LzLab
+                }) {
+                    if j.compression.lzlab_codec == db2worm_core::LzLabCodec::Lz4
+                        && !report.capabilities.supports_lz4()
                     {
                         fatal_errors.push(format!(
-                            "lzlab.audit_threads={req_audit} exceeds binary max_audit_threads={}",
-                            report.capabilities.effective_max_audit_threads()
+                            "job '{}' requests LZ4, but lzlab binary does not advertise LZ4 methods [0,6,7,8]",
+                            j.name
                         ));
-                    }
-                    if let Some(req_decode) = cfg.lzlab.decode_threads
-                        && req_decode > report.capabilities.effective_max_decode_threads()
+                    } else if j.compression.lzlab_codec == db2worm_core::LzLabCodec::ZstdFast1
+                        && !report.capabilities.supports_fast1()
                     {
                         fatal_errors.push(format!(
-                            "lzlab.decode_threads={req_decode} exceeds binary max_decode_threads={} (requires LZLab 0.7.5+)",
-                            report.capabilities.effective_max_decode_threads()
+                            "job '{}' requests Zstd Fast 1, but lzlab binary does not advertise fast1",
+                            j.name
                         ));
                     }
-                    let mut notes = Vec::new();
-                    if !has_pin {
-                        notes.push("expected_sha256 not pinned yet".to_string());
+                    if j.compression.lzlab_profile == db2worm_core::LzLabProfile::Adaptive
+                        && !report.capabilities.supports_adaptive()
+                    {
+                        fatal_errors.push(format!(
+                            "job '{}' requests 'adaptive' profile, which LZLab does not support in this version (found v{})",
+                            j.name, report.capabilities.version
+                        ));
                     }
-                    if report.capabilities.fallback {
-                        notes.push(
-                            "LZLAB_SIMD/LZLAB_PARITY override fell back to auto-detected CPU kernel"
-                                .to_string(),
-                        );
+                    if j.compression.lzlab_profile == db2worm_core::LzLabProfile::Hybrid
+                        && !report.capabilities.supports_hybrid()
+                    {
+                        fatal_errors.push(format!(
+                            "job '{}' requests 'hybrid' profile, which LZLab does not support in this version (found v{})",
+                            j.name, report.capabilities.version
+                        ));
                     }
-                    if has_unencrypted_lzl_job {
-                        notes.push(
-                            "unencrypted .lzl Beta job active (LZLab 0.7.2–0.7.5 has no built-in encryption)"
-                                .to_string(),
-                        );
-                    }
-                    let status = if !fatal_errors.is_empty() {
-                        CheckStatus::Fail
-                    } else if notes.is_empty() {
-                        CheckStatus::Ok
-                    } else {
-                        CheckStatus::Warn
-                    };
-                    let mut suffix = String::new();
-                    if !fatal_errors.is_empty() {
-                        suffix.push_str(&format!(" — ERROR: {}", fatal_errors.join("; ")));
-                    }
-                    if !notes.is_empty() {
-                        suffix.push_str(&format!(" — WARNING: {}", notes.join("; ")));
-                    }
-                    checks.push(DoctorCheck {
-                        name: "lzlab_beta".to_string(),
-                        status,
-                        detail: format!(
-                            "LZLab v{} (CLI {}) [Beta] verified via self-test ({} ms, codecs: {}, features: {}, SIMD: {}, sha256={}…){suffix}",
-                            report.capabilities.version,
-                            report.capabilities.cli,
-                            report.duration_ms,
-                            report.capabilities.codecs_summary(),
-                            report.capabilities.features_summary(),
-                            report.capabilities.simd_summary(),
-                            report.binary_sha256.chars().take(16).collect::<String>(),
-                        ),
-                    });
                 }
-                Err(err) => checks.push(DoctorCheck {
-                    name: "lzlab_beta".to_string(),
-                    status: CheckStatus::Fail,
-                    detail: format!("LZLab 0.7.2–0.7.5 self-test / contract check failed: {err}"),
-                }),
-            },
-            Ok(None) => checks.push(DoctorCheck {
-                name: "lzlab_beta".to_string(),
-                status: CheckStatus::Warn,
-                detail: "LZLab Beta is configured without a discoverable external `lzlab` binary"
-                    .to_string(),
-            }),
+                if let Some(req_audit) = cfg.lzlab.audit_threads
+                    && req_audit > report.capabilities.effective_max_audit_threads()
+                {
+                    fatal_errors.push(format!(
+                        "lzlab.audit_threads={req_audit} exceeds binary max_audit_threads={}",
+                        report.capabilities.effective_max_audit_threads()
+                    ));
+                }
+                if let Some(req_decode) = cfg.lzlab.decode_threads
+                    && req_decode > report.capabilities.effective_max_decode_threads()
+                {
+                    fatal_errors.push(format!(
+                        "lzlab.decode_threads={req_decode} exceeds binary max_decode_threads={}",
+                        report.capabilities.effective_max_decode_threads()
+                    ));
+                }
+                let mut notes = Vec::new();
+                if !has_pin && !db2worm_archiver::is_bundled_lzlab(&lz.config().binary_path) {
+                    notes.push("expected_sha256 not pinned yet".to_string());
+                }
+                if report.capabilities.fallback {
+                    notes.push(
+                        "LZLAB_SIMD/LZLAB_PARITY override fell back to auto-detected CPU kernel"
+                            .to_string(),
+                    );
+                }
+                if has_unencrypted_lzl_job {
+                    notes.push("a job stores unencrypted .lzl archives".to_string());
+                }
+                let status = if !fatal_errors.is_empty() {
+                    CheckStatus::Fail
+                } else if notes.is_empty() {
+                    CheckStatus::Ok
+                } else {
+                    CheckStatus::Warn
+                };
+                let mut suffix = String::new();
+                if !fatal_errors.is_empty() {
+                    suffix.push_str(&format!(" — ERROR: {}", fatal_errors.join("; ")));
+                }
+                if !notes.is_empty() {
+                    suffix.push_str(&format!(" — WARNING: {}", notes.join("; ")));
+                }
+                checks.push(DoctorCheck {
+                    name: "lzlab".to_string(),
+                    status,
+                    detail: format!(
+                        "LZLab v{} (CLI {}) verified via self-test ({} ms, codecs: {}, features: {}, SIMD: {}, sha256={}…){suffix}",
+                        report.capabilities.version,
+                        report.capabilities.cli,
+                        report.duration_ms,
+                        report.capabilities.codecs_summary(),
+                        report.capabilities.features_summary(),
+                        report.capabilities.simd_summary(),
+                        report.binary_sha256.chars().take(16).collect::<String>(),
+                    ),
+                });
+            }
             Err(err) => checks.push(DoctorCheck {
-                name: "lzlab_beta".to_string(),
-                status: CheckStatus::Fail,
-                detail: err,
+                name: "lzlab".to_string(),
+                status: lzlab_problem,
+                detail: format!("LZLab self-test / contract check failed: {err}"),
             }),
-        }
+        },
+        Ok(None) => checks.push(DoctorCheck {
+            name: "lzlab".to_string(),
+            status: lzlab_problem,
+            detail: crate::config::LZLAB_MISSING.to_string(),
+        }),
+        Err(err) => checks.push(DoctorCheck {
+            name: "lzlab".to_string(),
+            status: lzlab_problem,
+            detail: err,
+        }),
     }
 
     // 3. Network Pre-Flight Gate (TailscaleStrict or OfflineLan) — surfaces warnings & Direct-UDP status (#70)

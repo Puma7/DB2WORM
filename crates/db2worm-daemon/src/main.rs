@@ -131,7 +131,7 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         json: bool,
     },
-    /// Runs opt-in LZLab 0.7.3–0.7.5 `recommend` calibration (optional `--tune-resources` on 0.7.5+) without modifying defaults.
+    /// Runs opt-in LZLab `recommend` calibration without modifying defaults.
     RecommendLzlab {
         #[arg(long, default_value = "db2worm.toml")]
         config: PathBuf,
@@ -1132,8 +1132,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)));
             let lzlab_opt =
                 db2worm_daemon::config::resolve_lzlab_archiver(&cfg, Some(threads), true)
-                    .map_err(|e| format!("LZLab Beta configuration error: {e}"))?;
-            let include_lzlab_beta = lzlab_opt.is_some();
+                    .map_err(|e| format!("LZLab configuration error: {e}"))?;
+            let include_lzlab = lzlab_opt.is_some();
             let req = CompressionBenchmarkRequest {
                 sample_mib,
                 projected_db_gb,
@@ -1146,7 +1146,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 sample_file,
                 profiles: default_benchmark_profiles(),
                 lzlab: lzlab_opt,
-                include_lzlab_beta,
+                include_lzlab,
             };
             let record = run_compression_benchmark(&cfg.data_dir, &req).await?;
             if json {
@@ -1172,10 +1172,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let mut cfg = DaemonConfig::load(&cfg_path)?;
             anchor_relative_data_dir(&mut cfg, &cfg_path);
             let lzlab = db2worm_daemon::config::resolve_lzlab_archiver(&cfg, Some(threads), true)
-                .map_err(|e| format!("LZLab Beta configuration error: {e}"))?
-                .ok_or(
-                    "LZLab Beta is disabled; enable [lzlab].enabled_beta and configure your external lzlab 0.7.3–0.7.5 CLI first",
-                )?;
+                .map_err(|e| format!("LZLab configuration error: {e}"))?
+                .ok_or(db2worm_daemon::config::LZLAB_MISSING)?;
             let st = db2worm_daemon::config::ensure_lzlab_self_tested(&cfg.data_dir, &lzlab)
                 .await
                 .map_err(|e| format!("LZLab self-test failed: {e}"))?;

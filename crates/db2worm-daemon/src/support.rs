@@ -1651,7 +1651,7 @@ pub struct RedactedNotifySummary {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RedactedLzLabSummary {
-    pub enabled_beta: bool,
+    pub in_use: bool,
     pub binary_configured: bool,
     pub sha256_pinned: bool,
     pub audit_threads: Option<u8>,
@@ -2240,7 +2240,7 @@ fn build_redacted_config(
                 serde_json::from_str::<db2worm_archiver::LzLabSelfTestReport>(&raw).ok()
             });
     let lzlab = RedactedLzLabSummary {
-        enabled_beta: cfg.lzlab.enabled_beta,
+        in_use: cfg.uses_lzlab(),
         binary_configured: cfg
             .lzlab
             .binary_path
@@ -3350,7 +3350,6 @@ mod tests {
         cfg.storage.s3_bucket = Some("corp-worm-bucket".to_string());
         cfg.storage.s3_region = Some("eu-central-1".to_string());
         cfg.lzlab = crate::config::LzLabDaemonConfig {
-            enabled_beta: true,
             binary_path: Some(PathBuf::from("/opt/secret-corp-lzlab/lzlab")),
             expected_sha256: Some("a".repeat(64)),
             ..Default::default()
@@ -3371,7 +3370,7 @@ mod tests {
                 default_level: 2,
                 codecs: vec!["zstd".to_string(), "fast1".to_string(), "lz4".to_string()],
                 methods: vec![0, 1, 3, 5, 6, 7, 8],
-                recovery: "LZLR01".to_string(),
+                recovery: vec!["LZLR01".to_string()],
                 pack_protected: true,
                 pack_checked: false,
                 pack_stream: false,
@@ -3752,7 +3751,7 @@ mod tests {
         assert!(!bundle.config.storage.override_stuck_part_breaker);
         assert!(bundle.config.notify.telegram_configured);
         assert!(bundle.config.notify.smtp_configured);
-        assert!(bundle.config.lzlab.enabled_beta);
+        assert!(bundle.config.lzlab.in_use);
         assert!(bundle.config.lzlab.binary_configured);
         assert!(bundle.config.lzlab.sha256_pinned);
         assert_eq!(

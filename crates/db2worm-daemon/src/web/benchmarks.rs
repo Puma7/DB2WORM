@@ -73,7 +73,6 @@ pub(super) fn build_benchmark_record_views(
                         } else {
                             String::new()
                         },
-                        is_beta: r.is_beta,
                         label: r.label.clone(),
                         ratio_pct: format!("{:.1}%", r.compression_ratio_percent),
                         savings_pct: format!("{:.1}%", r.space_savings_percent),
@@ -127,7 +126,7 @@ pub(super) struct BenchmarkRunRequest {
     pub(super) threads: Option<u8>,
     pub(super) priority: Option<String>,
     pub(super) encrypted: Option<bool>,
-    pub(super) include_lzlab_beta: Option<bool>,
+    pub(super) include_lzlab: Option<bool>,
     pub(super) job_id: Option<String>,
 }
 
@@ -204,7 +203,7 @@ pub(super) async fn benchmark_run_handler(
         .as_deref()
         .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)))
         .map(|j| j.name.clone());
-    let want_lzlab = req.include_lzlab_beta.unwrap_or(false);
+    let want_lzlab = req.include_lzlab.unwrap_or(false);
     let lzlab_archiver = if want_lzlab {
         match resolve_lzlab_archiver(
             &cfg,
@@ -218,7 +217,7 @@ pub(super) async fn benchmark_run_handler(
             Ok(None) => {
                 return Json(serde_json::json!({
                     "ok": false,
-                    "error": "LZLab Beta is disabled. Enable LZLab 0.7.2–0.7.5 (Beta) under Settings first."
+                    "error": LZLAB_MISSING
                 }))
                 .into_response();
             }
@@ -241,7 +240,7 @@ pub(super) async fn benchmark_run_handler(
         sample_file: None,
         profiles: default_benchmark_profiles(),
         lzlab: lzlab_archiver,
-        include_lzlab_beta: want_lzlab,
+        include_lzlab: want_lzlab,
     };
     if let Err(err) = validate_benchmark_request(&bench_req, MAX_WEB_SAMPLE_MIB) {
         return Json(serde_json::json!({ "ok": false, "error": err })).into_response();

@@ -451,7 +451,7 @@ pub async fn execute_standby_task_with_executor_and_progress(
 }
 
 /// Same as [`execute_standby_task_with_executor_and_progress`], also accepting an optional
-/// external LZLab 0.7.2 (CLI 3) adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
+/// LZLab adapter for automatic `.lzf`/`.lzr` repair and `.lzl` extraction.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_standby_task_with_executor_and_lzlab(
     task: &RestoreMirrorTaskConfig,

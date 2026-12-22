@@ -545,7 +545,7 @@ pub(super) fn build_job_summary_views(
                         LzLabCodec::Lz4 => "LZ4".to_string(),
                     };
                     format!(
-                        "LZLab {} {codec_tag} + .lzr K{k} ({thread_tag}) [Beta · Unencrypted]",
+                        "LZLab {} {codec_tag} + .lzr K{k} ({thread_tag}) [Unencrypted]",
                         j.compression.lzlab_profile.as_str(),
                     )
                 }
@@ -562,7 +562,7 @@ pub(super) fn build_job_summary_views(
             if j.compression.format != ArchiveFormat::LzLab
                 && let Some(k) = j.compression.recovery_parity_k
             {
-                compression_label.push_str(&format!(" + .lzf K{k} [Beta]"));
+                compression_label.push_str(&format!(" + .lzf K{k}"));
             }
             let mut flags = Vec::new();
             if j.options.one_db_at_a_time {
@@ -894,7 +894,6 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         show_editor,
         smtp_configured: cfg.notify.smtp.is_some(),
         archive_pw_set,
-        lzlab_enabled_beta: cfg.lzlab.enabled_beta,
         benchmark_history: build_benchmark_record_views(&clock, &bench_records, locale),
         default_projected_db_gb,
         auto_threads: db2worm_archiver::recommended_auto_threads(),

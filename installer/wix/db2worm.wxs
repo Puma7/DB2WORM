@@ -91,10 +91,16 @@
         <File Id="SevenZipDll" Source="$(var.DistDir)\7z.dll" />
       </Component>
 
+      <Component Id="LzLabBundled" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F0100A">
+        <File Id="LzLabExe" Source="$(var.DistDir)\lzlab.exe" KeyPath="yes" />
+      </Component>
+
       <Component Id="LicenseDocs" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01009">
         <File Id="ProjectLicense" Source="$(var.DistDir)\LICENSE" KeyPath="yes" />
         <File Id="CommercialLicense" Source="$(var.DistDir)\COMMERCIAL-LICENSE.md" />
         <File Id="SevenZipLicense" Source="$(var.DistDir)\7-Zip-License.txt" />
+        <File Id="LzLabLicense" Source="$(var.DistDir)\LZLab-License.md" />
+        <File Id="LzLabNotices" Source="$(var.DistDir)\LZLab-Third-Party-Notices.txt" />
       </Component>
     </ComponentGroup>
 

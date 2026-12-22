@@ -46,8 +46,8 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::config::{
-    DaemonConfig, RemoteVerifyMode, ensure_lzlab_self_tested, extract_tailscale_ip_from_storage,
-    resolve_lzlab_archiver,
+    DaemonConfig, LZLAB_MISSING, RemoteVerifyMode, ensure_lzlab_self_tested,
+    extract_tailscale_ip_from_storage, resolve_lzlab_archiver,
 };
 use crate::jobs::{ArchiveFormat, render_backup_filename};
 

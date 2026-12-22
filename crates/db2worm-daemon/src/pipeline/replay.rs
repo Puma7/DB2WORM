@@ -846,12 +846,7 @@ pub async fn replay_pending_uploads_filtered(
                 {
                     let lz = resolve_lzlab_archiver(cfg, None, true)
                         .map_err(PipelineError::Producer)?
-                        .ok_or_else(|| {
-                            PipelineError::Producer(
-                                "LZLab Beta CLI is required to replay pending LZLab segment"
-                                    .to_string(),
-                            )
-                        })?;
+                        .ok_or_else(|| PipelineError::Producer(LZLAB_MISSING.to_string()))?;
                     ensure_lzlab_self_tested(&cfg.data_dir, &lz)
                         .await
                         .map_err(PipelineError::Producer)?;

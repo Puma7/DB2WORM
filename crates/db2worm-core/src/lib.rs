@@ -64,7 +64,7 @@ pub use types::{
     RemoteVerifyMode, SecretString, SmbTransportEncryption, WormProtectionLevel,
 };
 
-/// Allowed LZLab 0.7.2–0.7.5 Reed-Solomon / GF(256) parity group sizes (`K`).
+/// Allowed LZLab Reed-Solomon / GF(256) parity group sizes (`K`).
 pub const LZLAB_ALLOWED_PARITY_K: [u8; 4] = [8, 16, 32, 64];
 /// Recommended LZLab parity group size (`K = 32`, ~6.35% overhead before indices).
 pub const LZLAB_DEFAULT_PARITY_K: u8 = 32;
@@ -74,7 +74,7 @@ pub const LZLAB_MIN_ZSTD_LEVEL: u8 = 1;
 pub const LZLAB_MAX_ZSTD_LEVEL: u8 = 19;
 /// Recommended LZLab Zstandard compression level for database backups.
 pub const LZLAB_DEFAULT_ZSTD_LEVEL: u8 = 2;
-/// Maximum supported `--audit-threads` concurrency cap across LZLab 0.7.4–0.7.5 (`0.7.2`–`0.7.3` cap at `2`).
+/// Maximum supported `--audit-threads` concurrency cap since LZLab 0.7.4 (`0.7.2`–`0.7.3` cap at `2`).
 pub const LZLAB_MAX_AUDIT_THREADS: u8 = 6;
 /// Maximum supported `--decode-threads` parallel unpack worker count in LZLab 0.7.5+.
 pub const LZLAB_MAX_DECODE_THREADS: u8 = 8;
@@ -114,14 +114,13 @@ pub const fn lzlab_parity_overhead_bps(parity_k: u8) -> u64 {
     }
 }
 
-/// Single Source of Truth validation for LZLab Beta job settings across config, Web UI, pipeline,
+/// Single Source of Truth validation for LZLab job settings across config, Web UI, pipeline,
 /// and benchmark flows (defaults to `compact` + `zstd` for callers not specifying codec/profile).
 pub fn validate_lzlab_job_settings(
     is_lzlab_archive: bool,
     encrypt: bool,
     zstd_level: u8,
     parity_k: Option<u8>,
-    lzlab_beta_enabled: bool,
 ) -> Result<(), String> {
     validate_lzlab_job_settings_with_codec(
         is_lzlab_archive,
@@ -130,11 +129,10 @@ pub fn validate_lzlab_job_settings(
         LzLabCodec::Zstd,
         zstd_level,
         parity_k,
-        lzlab_beta_enabled,
     )
 }
 
-/// Full Single Source of Truth validation for LZLab 0.7.2–0.7.5 Beta job settings including profile & codec.
+/// Full Single Source of Truth validation for LZLab job settings including profile & codec.
 pub fn validate_lzlab_job_settings_with_codec(
     is_lzlab_archive: bool,
     encrypt: bool,
@@ -142,18 +140,11 @@ pub fn validate_lzlab_job_settings_with_codec(
     codec: LzLabCodec,
     zstd_level: u8,
     parity_k: Option<u8>,
-    lzlab_beta_enabled: bool,
 ) -> Result<(), String> {
-    if (is_lzlab_archive || parity_k.is_some()) && !lzlab_beta_enabled {
-        return Err(
-            "LZLab Beta is disabled in Settings; enable [lzlab].enabled_beta and verify the lzlab 0.7.2–0.7.5 CLI first"
-                .to_string(),
-        );
-    }
     if is_lzlab_archive {
         if encrypt {
             return Err(
-                "LZLab (.lzl) 0.7.2–0.7.5 Beta does not support built-in archive encryption; disable archive encryption explicitly for this Beta job, or keep 7-Zip AES-256 with optional LZLab .lzf parity protection"
+                "LZLab archives (.lzl) are stored unencrypted. Turn off archive encryption for this job, or keep 7-Zip with AES-256 and add LZLab repair data (.lzf)"
                     .to_string(),
             );
         }
@@ -174,7 +165,7 @@ pub fn validate_lzlab_job_settings_with_codec(
             && (codec != LzLabCodec::Zstd || zstd_level != LZLAB_DEFAULT_ZSTD_LEVEL)
         {
             return Err(format!(
-                "LZLab 0.7.5 'hybrid' profile requires Zstandard level {LZLAB_DEFAULT_ZSTD_LEVEL} (default)"
+                "LZLab 'hybrid' profile requires Zstandard level {LZLAB_DEFAULT_ZSTD_LEVEL} (default)"
             ));
         }
     }
@@ -1687,17 +1678,15 @@ mod tests {
         }
 
         // Single Source of Truth job settings validation
-        assert!(validate_lzlab_job_settings(false, true, 3, None, false).is_ok());
-        assert!(validate_lzlab_job_settings(true, false, 2, Some(32), false).is_err());
-        assert!(validate_lzlab_job_settings(false, true, 3, Some(32), false).is_err());
-        assert!(validate_lzlab_job_settings(true, true, 2, Some(32), true).is_err());
-        assert!(validate_lzlab_job_settings(true, false, 0, Some(32), true).is_err());
-        assert!(validate_lzlab_job_settings(true, false, 20, Some(32), true).is_err());
-        assert!(validate_lzlab_job_settings(true, false, 1, Some(32), true).is_ok());
-        assert!(validate_lzlab_job_settings(true, false, 19, Some(32), true).is_ok());
-        assert!(validate_lzlab_job_settings(false, true, 3, Some(32), true).is_ok());
-        assert!(validate_lzlab_job_settings(false, true, 3, Some(12), true).is_err());
-        assert!(validate_lzlab_job_settings(true, false, 2, Some(12), true).is_err());
+        assert!(validate_lzlab_job_settings(false, true, 3, None).is_ok());
+        assert!(validate_lzlab_job_settings(true, true, 2, Some(32)).is_err());
+        assert!(validate_lzlab_job_settings(true, false, 0, Some(32)).is_err());
+        assert!(validate_lzlab_job_settings(true, false, 20, Some(32)).is_err());
+        assert!(validate_lzlab_job_settings(true, false, 1, Some(32)).is_ok());
+        assert!(validate_lzlab_job_settings(true, false, 19, Some(32)).is_ok());
+        assert!(validate_lzlab_job_settings(false, true, 3, Some(32)).is_ok());
+        assert!(validate_lzlab_job_settings(false, true, 3, Some(12)).is_err());
+        assert!(validate_lzlab_job_settings(true, false, 2, Some(12)).is_err());
 
         // Exact .lzf size formula (K=32, 1 group = 16 MiB):
         // G = 1, N = 80 + 32 = 112, size = 2*112 + 1*(1048576 + 512*34) = 224 + 1065984 = 1066208
@@ -2058,7 +2047,6 @@ mod tests {
                 LzLabCodec::Lz4,
                 2,
                 Some(32),
-                true,
             )
             .is_err()
         );
@@ -2070,7 +2058,6 @@ mod tests {
                 LzLabCodec::Zstd,
                 2,
                 Some(32),
-                true,
             )
             .is_ok()
         );
@@ -2082,7 +2069,6 @@ mod tests {
                 LzLabCodec::Zstd,
                 3,
                 Some(32),
-                true,
             )
             .is_err()
         );
@@ -2094,7 +2080,6 @@ mod tests {
                 LzLabCodec::Lz4,
                 2,
                 Some(32),
-                true,
             )
             .is_err()
         );
@@ -2106,7 +2091,6 @@ mod tests {
                 LzLabCodec::ZstdFast1,
                 2,
                 Some(32),
-                true,
             )
             .is_ok()
         );
@@ -2118,7 +2102,6 @@ mod tests {
                 LzLabCodec::Lz4,
                 2,
                 Some(32),
-                true,
             )
             .is_ok()
         );
@@ -2130,7 +2113,6 @@ mod tests {
                 LzLabCodec::ZstdFast1,
                 2,
                 Some(32),
-                true,
             )
             .is_ok()
         );

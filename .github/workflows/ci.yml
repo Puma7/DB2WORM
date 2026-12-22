@@ -43,7 +43,7 @@ jobs:
         run: python3 -B -m unittest discover -s .github/scripts -p "test_*.py" -v
 
       - name: Check Linux shell scripts
-        run: shellcheck packaging/linux/install.sh packaging/linux/db2worm
+        run: shellcheck packaging/linux/install.sh packaging/linux/db2worm .github/scripts/lzlab_hotspare_chain.sh
 
       - name: Classify changed paths and build dynamic mutation matrix
         id: filter
@@ -176,9 +176,9 @@ jobs:
           elif [[ "${rust_changed_override:-false}" == "true" ]]; then
             rust_changed=true
           else
-            # Any Rust code, Cargo manifest/lock, CI workflow, packaging or installer change triggers Rust CI.
+            # Any Rust code, Cargo manifest/lock, CI workflow, packaging, installer or vendored program change triggers Rust CI.
             # Pure documentation / license / metadata PRs skip Rust builds and mutation suites cleanly.
-            if grep -Eq '^(crates/|tests/ui/|Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|\.github/workflows/ci\.yml$|packaging/|installer/)' <<< "$changed_files"; then
+            if grep -Eq '^(crates/|tests/ui/|Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|\.github/workflows/ci\.yml$|packaging/|installer/|vendor/)' <<< "$changed_files"; then
               rust_changed=true
             fi
             if [[ "$skip_mutations" != "true" ]]; then

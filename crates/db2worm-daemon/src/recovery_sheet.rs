@@ -142,8 +142,7 @@ pub fn build_restore_prepare_cli_command(
     } else {
         " --engine mssql"
     };
-    let include_lzlab =
-        chain_uses_lzlab || cfg.lzlab.enabled_beta || cfg.lzlab.binary_path.is_some();
+    let include_lzlab = chain_uses_lzlab || cfg.uses_lzlab();
     let mut lzlab_flags = String::new();
     if include_lzlab {
         if let Some(ref bin) = cfg.lzlab.binary_path {
@@ -222,7 +221,7 @@ pub struct RecoverySheetDocument {
     pub recovery_key_confirmed: bool,
     #[serde(default)]
     pub has_pg_physical_pitr: bool,
-    pub lzlab_enabled: bool,
+    pub lzlab_in_use: bool,
     pub lzlab_binary_path: Option<String>,
     pub lzlab_expected_sha256: Option<String>,
     pub alert_channels_summary: Vec<String>,
@@ -475,7 +474,7 @@ where
                         false,
                         None,
                         default_out_dir(s.engine),
-                        cfg.lzlab.enabled_beta,
+                        cfg.uses_lzlab(),
                     );
                     let key = (
                         format!("{:?}", s.engine),
@@ -528,7 +527,7 @@ where
                 false,
                 None,
                 default_out_dir(db.engine),
-                cfg.lzlab.enabled_beta,
+                cfg.uses_lzlab(),
             );
             db_entries.insert(
                 (eng_key, db_name_key(db.engine, &db.name)),
@@ -577,7 +576,7 @@ where
                         false,
                         None,
                         default_out_dir(engine),
-                        cfg.lzlab.enabled_beta,
+                        cfg.uses_lzlab(),
                     );
                     db_entries.insert(
                         (format!("{engine:?}"), db_name_key(engine, name)),
@@ -657,7 +656,7 @@ where
         encrypt_archives: cfg.encrypt_archives,
         recovery_key_confirmed: cfg.recovery_key_confirmed,
         has_pg_physical_pitr,
-        lzlab_enabled: cfg.lzlab.enabled_beta,
+        lzlab_in_use: cfg.uses_lzlab(),
         lzlab_binary_path: cfg
             .lzlab
             .binary_path
@@ -827,11 +826,11 @@ pub fn render_recovery_sheet_markdown(doc: &RecoverySheetDocument, locale: Local
         doc.encrypt_archives,
         doc.recovery_key_confirmed
     );
-    if doc.lzlab_enabled || doc.lzlab_binary_path.is_some() {
+    if doc.lzlab_in_use || doc.lzlab_binary_path.is_some() {
         let _ = writeln!(
             out,
-            "| LZLab Beta | enabled=`{}`, bin=`{}`, sha256=`{}` |",
-            doc.lzlab_enabled,
+            "| LZLab | in use=`{}`, bin=`{}`, sha256=`{}` |",
+            doc.lzlab_in_use,
             doc.lzlab_binary_path.as_deref().unwrap_or("-"),
             doc.lzlab_expected_sha256.as_deref().unwrap_or("-")
         );
@@ -1293,10 +1292,10 @@ li {{ margin-bottom: 6px; }}
         },
         doc.encrypt_archives,
         doc.recovery_key_confirmed,
-        if doc.lzlab_enabled || doc.lzlab_binary_path.is_some() {
+        if doc.lzlab_in_use || doc.lzlab_binary_path.is_some() {
             format!(
-                "<tr><th scope=\"row\">LZLab Beta</th><td>enabled=<code>{}</code>, bin=<code>{}</code>, sha256=<code>{}</code></td></tr>\n",
-                doc.lzlab_enabled,
+                "<tr><th scope=\"row\">LZLab</th><td>in use=<code>{}</code>, bin=<code>{}</code>, sha256=<code>{}</code></td></tr>\n",
+                doc.lzlab_in_use,
                 html_escape(doc.lzlab_binary_path.as_deref().unwrap_or("-")),
                 html_escape(doc.lzlab_expected_sha256.as_deref().unwrap_or("-")),
             )
@@ -1635,7 +1634,6 @@ mod tests {
         cfg.server.server_name = "Prod-<SQL>&01".to_string();
         cfg.storage.smb_unc = Some(r"\\100.64.0.10\worm".to_string());
         cfg.storage.smb_username = Some("db2worm".to_string());
-        cfg.lzlab.enabled_beta = true;
         cfg.lzlab.binary_path = Some(PathBuf::from("/usr/local/bin/lzlab"));
         cfg.lzlab.expected_sha256 = Some("c".repeat(64));
         cfg.notify.webhook_urls = vec!["https://hooks.example.com/secret-token-xyz".to_string()];
@@ -1803,7 +1801,7 @@ mod tests {
             assert!(rendered.contains(&expected_fp));
             assert!(rendered.contains(&expected_lower_fp));
             assert!(rendered.contains(&expected_job_fp));
-            assert!(rendered.contains("LZLab Beta"));
+            assert!(rendered.contains("LZLab"));
             assert!(rendered.contains("--lzlab-bin"));
             assert!(rendered.contains("--lzlab-sha256"));
             assert!(rendered.contains("db2worm-restore"));

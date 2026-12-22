@@ -185,6 +185,12 @@ jobs:
           if (-not $szExe -or -not $szDll -or -not $szLic) {
             throw "Failed to locate extracted 7z.exe / 7z.dll / License.txt from official 7-Zip MSI"
           }
+          # LZLab is vendored; stop if a file differs from the reviewed release.
+          foreach ($line in Get-Content vendor\lzlab\SHA256SUMS) {
+            $expected, $file = $line -split '\s+', 2
+            $actual = (Get-FileHash -Algorithm SHA256 "vendor\lzlab\$file").Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "vendor\lzlab\$file SHA-256 mismatch! Expected $expected, got $actual" }
+          }
           # Shared binaries and license notices for both MSI and portable ZIP (#77)
           foreach ($dir in @("dist-win", "dist-zip")) {
             Copy-Item target\release\db2wormd.exe "$dir\"
@@ -195,6 +201,9 @@ jobs:
             Copy-Item LICENSE "$dir\LICENSE"
             Copy-Item COMMERCIAL-LICENSE.md "$dir\COMMERCIAL-LICENSE.md"
             Copy-Item $szLic "$dir\7-Zip-License.txt"
+            Copy-Item vendor\lzlab\windows-x64\lzlab.exe "$dir\lzlab.exe"
+            Copy-Item vendor\lzlab\LICENSE.md "$dir\LZLab-License.md"
+            Copy-Item vendor\lzlab\THIRD-PARTY-NOTICES.txt "$dir\LZLab-Third-Party-Notices.txt"
           }
           # MSI gets machine-wide starter config anchored to C:\ProgramData\DB2WORM\data (NEVER in portable ZIP!)
           # Use a neutral default server_name so the ephemeral GitHub runner hostname is never baked into the MSI (#125).
@@ -244,7 +253,7 @@ jobs:
           if ($entries -contains "db2worm.toml") {
             throw "Portable ZIP must NOT bundle db2worm.toml (Start-DB2WORM.cmd creates a local one)"
           }
-          foreach ($required in @("Start-DB2WORM.cmd", "LICENSE", "COMMERCIAL-LICENSE.md", "7-Zip-License.txt")) {
+          foreach ($required in @("Start-DB2WORM.cmd", "LICENSE", "COMMERCIAL-LICENSE.md", "7-Zip-License.txt", "lzlab.exe", "LZLab-License.md", "LZLab-Third-Party-Notices.txt")) {
             if (-not ($entries -contains $required)) {
               throw "Portable ZIP is missing $required"
             }
@@ -334,11 +343,18 @@ jobs:
           cp LICENSE dist-linux/LICENSE
           cp COMMERCIAL-LICENSE.md dist-linux/COMMERCIAL-LICENSE.md
           cp tmp-7z/License.txt dist-linux/7-Zip-License.txt
+          # LZLab is vendored; stop if a file differs from the reviewed release.
+          (cd vendor/lzlab && sha256sum -c SHA256SUMS)
+          cp vendor/lzlab/linux-x64/lzlab dist-linux/lzlab
+          cp vendor/lzlab/LICENSE.md dist-linux/LZLab-License.md
+          cp vendor/lzlab/THIRD-PARTY-NOTICES.txt dist-linux/LZLab-Third-Party-Notices.txt
           cp packaging/linux/install.sh packaging/linux/db2worm dist-linux/
-          chmod +x dist-linux/install.sh dist-linux/db2worm dist-linux/7zz
+          chmod +x dist-linux/install.sh dist-linux/db2worm dist-linux/7zz dist-linux/lzlab
+          # Runs on the build machine what the service runs before its first LZLab backup.
+          dist-linux/lzlab self-test
           tar -czf "db2worm-${TAG}-linux-x64.tar.gz" -C dist-linux .
           tar_entries="$(tar -tzf "db2worm-${TAG}-linux-x64.tar.gz")"
-          for req in LICENSE COMMERCIAL-LICENSE.md 7-Zip-License.txt install.sh db2worm; do
+          for req in LICENSE COMMERCIAL-LICENSE.md 7-Zip-License.txt install.sh db2worm lzlab LZLab-License.md LZLab-Third-Party-Notices.txt; do
             grep -qxE "(\./)?${req}" <<< "${tar_entries}" || { echo "Linux tarball missing ${req}" >&2; exit 1; }
           done
 
