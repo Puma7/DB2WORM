@@ -11,6 +11,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Installed Version and End of an Update (`db2worm-daemon`):** The header shows the installed version on every page. After "Download, Verify & Install" the page waits for the new version, reloads and says which version runs now and which one ran before. If the old version still answers after five minutes, it says so and names the log.
 - **Check Deletion Protection From the Overview (`db2worm-daemon`):** The hint on the overview starts the check directly. While the NAS has not locked the test file yet, the overview says that the check is running. If the test file can still be deleted afterwards, the hint becomes a warning.
 - **Switch to Production on the Setup Page (`db2worm-daemon`):** The setup page names the switch from test to production as the next step. In the settings it has its own section.
+- **Second Copy Without the NAS (`db2worm-daemon`):** The extra copy in a folder of the server is now written during the upload instead of after it, and also when the NAS is unreachable from the start. Its SHA-256 is checked. The backup waiting for the NAS is uploaded later. LOG backups with a copy folder wait at most one minute for the NAS. The new option "Keep extra copies (days)" removes old copies and keeps everything that a newer backup needs. It is empty for existing copy folders, so an update deletes nothing; for a new folder the form suggests 14 days.
+- **Reminder of Missing Restore Tests (`db2worm-daemon`, `db2worm-catalog`):** The overview names databases that were never restored as a test, or not in the last 35 days. A job option turns this off when the tests run on another server. The tile of the last test shows how long it took.
+- **Space Needed Before the Backup (`db2worm-daemon`):** The job form shows the working space of a full backup and the size of the extra copies. The overview and `doctor` warn when the next full backup would be refused for lack of space, and the form warns about unencrypted copies in a cloud folder.
 
 ### Changed
 - **Integrity Check After Every New Full Backup (`db2worm-daemon`):** The standby wizard always entered 03:00 for `DBCC CHECKDB`, even with the field cleared. A full backup that arrived later was checked a night late, and the old one was downloaded again. Blank now means "after every new full backup" and is the default. Existing mirrors keep their hour.
@@ -21,6 +24,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Failed Rebuilds No Longer Download in a Loop (`db2worm-daemon`):** When a SQL Server mirror could not be rebuilt, every poll downloaded the whole full backup again. The pause now grows from 10 minutes to 6 hours. A new full backup or **Sync Now** tries at once. Free space on the SQL Server volumes is checked before the download if the manifest contains the file sizes.
 - **Overview Stayed Yellow After the Tailscale Link Was Direct Again (`db2worm-daemon`):** The relay alert stayed until the next backup. A direct link found by the diagnosis or the storage test now counts at once.
 - **Checkboxes Beside Input Fields (`db2worm-daemon`):** They sat at the height of the labels. They are now on the same line as the inputs.
+- **Failed Extra Copies Went Unnoticed (`db2worm-daemon`):** A failed copy only appeared in the log file. It now raises an alert, and so does a copy folder inside the backup storage or the temporary working folder.
 
 ## [1.0.0-rc.28] - 2026-12-22
 

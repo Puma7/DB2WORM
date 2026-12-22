@@ -1376,6 +1376,38 @@ impl CatalogStore {
         Ok(())
     }
 
+    /// The latest passed restore test of every database, by name. Tests that only checked the
+    /// archive do not count.
+    pub fn latest_passed_restore_tests(
+        &self,
+    ) -> Result<Vec<(String, DateTime<Utc>)>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT database_name, MAX(tested_at_utc) FROM restore_tests
+             WHERE passed = 1 GROUP BY database_name",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (name, tested) = row?;
+            if let Ok(tested) = DateTime::parse_from_rfc3339(&tested) {
+                out.push((name, tested.with_timezone(&Utc)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// When the oldest backup that still exists was made.
+    pub fn oldest_active_backup_utc(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
+        let epoch: Option<i64> = self.conn.query_row(
+            "SELECT MIN(created_at_epoch) FROM backups WHERE lifecycle_state = 'active'",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(epoch.and_then(|e| DateTime::from_timestamp(e, 0)))
+    }
+
     pub fn list_restore_tests(&self, limit: usize) -> Result<Vec<RestoreTestRecord>, CatalogError> {
         let lim = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
@@ -2172,6 +2204,38 @@ fn retry_on_sqlite_busy<T>(mut op: impl FnMut() -> rusqlite::Result<T>) -> rusql
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod store_tests {
     use super::*;
+
+    #[test]
+    fn latest_passed_restore_test_per_database_ignores_failures() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        assert_eq!(store.latest_passed_restore_tests().unwrap(), []);
+        assert_eq!(store.oldest_active_backup_utc().unwrap(), None);
+        let at = |day: i64| DateTime::from_timestamp(day * 86_400, 0).unwrap();
+        for (name, day, passed) in [
+            ("a", 1, true),
+            ("a", 3, true),
+            ("a", 5, false),
+            ("b", 2, false),
+        ] {
+            store
+                .record_restore_test(&RestoreTestRecord {
+                    operation_id: OperationId::new(),
+                    database_name: name.to_string(),
+                    tested_at_utc: at(day),
+                    target_point_in_time_utc: at(day),
+                    duration_secs: 1,
+                    files_restored: 1,
+                    checkdb_passed: passed,
+                    passed,
+                    summary: String::new(),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.latest_passed_restore_tests().unwrap(),
+            [("a".to_string(), at(3))]
+        );
+    }
 
     #[test]
     fn retry_on_sqlite_busy_recovers_transient_busy_and_propagates_fatal() {

@@ -55,6 +55,9 @@ pub struct PendingUploadRecord {
     pub recovery_parity_k: Option<u8>,
     #[serde(default)]
     pub manifest: Option<BackupManifest>,
+    /// Second copy that is still missing; `None` once it exists or when the job has none.
+    #[serde(default)]
+    pub local_copy: Option<LocalCopyTarget>,
     pub server_free_bytes: u64,
     pub created_at_utc: chrono::DateTime<Utc>,
 }
@@ -1525,6 +1528,27 @@ pub async fn replay_pending_uploads_filtered(
                     manifest.archive_file_name,
                     speed_note
                 ),
+            ));
+        }
+
+        if let Some(target) = rec.local_copy.take()
+            && let Err(detail) = write_local_copy(
+                cfg,
+                rec.staging_dir.parent(),
+                &target,
+                &local_archive_path,
+                local_sidecar_path.as_deref(),
+                &manifest,
+                op_id,
+            )
+            .await
+            && let Ok(cat) = catalog.lock()
+        {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "backup.local_copy_failed",
+                "E_LOCAL_COPY",
+                format!("{}: {detail}", manifest.database_name),
             ));
         }
 

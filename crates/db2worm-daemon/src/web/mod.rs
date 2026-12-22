@@ -68,6 +68,7 @@ use crate::config_history::{
     list_config_snapshots, redact_config_for_display, rollback_config_to_snapshot,
 };
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
+use crate::disk_need::{copy_folder_need, staging_need, staging_shortages, unencrypted_cloud_copy};
 use crate::doctor::{
     CheckStatus, DoctorCheck, DoctorRunOptions, run_doctor, run_doctor_with_options,
 };
@@ -78,8 +79,8 @@ use crate::executor::{
     promote_standby_mirror_task, save_early_worm_probe, save_observed_worm_level,
 };
 use crate::health_verdict::{
-    HealthFacts, HealthLevel, HealthVerdict, WORM_TEST_PAGE, WormCheck, judge_health,
-    nas_link_relayed, worm_check,
+    HealthFacts, HealthLevel, HealthVerdict, RestoreTestHistory, WORM_TEST_PAGE, WormCheck,
+    judge_health, nas_link_relayed, worm_check,
 };
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -94,9 +95,10 @@ use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_AUTO_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
     check_network_gate, diagnose_configured_tailscale, list_pending_uploads,
-    load_observed_tailscale_link_state_for_config, open_configured_storage,
-    open_configured_storage_interactive, parse_smb_transport_encryption_strict,
-    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
+    load_observed_tailscale_link_state_for_config, local_copy_folder_conflict,
+    open_configured_storage, open_configured_storage_interactive,
+    parse_smb_transport_encryption_strict, run_storage_ab_upload_benchmark_with_options,
+    upload_worm_test_file,
 };
 use crate::recovery_sheet::{
     RecoverySheetFormat, build_restore_prepare_cli_command, compute_key_check_fingerprint,
@@ -1247,6 +1249,7 @@ struct JobEditorView {
     destination_label: String,
     estimated_db_size_gb: String,
     local_backup_copy_dir: String,
+    local_copy_retention_days: String,
     full_interval_hours: u32,
     full_hour_utc: u32,
     full_minute_utc: u32,
@@ -1270,6 +1273,7 @@ struct JobEditorView {
     run_missed_backups: bool,
     restore_test_enabled: bool,
     allow_restore_test_on_source_server: bool,
+    restore_tested_elsewhere: bool,
     restore_test_weekday: u32,
     restore_test_hour_utc: u32,
     restore_test_minute_utc: u32,
@@ -1537,6 +1541,7 @@ struct DashboardTemplate {
     worm_lock_summary: String,
     last_restore_test: String,
     last_restore_test_day: String,
+    last_restore_test_duration: String,
     heading_databases: String,
     empty_databases: String,
     heading_nas_guidance: String,
@@ -2257,6 +2262,12 @@ struct WormEstimateRequest {
     lzlab_codec: Option<String>,
     lzlab_zstd_level: Option<u8>,
     recovery_parity_k: Option<u8>,
+    /// Size of the largest selected database as just read from the server.
+    largest_db_mb: Option<u64>,
+    encrypt: Option<bool>,
+    temp_staging_dir: Option<String>,
+    local_backup_copy_dir: Option<String>,
+    local_copy_retention_days: Option<u32>,
     schedule_preset: Option<String>,
     mode: Option<String>,
     subdir: Option<String>,
@@ -2275,6 +2286,14 @@ struct WormEstimateResponse {
     estimated_locked_gb: u64,
     free_quota_gb: u64,
     quota_gb: u64,
+    /// Space on this server for the job in the editor, one sentence per line.
+    server_space: Vec<ServerSpaceNote>,
+}
+
+#[derive(Debug, Serialize)]
+struct ServerSpaceNote {
+    text: String,
+    is_warning: bool,
 }
 
 fn apply_wizard_schedule_preset(

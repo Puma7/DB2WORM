@@ -1036,6 +1036,15 @@ pub async fn run_doctor_with_options(
         }
     }
 
+    // 5a. Space for the next full backup, and the copy folder, of every enabled job
+    if !is_hotspare {
+        let cfg_need = cfg.clone();
+        let job_checks = tokio::task::spawn_blocking(move || check_job_space(&cfg_need, op_id))
+            .await
+            .unwrap_or_default();
+        checks.extend(job_checks);
+    }
+
     // 5b. Pre-upload WORM locked-space projection vs. NAS quota (offloaded off Tokio workers)
     if !is_hotspare {
         let cfg_est = cfg.clone();
@@ -2206,6 +2215,78 @@ async fn check_all_non_system_job_target(
     }
 }
 
+/// Whether the next full backup of each enabled job fits, and whether its copy folder is usable.
+fn check_job_space(cfg: &DaemonConfig, op_id: OperationId) -> Vec<DoctorCheck> {
+    let cat_path = cfg.data_dir.join("catalog.db");
+    let catalog = cat_path
+        .exists()
+        .then(|| db2worm_catalog::CatalogStore::open(&cat_path).ok())
+        .flatten();
+    let mut checks = Vec::new();
+    for job in cfg.jobs.iter().filter(|j| j.enabled) {
+        if let Some(need) = crate::disk_need::staging_need(cfg, job, catalog.as_ref(), None) {
+            let (required, free) = (need.required_gb(), need.available_gb());
+            let place = need.dir.display();
+            let (status, advice) = if need.is_short() {
+                (
+                    CheckStatus::Warn,
+                    ". The backup would be refused. Next step: free up space or choose another temporary folder in the job",
+                )
+            } else {
+                (CheckStatus::Ok, "")
+            };
+            checks.push(DoctorCheck {
+                name: format!("job_space:{}", job.id),
+                status,
+                detail: format!(
+                    "The next full backup of '{}' needs {required} GiB in '{place}', {free} GiB are free{advice}",
+                    need.database
+                ),
+            });
+        }
+        if let Some(target) = job.options.local_copy_target() {
+            let root = target.root.display();
+            let probe_file = target.root.join(format!(".doctor_{op_id}.tmp"));
+            let written = std::fs::create_dir_all(&target.root)
+                .and_then(|()| std::fs::write(&probe_file, b"ok"));
+            let _ = std::fs::remove_file(&probe_file);
+            let conflict = crate::pipeline::local_copy_folder_conflict(
+                cfg,
+                job.options.temp_staging_dir.as_deref(),
+                &target.root,
+            );
+            let (status, detail) = if let Some(conflict) = conflict {
+                (
+                    CheckStatus::Fail,
+                    format!("Copy folder '{root}': {conflict}"),
+                )
+            } else if let Err(err) = written {
+                (
+                    CheckStatus::Fail,
+                    format!(
+                        "Copy folder '{root}' is not writable: {err}. Next step: check the drive and the permissions of the service"
+                    ),
+                )
+            } else if let Some(service) = crate::disk_need::unencrypted_cloud_copy(job) {
+                (
+                    CheckStatus::Warn,
+                    format!(
+                        "Copy folder '{root}' belongs to {service}, but the job does not encrypt, so the databases are readable in the cloud. Next step: switch on encryption or choose another folder"
+                    ),
+                )
+            } else {
+                (CheckStatus::Ok, format!("Copy folder '{root}' is writable"))
+            };
+            checks.push(DoctorCheck {
+                name: format!("job_copy_folder:{}", job.id),
+                status,
+                detail,
+            });
+        }
+    }
+    checks
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -2803,6 +2884,47 @@ mod tests {
         );
     }
 
+    #[test]
+    fn job_space_and_copy_folder_are_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            ..DaemonConfig::default()
+        };
+        cfg.storage.local_path = Some(dir.path().join("nas"));
+        cfg.storage.subdir = String::new();
+        std::fs::write(dir.path().join("file"), b"x").unwrap();
+        let mut job = crate::jobs::BackupJobConfig {
+            id: "j".to_string(),
+            enabled: true,
+            selected_databases: vec!["shop".to_string()],
+            ..crate::jobs::BackupJobConfig::default()
+        };
+        job.selection_mode = crate::jobs::DatabaseSelectionMode::Selected;
+        job.compression.encrypt = false;
+        cfg.jobs.push(job);
+        assert!(check_job_space(&cfg, OperationId::new()).is_empty());
+
+        cfg.server.min_free_disk_gb = 0;
+        for (size, status) in [(1, CheckStatus::Ok), (1_000_000, CheckStatus::Warn)] {
+            cfg.jobs[0].estimated_db_size_gb = Some(size);
+            let checks = check_job_space(&cfg, OperationId::new());
+            assert_eq!(checks[0].name, "job_space:j");
+            assert_eq!(checks[0].status, status, "{}", checks[0].detail);
+        }
+        for (folder, status, text) in [
+            ("copies", CheckStatus::Ok, "is writable"),
+            ("OneDrive", CheckStatus::Warn, "does not encrypt"),
+            ("nas/x", CheckStatus::Fail, "inside the backup storage"),
+            ("file/x", CheckStatus::Fail, "not writable"),
+        ] {
+            cfg.jobs[0].options.local_backup_copy_dir = Some(dir.path().join(folder));
+            let checks = check_job_space(&cfg, OperationId::new());
+            assert_eq!(checks[1].status, status, "{}", checks[1].detail);
+            assert!(checks[1].detail.contains(text), "{}", checks[1].detail);
+        }
+    }
+
     #[tokio::test]
     async fn doctor_pending_uploads_reports_ok_warn_and_fail_on_corrupt_json() {
         let dir = tempfile::tempdir().unwrap();
@@ -2858,6 +2980,7 @@ mod tests {
             lzlab_threads: None,
             recovery_parity_k: None,
             manifest: None,
+            local_copy: None,
             server_free_bytes: 10 * GIB,
             created_at_utc: Utc::now(),
         };

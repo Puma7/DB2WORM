@@ -3,6 +3,7 @@ pub mod benchmark;
 pub mod config;
 pub mod config_history;
 pub mod discovery;
+pub mod disk_need;
 pub mod doctor;
 pub mod executor;
 pub mod health_verdict;

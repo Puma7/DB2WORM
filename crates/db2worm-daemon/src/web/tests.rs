@@ -190,6 +190,15 @@ async fn export_events_csv_enforces_admin_token_when_configured() {
 }
 
 #[test]
+fn restore_duration_is_rounded_up_to_minutes() {
+    assert_eq!(restore_duration_label(20, Locale::En), "took 1 min");
+    assert_eq!(
+        restore_duration_label(3_890, Locale::De),
+        "dauerte 1 h 5 min"
+    );
+}
+
+#[test]
 fn export_events_error_includes_code_next_step_and_operation_id() {
     let op_id = OperationId::new();
     let rendered = format_export_events_error(op_id, "SQLite busy");
