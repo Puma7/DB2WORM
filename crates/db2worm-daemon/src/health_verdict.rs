@@ -24,6 +24,8 @@ use crate::status::{WatcherStatusSnapshot, compute_next_runs};
 /// A planned backup counts as missed when nothing arrived this long after its start time.
 const FULL_GRACE_HOURS: i64 = 3;
 const LOG_GRACE_MINUTES: i64 = 60;
+/// The NAS watcher runs at least once a day in every documented setup.
+const WATCHER_SILENT_DAYS: i64 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -177,7 +179,7 @@ pub fn judge_health(
     };
     let mirrored_until = judge_standby(cfg, facts, &mut found);
     judge_incidents(cfg, facts, &clock, &mut found);
-    judge_storage(facts, &clock, &mut found);
+    judge_storage(facts, now_utc, &clock, &mut found);
     if !cfg.is_unused()
         && !Notifier::new(cfg.notify.clone()).is_ok_and(|notifier| notifier.has_alert_channels())
     {
@@ -873,8 +875,29 @@ fn judge_incidents(
     }
 }
 
-fn judge_storage(facts: &HealthFacts<'_>, clock: &DisplayClock, found: &mut Findings) {
-    if let Some(watch) = facts.watcher.filter(|w| !w.healthy) {
+fn judge_storage(
+    facts: &HealthFacts<'_>,
+    now_utc: DateTime<Utc>,
+    clock: &DisplayClock,
+    found: &mut Findings,
+) {
+    // An old report says nothing about the backups of today, whether it was good or bad.
+    let is_silent =
+        |checked: DateTime<Utc>| now_utc - checked > Duration::days(WATCHER_SILENT_DAYS);
+    if let Some(watch) = facts.watcher.filter(|w| is_silent(w.checked_at_utc)) {
+        let day = clock.day(watch.checked_at_utc);
+        found.add(
+            HealthLevel::Warning,
+            (
+                format!(
+                    "Der NAS-Wächter hat sich seit dem {day} nicht mehr gemeldet. Läuft er noch?"
+                ),
+                format!("The NAS watcher has not reported since {day}. Is it still running?"),
+            ),
+            ("Details ansehen", "Show details"),
+            "#watcher-details",
+        );
+    } else if let Some(watch) = facts.watcher.filter(|w| !w.healthy) {
         let n = watch.problems.len();
         let day = clock.day(watch.checked_at_utc);
         found.add(
@@ -1478,6 +1501,13 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(level(fx.facts()), HealthLevel::Problem);
+        // A watcher that stopped proves nothing, whatever it reported last.
+        for healthy in [true, false] {
+            let watcher = fx.watcher.as_mut().unwrap();
+            watcher.healthy = healthy;
+            watcher.checked_at_utc = at(7, 11, 0);
+            assert_eq!(level(fx.facts()), warning);
+        }
     }
 
     #[test]
