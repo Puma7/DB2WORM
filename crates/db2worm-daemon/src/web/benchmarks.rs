@@ -82,6 +82,10 @@ pub(super) fn build_benchmark_record_views(
                         is_recommended: !r.is_beta
                             && r.format == rec.recommendation.format
                             && r.level == rec.recommendation.level,
+                        is_fastest: rec
+                            .fastest
+                            .as_ref()
+                            .is_some_and(|f| r.matches_spec(&f.spec)),
                         exceeds_timeout: r.exceeds_timeout_budget,
                         is_chosen,
                     }
@@ -110,6 +114,17 @@ pub(super) fn build_benchmark_record_views(
                 } else {
                     rec.recommendation.reason_en.clone()
                 },
+                fastest_label: rec
+                    .fastest
+                    .as_ref()
+                    .map(|f| f.label.clone())
+                    .unwrap_or_default(),
+                fastest_can_encrypt: rec.fastest.as_ref().is_some_and(|f| f.can_encrypt),
+                fastest_reason: rec
+                    .fastest
+                    .as_ref()
+                    .map(|f| if is_de { &f.reason_de } else { &f.reason_en }.clone())
+                    .unwrap_or_default(),
                 chosen_label,
                 results,
             }
@@ -245,13 +260,13 @@ pub(super) async fn benchmark_run_handler(
     if let Err(err) = validate_benchmark_request(&bench_req, MAX_WEB_SAMPLE_MIB) {
         return Json(serde_json::json!({ "ok": false, "error": err })).into_response();
     }
-    let data_dir = cfg.data_dir.clone();
+    let bench_cfg = cfg.clone();
     let job_op_id = state.coordinator.spawn_serialized_task(
         Arc::clone(&state),
         ScheduledAction::RestoreTest,
         "benchmark:compression".to_string(),
         move |st, op_id| async move {
-            match run_compression_benchmark(&data_dir, &bench_req).await {
+            match run_compression_benchmark(&bench_cfg, &bench_req).await {
                 Ok(rec) => {
                     let msg = format!(
                         "Compression benchmark completed (7-Zip v{}, {} profiles, rec={} L{})",

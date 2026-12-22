@@ -19,9 +19,10 @@ use db2worm_daemon::{
     JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord, PostgreSqlBackupMode,
     RestoreMirrorMode, RestoreMirrorTaskConfig, ScheduledAction, ServerRole, StandbyDbState,
     StandbyStateStore, Theme, UploadAbBenchmarkReport, UploadBenchmarkRunResult,
-    UploadBenchmarkStore, WatcherStatusSnapshot, build_router, capture_config_snapshot,
-    compute_profile_metrics, diagnose_upload_bottleneck, make_detected, save_admin_token_in_vault,
-    save_observed_worm_level, save_secret, select_recommendation,
+    UploadBenchmarkStore, UploadSpeedEstimate, UploadSpeedSource, WatcherStatusSnapshot,
+    add_time_estimates, build_router, capture_config_snapshot, compute_profile_metrics,
+    diagnose_upload_bottleneck, make_detected, save_admin_token_in_vault, save_observed_worm_level,
+    save_secret, select_recommendation,
 };
 use db2worm_storage::{NasVendorProfile, Smb3NegotiatedInfo, TransferDirection};
 use serde::{Deserialize, Serialize};
@@ -899,12 +900,14 @@ impl LabSandbox {
                     encrypted: true,
                     recommendation: select_recommendation(&old_results, 120),
                     results: old_results,
+                    fastest: None,
+                    upload_speed: None,
                     chosen: None,
                     lzlab_version: None,
                     lzlab_sha256_prefix: None,
                     lzlab_simd_path: None,
                 };
-                let new_results = vec![
+                let mut new_results = vec![
                     compute_profile_metrics(
                         ArchiveFormat::SevenZip,
                         0,
@@ -954,6 +957,27 @@ impl LabSandbox {
                         120,
                     ),
                 ];
+                let mut lzl = compute_profile_metrics(
+                    ArchiveFormat::LzLab,
+                    2,
+                    sample_bytes,
+                    9 * 1024 * 1024,
+                    260,
+                    120,
+                );
+                lzl.label = "LZLab compact Zstd L2 +K32".to_string();
+                lzl.lzlab_profile = Some(db2worm_core::LzLabProfile::Compact);
+                lzl.lzlab_codec = Some(db2worm_core::LzLabCodec::Zstd);
+                lzl.parity_k = Some(32);
+                new_results.push(lzl);
+                let upload_speed = UploadSpeedEstimate {
+                    mb_per_sec: 86.0,
+                    source: UploadSpeedSource::Backup,
+                    measured_at_utc: now - Duration::hours(7),
+                };
+                let mut new_recommendation = select_recommendation(&new_results, 120);
+                let fastest =
+                    add_time_estimates(&new_results, &mut new_recommendation, Some(&upload_speed));
                 let new_rec = CompressionBenchmarkRecord {
                     id: OperationId::new(),
                     created_at_utc: now - Duration::hours(6),
@@ -972,8 +996,10 @@ impl LabSandbox {
                     threads: 2,
                     priority: CompressionPriority::BelowNormal,
                     encrypted: true,
-                    recommendation: select_recommendation(&new_results, 120),
+                    recommendation: new_recommendation,
                     results: new_results,
+                    fastest,
+                    upload_speed: Some(upload_speed),
                     chosen: Some(ChosenBenchmarkSetting {
                         format: ArchiveFormat::SevenZip,
                         level: 3,
@@ -1763,7 +1789,7 @@ impl LabSandbox {
 }
 
 fn seed_sample_upload_benchmark(data_dir: &Path, created_at: DateTime<Utc>) -> Result<(), String> {
-    let payload_mib: u32 = 32;
+    let payload_mib: u32 = 1024;
     let payload_bytes = u64::from(payload_mib) * 1024 * 1024;
     let profile_a = UploadBenchmarkRunResult {
         label: "Baseline (64 KiB × 1 stream)".to_string(),
@@ -1773,7 +1799,7 @@ fn seed_sample_upload_benchmark(data_dir: &Path, created_at: DateTime<Utc>) -> R
         active_streams: 1,
         resumes_used: 0,
         bytes_uploaded: payload_bytes,
-        elapsed_ms: 1_540,
+        elapsed_ms: 49_250,
         mb_per_sec: 21.8,
         mbit_per_sec: 174.4,
         cleanup_ok: true,
@@ -1787,7 +1813,7 @@ fn seed_sample_upload_benchmark(data_dir: &Path, created_at: DateTime<Utc>) -> R
         active_streams: 4,
         resumes_used: 0,
         bytes_uploaded: payload_bytes,
-        elapsed_ms: 390,
+        elapsed_ms: 12_480,
         mb_per_sec: 86.0,
         mbit_per_sec: 688.0,
         cleanup_ok: true,
@@ -1823,6 +1849,9 @@ fn seed_sample_upload_benchmark(data_dir: &Path, created_at: DateTime<Utc>) -> R
         speedup_factor,
         preflight_warnings: Vec::new(),
         diagnosis,
+        smb_encryption_baseline: Some(true),
+        warmup_cleanup_warning: None,
+        target_key: None,
     };
     UploadBenchmarkStore::append(data_dir, &report)
         .map(|_| ())

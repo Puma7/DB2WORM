@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::StorageTargetConfig;
 
 /// Maximum size (16 MiB) allowed for unencrypted `--file` test uploads into `_worm_probes/`.
 pub const MAX_TEST_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
@@ -16,18 +17,36 @@ pub struct StorageTestUploadReport {
     pub preflight_warnings: Vec<String>,
 }
 
-/// Default synthetic payload size (`16 MiB`) for the A/B storage upload speed benchmark.
-pub const UPLOAD_AB_BENCHMARK_DEFAULT_MIB: u32 = 16;
-/// Minimum allowed payload size (`1 MiB`) for the A/B upload speed benchmark.
-pub const UPLOAD_AB_BENCHMARK_MIN_MIB: u32 = 1;
-/// Maximum allowed payload size (`64 MiB`) for the A/B upload speed benchmark.
-pub const UPLOAD_AB_BENCHMARK_MAX_MIB: u32 = 64;
+/// Payload size `0` picks the size from the measured link speed. Default of the UI and the CLI.
+pub const UPLOAD_AB_BENCHMARK_AUTO_MIB: u32 = 0;
+/// Maximum allowed payload size (`2 GiB`) for the A/B upload speed benchmark on SMB3 targets.
+pub const UPLOAD_AB_BENCHMARK_MAX_MIB: u32 = 2048;
+/// Maximum payload size (`64 MiB`) for S3 and local targets. Both passes are identical there, and
+/// an S3 bucket with a default Object Lock would keep the test files.
+pub const UPLOAD_AB_BENCHMARK_MAX_GENERIC_MIB: u32 = 64;
+/// Size of the unmeasured warm-up upload, and of the automatic test on S3 and local targets.
+const UPLOAD_AB_WARMUP_MIB: u32 = 16;
+/// Pass length the automatic size aims for. The warm-up reads low, so real passes are shorter.
+const UPLOAD_AB_TARGET_PASS_SECS: f64 = 30.0;
+/// Longest pass a chosen size may take, so the browser does not give up on the request.
+const UPLOAD_AB_MAX_PASS_SECS: f64 = 120.0;
+/// The slower pass must run this long before the result can carry a recommendation. Each transfer
+/// has a fixed start-up time of up to about half a second, which decides shorter tests.
+pub const UPLOAD_AB_MIN_CONCLUSIVE_MS: u64 = 10_000;
+/// Free disk space that must remain beside a large test file.
+const UPLOAD_AB_DISK_RESERVE_BYTES: u64 = 1024 * 1024 * 1024;
 /// Persistent JSON history file stored inside `<data_dir>/`.
 pub const UPLOAD_BENCHMARKS_FILE: &str = "upload_benchmarks.json";
 /// Maximum number of persisted upload A/B benchmark runs kept in `upload_benchmarks.json`.
 pub const MAX_UPLOAD_BENCHMARK_HISTORY: usize = 50;
 
 static UPLOAD_BENCHMARK_STORE_LOCK: Mutex<()> = Mutex::new(());
+/// Two benchmarks at once would measure each other, so they run one after the other.
+static UPLOAD_BENCHMARK_RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Marks the test folders of this process. The cleanup at startup runs in the background and must
+/// not take a benchmark that has already begun for a leftover of an earlier process.
+pub(super) static UPLOAD_BENCHMARK_TMP_PREFIX: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("upload_{}_", OperationId::new()));
 
 /// Parses an explicit `smb_transport_encryption` value strictly (`required` | `auto_in_tailscale`),
 /// rejecting typos instead of silently falling back.
@@ -84,6 +103,28 @@ pub struct UploadAbBenchmarkReport {
     pub preflight_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnosis: Option<UploadBenchmarkDiagnosis>,
+    /// SMB3 encryption of the baseline pass. `smb_encryption_enforced` is the optimized pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_encryption_baseline: Option<bool>,
+    /// Set when the unmeasured warm-up file could not be deleted from the storage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warmup_cleanup_warning: Option<String>,
+    /// [`upload_target_key`] of the measured storage. Missing in runs of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_key: Option<String>,
+}
+
+impl UploadAbBenchmarkReport {
+    /// Test files that are still on the storage, one message each.
+    pub fn cleanup_warnings(&self) -> impl Iterator<Item = &str> {
+        [
+            &self.warmup_cleanup_warning,
+            &self.profile_a.cleanup_warning,
+            &self.profile_b.cleanup_warning,
+        ]
+        .into_iter()
+        .filter_map(|warning| warning.as_deref())
+    }
 }
 
 /// Classifies the primary throughput bottleneck observed during an A/B upload benchmark so
@@ -140,6 +181,38 @@ pub fn diagnose_upload_bottleneck(
             recommendation_de: "Paketverluste auf Netzwerkkarte/VPN, MTU-Fragmentierung und NAS-SMB-Limits prüfen; bei wiederholten Abbrüchen parallel_streams auf 1–2 begrenzen.".to_string(),
         };
     }
+    let slower_pass_ms = profile_a.elapsed_ms.max(profile_b.elapsed_ms);
+    if backend_kind == "smb3" && slower_pass_ms < UPLOAD_AB_MIN_CONCLUSIVE_MS {
+        let secs = slower_pass_ms as f64 / 1000.0;
+        let largest = u64::from(UPLOAD_AB_BENCHMARK_MAX_MIB) * 1024 * 1024;
+        let (recommendation_en, recommendation_de) = if !profile_b.cleanup_ok {
+            (
+                "Keep the current settings. The storage does not let DB2WORM delete test files, so the test stays small.",
+                "Aktuelle Einstellungen beibehalten. Der Speicher lässt DB2WORM keine Testdateien löschen, deshalb bleibt der Test klein.",
+            )
+        } else if profile_b.bytes_uploaded >= largest {
+            (
+                "Keep the current settings. Even the largest test file is through in a few seconds, so this link is not the bottleneck.",
+                "Aktuelle Einstellungen beibehalten. Selbst die größte Testdatei ist in wenigen Sekunden übertragen, die Leitung ist also nicht der Engpass.",
+            )
+        } else {
+            (
+                "Keep the current settings and repeat the test with the size 'Automatic'.",
+                "Aktuelle Einstellungen beibehalten und den Test mit der Größe „Automatisch“ wiederholen.",
+            )
+        };
+        return UploadBenchmarkDiagnosis {
+            code: "test_too_short".to_string(),
+            summary_en: format!(
+                "The slower pass took only {secs:.1} s. In such a short test the start-up time of the transfer decides, not the stream count or block size."
+            ),
+            summary_de: format!(
+                "Der langsamere Lauf dauerte nur {secs:.1} s. Bei so kurzen Tests entscheidet die Anlaufzeit der Übertragung, nicht die Zahl der Streams oder die Blockgröße."
+            ),
+            recommendation_en: recommendation_en.to_string(),
+            recommendation_de: recommendation_de.to_string(),
+        };
+    }
     if backend_kind == "smb3" && speedup_factor < 0.85 {
         return UploadBenchmarkDiagnosis {
             code: "profile_b_regression".to_string(),
@@ -159,8 +232,8 @@ pub fn diagnose_upload_bottleneck(
                 profile_a.mb_per_sec,
                 speedup_factor
             ),
-            recommendation_en: "Reduce `storage.smb_parallel_streams` to 1 (avoids HDD/RAID write contention) and re-test; if still slower, disable `storage.smb_adaptive_large_mtu`.".to_string(),
-            recommendation_de: "`storage.smb_parallel_streams` auf 1 reduzieren (vermeidet HDD-/RAID-Schreibkonflikte) und erneut messen; falls weiter langsamer, `storage.smb_adaptive_large_mtu` deaktivieren.".to_string(),
+            recommendation_en: "Use the faster baseline: set `storage.smb_parallel_streams` to 1 and turn off `storage.smb_adaptive_large_mtu`.".to_string(),
+            recommendation_de: "Die schnellere Basis verwenden: `storage.smb_parallel_streams` auf 1 setzen und `storage.smb_adaptive_large_mtu` ausschalten.".to_string(),
         };
     }
     if backend_kind == "smb3"
@@ -320,6 +393,171 @@ impl UploadBenchmarkStore {
     }
 }
 
+/// File inside `<data_dir>/` with the upload speed of the latest large backup.
+pub const UPLOAD_SPEED_FILE: &str = "upload_speed.json";
+
+/// Where an [`UploadSpeedEstimate`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UploadSpeedSource {
+    Backup,
+    Benchmark,
+}
+
+/// Measured upload speed used to estimate how long an archive needs to reach the storage.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UploadSpeedEstimate {
+    /// Decimal megabytes per second (10^6 B/s).
+    pub mb_per_sec: f64,
+    pub source: UploadSpeedSource,
+    pub measured_at_utc: DateTime<Utc>,
+}
+
+impl UploadSpeedEstimate {
+    /// Minutes needed to upload `gib` GiB.
+    #[must_use]
+    pub fn minutes_for_gib(&self, gib: f64) -> f64 {
+        gib * 1_073.741_824 / self.mb_per_sec.max(0.01) / 60.0
+    }
+}
+
+/// The latest backup measurement as stored in [`UPLOAD_SPEED_FILE`].
+#[derive(Serialize, Deserialize)]
+struct StoredUploadSpeed {
+    target_key: String,
+    #[serde(flatten)]
+    estimate: UploadSpeedEstimate,
+}
+
+/// Identifies where uploads go, so that a speed measured on one storage is never used for another.
+/// A hash, because the history file and API answers need no host names or paths.
+#[must_use]
+pub fn upload_target_key(storage: &StorageTargetConfig) -> String {
+    use sha2::Digest as _;
+    let filled = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    // Same precedence as when the storage is opened: local folder, S3, SMB3.
+    let target = if let Some(path) = &storage.local_path {
+        format!("local|{}", path.display())
+    } else if let Some(endpoint) = filled(&storage.s3_endpoint) {
+        let bucket = filled(&storage.s3_bucket).unwrap_or_default();
+        format!("s3|{}|{bucket}", endpoint.to_ascii_lowercase())
+    } else {
+        let unc = filled(&storage.smb_unc).unwrap_or_default();
+        format!("smb3|{}", unc.replace('/', "\\").to_lowercase())
+    };
+    hex::encode(&sha2::Sha256::digest(target.as_bytes())[..8])
+}
+
+/// Remembers the upload speed of a real backup. Uploads under ten seconds say little and are skipped.
+pub(super) fn save_backup_upload_speed(
+    data_dir: &Path,
+    storage: &StorageTargetConfig,
+    bytes: u64,
+    elapsed: std::time::Duration,
+    now_utc: DateTime<Utc>,
+) {
+    let (mb_per_sec, _) = compute_mb_and_mbit_per_sec(bytes, elapsed);
+    if elapsed.as_millis() < u128::from(UPLOAD_AB_MIN_CONCLUSIVE_MS) || mb_per_sec <= 0.0 {
+        return;
+    }
+    let stored = StoredUploadSpeed {
+        target_key: upload_target_key(storage),
+        estimate: UploadSpeedEstimate {
+            mb_per_sec,
+            source: UploadSpeedSource::Backup,
+            measured_at_utc: now_utc,
+        },
+    };
+    let tmp = data_dir.join(format!(".{UPLOAD_SPEED_FILE}.{}.tmp", OperationId::new()));
+    let saved = serde_json::to_string_pretty(&stored)
+        .map_err(std::io::Error::other)
+        .and_then(|json| std::fs::write(&tmp, json))
+        .and_then(|()| atomic_replace_file(&tmp, &data_dir.join(UPLOAD_SPEED_FILE)));
+    if let Err(err) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        warn!(error = %err, "Failed to save the measured upload speed");
+    }
+}
+
+/// The pass of `run` that used the same connection settings as backups do now. The optimized pass
+/// may have tried settings that were never saved. S3 and local passes have no such settings.
+fn pass_matching_config<'a>(
+    run: &'a UploadAbBenchmarkReport,
+    cfg: &DaemonConfig,
+) -> Option<&'a UploadBenchmarkRunResult> {
+    if run.backend_kind != "smb3" {
+        return Some(&run.profile_b);
+    }
+    let encryption = Some(effective_smb_require_encryption(cfg));
+    let streams = cfg
+        .storage
+        .smb_parallel_streams
+        .clamp(1, SMB_MAX_PARALLEL_STREAMS);
+    [
+        (&run.profile_b, run.smb_encryption_enforced),
+        (&run.profile_a, run.smb_encryption_baseline),
+    ]
+    .into_iter()
+    .find(|(pass, pass_encryption)| {
+        pass.adaptive_large_mtu == cfg.storage.smb_adaptive_large_mtu
+            && pass.requested_streams == streams
+            && *pass_encryption == encryption
+    })
+    .map(|(pass, _)| pass)
+}
+
+/// Best known upload speed for backups with `cfg`: the newer of the latest large backup and the
+/// latest long enough benchmark. A short benchmark only counts while nothing better exists. One
+/// over a relay, to another storage, or with other connection settings never counts.
+#[must_use]
+pub fn latest_upload_speed(cfg: &DaemonConfig) -> Option<UploadSpeedEstimate> {
+    let target_key = upload_target_key(&cfg.storage);
+    let backup = std::fs::read_to_string(cfg.data_dir.join(UPLOAD_SPEED_FILE))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<StoredUploadSpeed>(&raw).ok())
+        .filter(|stored| stored.target_key == target_key)
+        .map(|stored| stored.estimate)
+        .filter(|speed| speed.mb_per_sec > 0.0);
+    // Newest first, each with the information whether the run was long enough.
+    let runs: Vec<(bool, UploadSpeedEstimate)> =
+        UploadBenchmarkStore::load_newest_first(&cfg.data_dir)
+            .unwrap_or_default()
+            .iter()
+            .filter(|run| {
+                run.target_key.as_ref() == Some(&target_key)
+                    && run
+                        .diagnosis
+                        .as_ref()
+                        .is_none_or(|d| d.code != "derp_relay")
+            })
+            .filter_map(|run| {
+                let pass = pass_matching_config(run, cfg).filter(|p| p.mb_per_sec > 0.0)?;
+                let slower_ms = run.profile_a.elapsed_ms.max(run.profile_b.elapsed_ms);
+                let estimate = UploadSpeedEstimate {
+                    mb_per_sec: pass.mb_per_sec,
+                    source: UploadSpeedSource::Benchmark,
+                    measured_at_utc: run.created_at_utc,
+                };
+                Some((slower_ms >= UPLOAD_AB_MIN_CONCLUSIVE_MS, estimate))
+            })
+            .collect();
+    let long_run = runs
+        .iter()
+        .find(|(long, _)| *long)
+        .map(|(_, estimate)| estimate.clone());
+    backup
+        .into_iter()
+        .chain(long_run)
+        .max_by_key(|speed| speed.measured_at_utc)
+        .or_else(|| runs.into_iter().next().map(|(_, estimate)| estimate))
+}
+
 /// Renders a concise terminal summary of an A/B upload benchmark report for headless Linux/Windows CLI.
 #[must_use]
 pub fn render_upload_benchmark_text(report: &UploadAbBenchmarkReport, locale: Locale) -> String {
@@ -438,6 +676,13 @@ pub fn render_upload_benchmark_text(report: &UploadAbBenchmarkReport, locale: Lo
             }
         );
     }
+    for warning in report.cleanup_warnings() {
+        let _ = writeln!(
+            out,
+            "{:<18} {warning}",
+            if is_de { "Bereinigung:" } else { "Cleanup:" }
+        );
+    }
     out
 }
 
@@ -483,12 +728,104 @@ fn compute_mb_and_mbit_per_sec(bytes: u64, elapsed: std::time::Duration) -> (f64
     ((mb_s * 10.0).round() / 10.0, (mbit_s * 10.0).round() / 10.0)
 }
 
-/// Runs a live A/B upload throughput benchmark against the configured storage target using an
-/// incompressible synthetic `.part` payload (`1..=64 MiB`, default `16 MiB`) inside
-/// `<subdir>/_worm_probes/`, deleting each `.part` file immediately after flush+close so WORM
-/// auto-lock never locks benchmark data.
+/// Picks the payload size from the speed of the warm-up upload.
 ///
-/// For SMB3 targets:
+/// `0` (automatic) aims for passes that are long enough to judge. A chosen size is reduced when a
+/// pass would take longer than two minutes.
+fn plan_upload_payload_mib(requested_mib: u32, warmup_mb_per_sec: f64) -> u32 {
+    let mib_for = |secs: f64| (warmup_mb_per_sec * 1_000_000.0 * secs / 1_048_576.0) as u32;
+    if requested_mib == UPLOAD_AB_BENCHMARK_AUTO_MIB {
+        mib_for(UPLOAD_AB_TARGET_PASS_SECS)
+            .next_multiple_of(16)
+            .clamp(UPLOAD_AB_WARMUP_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB)
+    } else {
+        let longest = mib_for(UPLOAD_AB_MAX_PASS_SECS).max(UPLOAD_AB_WARMUP_MIB);
+        requested_mib.min(UPLOAD_AB_BENCHMARK_MAX_MIB).min(longest)
+    }
+}
+
+/// Creates the test file on a blocking thread, large ones only if the disk has room for them.
+async fn create_benchmark_payload(dir: &Path, mib: u32) -> Result<PathBuf, PipelineError> {
+    let bytes = u64::from(mib) * 1024 * 1024;
+    if mib > UPLOAD_AB_BENCHMARK_MAX_GENERIC_MIB
+        && let Err(db2worm_core::CoreError::InsufficientDiskSpace {
+            mount,
+            available_bytes,
+            required_bytes,
+        }) = check_available_space(dir, bytes + UPLOAD_AB_DISK_RESERVE_BYTES)
+    {
+        return Err(PipelineError::InsufficientStagingDisk {
+            mount,
+            available: available_bytes,
+            required: required_bytes,
+        });
+    }
+    let path = dir.join(format!("payload_{mib}.bin"));
+    let build_path = path.clone();
+    tokio::task::spawn_blocking(move || generate_incompressible_benchmark_file(&build_path, bytes))
+        .await
+        .map_err(|e| {
+            PipelineError::Producer(format!("Benchmark payload generator panicked: {e}"))
+        })??;
+    Ok(path)
+}
+
+/// Uploads `payload` once over a connection of its own and deletes the remote file at once.
+async fn run_smb_benchmark_pass(
+    smb: &Smb3Config,
+    payload: &Path,
+    rel: &str,
+    label: String,
+) -> Result<(UploadBenchmarkRunResult, Option<Smb3NegotiatedInfo>), PipelineError> {
+    let backend = Smb3StorageBackend::connect(smb).await?;
+    let negotiated = backend.negotiated_info().await;
+    let started = Instant::now();
+    let written = backend.write_file_from_local(payload, rel).await;
+    let elapsed = started.elapsed();
+    let telemetry = backend.last_upload_telemetry();
+    let mut deleted = backend.delete_file(rel).await;
+    let _ = backend.close().await;
+    if deleted.is_err()
+        && let Ok(retry) = Smb3StorageBackend::connect(smb).await
+    {
+        deleted = match retry.delete_file(rel).await {
+            // The first attempt got through, only its answer was lost.
+            Err(StorageError::NotFound(_)) => Ok(()),
+            result => result,
+        };
+        let _ = retry.close().await;
+    }
+    let bytes_uploaded = written?;
+    let (mb_per_sec, mbit_per_sec) = compute_mb_and_mbit_per_sec(bytes_uploaded, elapsed);
+    let cleanup_warning = deleted
+        .err()
+        .map(|err| format!("Failed to delete '{rel}': {err}"));
+    Ok((
+        UploadBenchmarkRunResult {
+            label,
+            adaptive_large_mtu: smb.adaptive_large_mtu,
+            requested_streams: smb.parallel_streams,
+            effective_chunk_bytes: telemetry.effective_chunk_bytes,
+            active_streams: telemetry.active_streams,
+            resumes_used: telemetry.resumes_used,
+            bytes_uploaded,
+            elapsed_ms: u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
+            mb_per_sec,
+            mbit_per_sec,
+            cleanup_ok: cleanup_warning.is_none(),
+            cleanup_warning,
+        },
+        negotiated,
+    ))
+}
+
+/// Runs a live A/B upload throughput benchmark against the configured storage target using an
+/// incompressible synthetic `.part` payload inside `<subdir>/_worm_probes/`, deleting each `.part`
+/// file immediately after flush+close so WORM auto-lock never locks benchmark data.
+///
+/// For SMB3 targets a small unmeasured upload comes first. It wakes the link and the NAS disks,
+/// sets the automatic payload size (`payload_mib = 0`, up to 2 GiB), and proves that test files can
+/// be deleted. Then follow:
 /// - **Profile A (Baseline):** `64 KiB` fixed chunks × `1` TCP stream using the saved encryption policy
 /// - **Profile B (Optimized):** configured `smb_adaptive_large_mtu` (`256 KiB–1 MiB`) × `smb_parallel_streams` (`1..=4`)
 pub async fn run_storage_ab_upload_benchmark(
@@ -509,9 +846,6 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
     profile_b_smb_encryption_override: Option<crate::config::SmbTransportEncryption>,
 ) -> Result<UploadAbBenchmarkReport, PipelineError> {
     let op_id = OperationId::new();
-    let clamped_mib = payload_mib.clamp(UPLOAD_AB_BENCHMARK_MIN_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB);
-    let payload_bytes = u64::from(clamped_mib) * 1024 * 1024;
-
     cfg.validate_smb_transport_policy()
         .map_err(PipelineError::InvalidStorageConfig)?;
     let mut cfg_b_policy = cfg.clone();
@@ -521,20 +855,14 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
             .validate_smb_transport_policy()
             .map_err(PipelineError::InvalidStorageConfig)?;
     }
-    let preflight = check_network_gate(cfg).await?;
-    let tailscale_link_mode = preflight
-        .target_link_mode
-        .as_ref()
-        .map(|m| m.summary_label());
+    let _run_guard = UPLOAD_BENCHMARK_RUN_LOCK.lock().await;
+    let mut preflight = check_network_gate(cfg).await?;
 
-    let tmp = tempfile::tempdir()?;
-    let payload_path = tmp.path().join(format!("db2worm_ab_payload_{op_id}.bin"));
-    let payload_path_build = payload_path.clone();
-    tokio::task::spawn_blocking(move || {
-        generate_incompressible_benchmark_file(&payload_path_build, payload_bytes)
-    })
-    .await
-    .map_err(|e| PipelineError::Producer(format!("Benchmark payload generator panicked: {e}")))??;
+    let tmp_root = cfg.data_dir.join("benchmark_tmp");
+    std::fs::create_dir_all(&tmp_root)?;
+    let tmp = tempfile::Builder::new()
+        .prefix(UPLOAD_BENCHMARK_TMP_PREFIX.as_str())
+        .tempdir_in(&tmp_root)?;
 
     let root = normalize_rel_path(&cfg.storage.subdir)?;
     let probe_dir = join_rel(&root, "_worm_probes");
@@ -571,109 +899,73 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
         cfg_a.adaptive_large_mtu = false;
         cfg_a.parallel_streams = 1;
         cfg_a.outage_tolerance_secs = 0;
-        let backend_a = Smb3StorageBackend::connect(&cfg_a).await?;
-        let negotiated = backend_a.negotiated_info().await;
-        if let Err(err) = backend_a.ensure_dir(&probe_dir).await {
-            let _ = backend_a.close().await;
-            return Err(PipelineError::Storage(err));
-        }
-        let started_a = Instant::now();
-        let bytes_a = match backend_a.write_file_from_local(&payload_path, &rel_a).await {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = backend_a.delete_file(&rel_a).await;
-                let _ = backend_a.close().await;
-                return Err(PipelineError::Storage(err));
-            }
-        };
-        let elapsed_a = started_a.elapsed();
-        let tel_a = backend_a.last_upload_telemetry();
-        let (cleanup_ok_a, cleanup_warn_a) = match backend_a.delete_file(&rel_a).await {
-            Ok(()) => (true, None),
-            Err(err) => (false, Some(format!("Failed to delete '{rel_a}': {err}"))),
-        };
-        let _ = backend_a.close().await;
-        let (mb_a, mbit_a) = compute_mb_and_mbit_per_sec(bytes_a, elapsed_a);
-        let profile_a = UploadBenchmarkRunResult {
-            label: "Baseline (64 KiB × 1 stream)".to_string(),
-            adaptive_large_mtu: false,
-            requested_streams: 1,
-            effective_chunk_bytes: tel_a.effective_chunk_bytes,
-            active_streams: tel_a.active_streams,
-            resumes_used: tel_a.resumes_used,
-            bytes_uploaded: bytes_a,
-            elapsed_ms: u64::try_from(elapsed_a.as_millis()).unwrap_or(u64::MAX),
-            mb_per_sec: mb_a,
-            mbit_per_sec: mbit_a,
-            cleanup_ok: cleanup_ok_a,
-            cleanup_warning: cleanup_warn_a,
-        };
-
-        // Profile B: Configured Adaptive Large-MTU × N parallel streams (+ optional Profile B encryption override)
-        let target_streams = cfg
+        // Profile B: Configured Adaptive Large-MTU × N parallel streams (+ optional encryption override)
+        let mut cfg_b = cfg_a.clone();
+        cfg_b.require_encryption = require_enc_b;
+        cfg_b.adaptive_large_mtu = cfg.storage.smb_adaptive_large_mtu;
+        cfg_b.parallel_streams = cfg
             .storage
             .smb_parallel_streams
             .clamp(1, SMB_MAX_PARALLEL_STREAMS);
-        let mut cfg_b = Smb3Config::new(unc, user, pass.clone());
-        cfg_b.require_encryption = require_enc_b;
-        cfg_b.adaptive_large_mtu = cfg.storage.smb_adaptive_large_mtu;
-        cfg_b.parallel_streams = target_streams;
-        cfg_b.outage_tolerance_secs = 0;
-        let backend_b = Smb3StorageBackend::connect(&cfg_b).await?;
-        let started_b = Instant::now();
-        let bytes_b = match backend_b.write_file_from_local(&payload_path, &rel_b).await {
-            Ok(b) => b,
-            Err(err) => {
-                let _ = backend_b.delete_file(&rel_b).await;
-                let _ = backend_b.close().await;
-                return Err(PipelineError::Storage(err));
-            }
-        };
-        let elapsed_b = started_b.elapsed();
-        let tel_b = backend_b.last_upload_telemetry();
-        let (cleanup_ok_b, cleanup_warn_b) = match backend_b.delete_file(&rel_b).await {
-            Ok(()) => (true, None),
-            Err(err) => (false, Some(format!("Failed to delete '{rel_b}': {err}"))),
-        };
-        let _ = backend_b.close().await;
-        let (mb_b, mbit_b) = compute_mb_and_mbit_per_sec(bytes_b, elapsed_b);
-        let enc_suffix = if require_enc_a != require_enc_b {
-            if require_enc_b {
-                " · SMB3 AES-GCM"
-            } else {
-                " · WireGuard-only"
-            }
+
+        let setup = Smb3StorageBackend::connect(&cfg_a).await?;
+        let dir_ready = setup.ensure_dir(&probe_dir).await;
+        let _ = setup.close().await;
+        dir_ready?;
+
+        let mut warmup_mib = UPLOAD_AB_WARMUP_MIB;
+        if payload_mib != UPLOAD_AB_BENCHMARK_AUTO_MIB {
+            warmup_mib = warmup_mib.min(payload_mib);
+        }
+        let warmup_payload = create_benchmark_payload(tmp.path(), warmup_mib).await?;
+        let rel_warmup = join_rel(&probe_dir, &format!("db2worm_speedtest_{op_id}_w.part"));
+        let (warmup, _) =
+            run_smb_benchmark_pass(&cfg_a, &warmup_payload, &rel_warmup, "Warm-up".to_string())
+                .await?;
+        // Tailscale often starts on a relay after a pause and is direct once data flows.
+        if let Ok(after_warmup) = check_network_gate(cfg).await {
+            preflight = after_warmup;
+        }
+        let tailscale_link_mode = preflight
+            .target_link_mode
+            .as_ref()
+            .map(|m| m.summary_label());
+        // A storage that keeps test files gets no large ones.
+        let payload_mib_used = if warmup.cleanup_ok {
+            plan_upload_payload_mib(payload_mib, warmup.mb_per_sec)
         } else {
-            ""
+            warmup_mib
         };
-        let profile_b = UploadBenchmarkRunResult {
-            label: format!(
-                "{} × {} stream(s){enc_suffix}",
-                if cfg.storage.smb_adaptive_large_mtu {
-                    "Adaptive Large-MTU"
-                } else {
-                    "64 KiB"
-                },
-                target_streams
-            ),
-            adaptive_large_mtu: cfg.storage.smb_adaptive_large_mtu,
-            requested_streams: target_streams,
-            effective_chunk_bytes: tel_b.effective_chunk_bytes,
-            active_streams: tel_b.active_streams,
-            resumes_used: tel_b.resumes_used,
-            bytes_uploaded: bytes_b,
-            elapsed_ms: u64::try_from(elapsed_b.as_millis()).unwrap_or(u64::MAX),
-            mb_per_sec: mb_b,
-            mbit_per_sec: mbit_b,
-            cleanup_ok: cleanup_ok_b,
-            cleanup_warning: cleanup_warn_b,
+        let payload = if payload_mib_used == warmup_mib {
+            warmup_payload
+        } else {
+            create_benchmark_payload(tmp.path(), payload_mib_used).await?
         };
 
-        let raw_speedup = if elapsed_b.as_secs_f64() > 0.0 {
-            elapsed_a.as_secs_f64() / elapsed_b.as_secs_f64()
-        } else {
-            1.0
+        let (profile_a, negotiated) = run_smb_benchmark_pass(
+            &cfg_a,
+            &payload,
+            &rel_a,
+            "Baseline (64 KiB × 1 stream)".to_string(),
+        )
+        .await?;
+        let enc_suffix = match (require_enc_a, require_enc_b) {
+            (false, true) => " · SMB3 AES-GCM",
+            (true, false) => " · WireGuard-only",
+            _ => "",
         };
+        let label_b = format!(
+            "{} × {} stream(s){enc_suffix}",
+            if cfg_b.adaptive_large_mtu {
+                "Adaptive Large-MTU"
+            } else {
+                "64 KiB"
+            },
+            cfg_b.parallel_streams
+        );
+        let (profile_b, _) = run_smb_benchmark_pass(&cfg_b, &payload, &rel_b, label_b).await?;
+
+        let raw_speedup = profile_a.elapsed_ms as f64 / profile_b.elapsed_ms.max(1) as f64;
         let speedup_factor = (raw_speedup * 100.0).round() / 100.0;
         let diagnosis = Some(diagnose_upload_bottleneck(
             "smb3",
@@ -687,8 +979,8 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
             operation_id: op_id,
             created_at_utc: Utc::now(),
             backend_kind: "smb3".to_string(),
-            payload_mib: clamped_mib,
-            payload_bytes,
+            payload_mib: payload_mib_used,
+            payload_bytes: u64::from(payload_mib_used) * 1024 * 1024,
             negotiated,
             tailscale_link_mode,
             smb_encryption_enforced: Some(require_enc_b),
@@ -697,12 +989,26 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
             speedup_factor,
             preflight_warnings: preflight.warnings,
             diagnosis,
+            smb_encryption_baseline: Some(require_enc_a),
+            warmup_cleanup_warning: warmup.cleanup_warning,
+            target_key: Some(upload_target_key(&cfg.storage)),
         };
         if let Err(err) = UploadBenchmarkStore::append(&cfg.data_dir, &report) {
             warn!(operation_id = %op_id, error = %err, "Failed persisting upload benchmark history");
         }
         return Ok(report);
     }
+
+    let tailscale_link_mode = preflight
+        .target_link_mode
+        .as_ref()
+        .map(|m| m.summary_label());
+    let payload_mib_used = if payload_mib == UPLOAD_AB_BENCHMARK_AUTO_MIB {
+        UPLOAD_AB_WARMUP_MIB
+    } else {
+        payload_mib.min(UPLOAD_AB_BENCHMARK_MAX_GENERIC_MIB)
+    };
+    let payload_path = create_benchmark_payload(tmp.path(), payload_mib_used).await?;
 
     // Local or S3 backend: execute two clean back-to-back `.part` passes with immediate cleanup.
     let backend = open_configured_storage_interactive(cfg, smb_password, None).await?;
@@ -779,8 +1085,8 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
         operation_id: op_id,
         created_at_utc: Utc::now(),
         backend_kind,
-        payload_mib: clamped_mib,
-        payload_bytes,
+        payload_mib: payload_mib_used,
+        payload_bytes: u64::from(payload_mib_used) * 1024 * 1024,
         negotiated: None,
         tailscale_link_mode,
         smb_encryption_enforced: None,
@@ -789,6 +1095,9 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
         speedup_factor,
         preflight_warnings: preflight.warnings,
         diagnosis,
+        smb_encryption_baseline: None,
+        warmup_cleanup_warning: None,
+        target_key: Some(upload_target_key(&cfg.storage)),
     };
     if let Err(err) = UploadBenchmarkStore::append(&cfg.data_dir, &report) {
         warn!(operation_id = %op_id, error = %err, "Failed persisting upload benchmark history");
@@ -1017,4 +1326,23 @@ pub async fn cleanup_expired_worm_probes(
         }
     }
     removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_upload_payload_mib;
+
+    #[test]
+    fn payload_size_follows_the_link_speed() {
+        // Automatic: about 30 seconds per pass, in steps of 16 MiB, between 16 MiB and 2 GiB.
+        assert_eq!(plan_upload_payload_mib(0, 40.0), 1152);
+        assert_eq!(plan_upload_payload_mib(0, 0.1), 16);
+        assert_eq!(plan_upload_payload_mib(0, 900.0), 2048);
+        // Chosen: kept unless a pass would take more than two minutes.
+        assert_eq!(plan_upload_payload_mib(1024, 40.0), 1024);
+        assert_eq!(plan_upload_payload_mib(1024, 2.0), 228);
+        assert_eq!(plan_upload_payload_mib(1024, 0.01), 16);
+        assert_eq!(plan_upload_payload_mib(1, 0.01), 1);
+        assert_eq!(plan_upload_payload_mib(9999, 900.0), 2048);
+    }
 }

@@ -8,7 +8,7 @@ use db2worm_daemon::{
     DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, JobExecutionOptions,
     MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat, ScheduledAction,
     SecretSource, ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
-    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, anchor_relative_data_dir, archive_postgres_wal_segment,
+    UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir, archive_postgres_wal_segment,
     build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
     default_benchmark_profiles, execute_named_backup_job_with_override,
     execute_scheduled_action_with_job_options, execute_standby_mirror_task,
@@ -166,8 +166,8 @@ enum Commands {
     BenchmarkUpload {
         #[arg(long, default_value = "db2worm.toml")]
         config: PathBuf,
-        /// Synthetic incompressible payload size in MiB (1..=64).
-        #[arg(long, default_value_t = UPLOAD_AB_BENCHMARK_DEFAULT_MIB)]
+        /// Test file size in MiB (up to 2048 for SMB3, 64 for S3 and local folders). 0 picks the size from the link speed.
+        #[arg(long, default_value_t = UPLOAD_AB_BENCHMARK_AUTO_MIB)]
         mib: u32,
         /// Override Profile B SMB3 parallel stream count (1..=4).
         #[arg(long)]
@@ -1148,7 +1148,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 lzlab: lzlab_opt,
                 include_lzlab,
             };
-            let record = run_compression_benchmark(&cfg.data_dir, &req).await?;
+            let record = run_compression_benchmark(&cfg, &req).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&record)?);
             } else {

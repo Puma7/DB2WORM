@@ -2148,10 +2148,7 @@ pub(super) async fn benchmark_storage_upload_handler(
         }
         profile_b_enc_override = Some(mode);
     }
-    let payload_mib = req
-        .payload_mib
-        .filter(|&v| v > 0)
-        .unwrap_or(UPLOAD_AB_BENCHMARK_DEFAULT_MIB);
+    let payload_mib = req.payload_mib.unwrap_or(UPLOAD_AB_BENCHMARK_AUTO_MIB);
 
     let smb_pw = if let Some(pw) = req.smb_password_once.filter(|s| !s.is_empty()) {
         Some(SecretString::new(pw))
@@ -2163,15 +2160,33 @@ pub(super) async fn benchmark_storage_upload_handler(
             .flatten()
     };
 
-    match run_storage_ab_upload_benchmark_with_options(
-        &bench_cfg,
-        smb_pw.as_ref(),
-        payload_mib,
-        profile_b_enc_override,
-    )
+    // On its own task, so closing the page does not leave a test file on the storage.
+    let backups_before = state.coordinator.running_jobs_count();
+    let task_pw = smb_pw.clone();
+    let outcome = tokio::spawn(async move {
+        run_storage_ab_upload_benchmark_with_options(
+            &bench_cfg,
+            task_pw.as_ref(),
+            payload_mib,
+            profile_b_enc_override,
+        )
+        .await
+    })
     .await
-    {
-        Ok(report) => {
+    .unwrap_or_else(|err| {
+        Err(PipelineError::Producer(format!(
+            "Upload benchmark task failed: {err}"
+        )))
+    });
+    match outcome {
+        Ok(mut report) => {
+            if backups_before + state.coordinator.running_jobs_count() > 0 {
+                report.preflight_warnings.push(say!(
+                    ui_locale,
+                    "Während der Messung lief ein anderer Auftrag. Wiederhole den Test, wenn nichts läuft.",
+                    "Another job ran during the test. Repeat it when nothing is running."
+                ));
+            }
             let summary = match ui_locale {
                 Locale::De => format!(
                     "A/B-Benchmark ({} MiB): Basis {:.1} MB/s ({:.1} Mbit/s) → Optimiert {:.1} MB/s ({:.1} Mbit/s) · Faktor {:.2}×",

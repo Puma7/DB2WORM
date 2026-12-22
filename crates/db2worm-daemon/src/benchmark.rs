@@ -15,8 +15,10 @@ use db2worm_core::{
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+use crate::config::DaemonConfig;
 use crate::config::ensure_lzlab_self_tested;
 use crate::jobs::{ArchiveFormat, CompressionPriority};
+use crate::pipeline::{UploadSpeedEstimate, UploadSpeedSource, latest_upload_speed};
 
 /// Persistent JSON history file stored inside `<data_dir>/`.
 pub const COMPRESSION_BENCHMARKS_FILE: &str = "compression_benchmarks.json";
@@ -260,6 +262,19 @@ pub struct BenchmarkRecommendation {
     pub reason_de: String,
 }
 
+/// Profile that is done first when packing and upload are added up, unencrypted `.lzl` included.
+/// Shown beside [`BenchmarkRecommendation`], which only considers formats that can be encrypted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastestBenchmarkProfile {
+    #[serde(flatten)]
+    pub spec: BenchmarkProfileSpec,
+    pub label: String,
+    /// `false` for `.lzl`, which lies on the storage unencrypted.
+    pub can_encrypt: bool,
+    pub reason_en: String,
+    pub reason_de: String,
+}
+
 /// Records which compression setting the operator chose from a historical benchmark run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChosenBenchmarkSetting {
@@ -300,6 +315,12 @@ pub struct CompressionBenchmarkRecord {
     pub encrypted: bool,
     pub results: Vec<BenchmarkProfileResult>,
     pub recommendation: BenchmarkRecommendation,
+    /// `None` when `recommendation` is the fastest profile as well, and in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fastest: Option<FastestBenchmarkProfile>,
+    /// Upload speed behind the time estimates, if one was measured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_speed: Option<UploadSpeedEstimate>,
     #[serde(default)]
     pub chosen: Option<ChosenBenchmarkSetting>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -754,6 +775,151 @@ pub fn select_recommendation(
     }
 }
 
+impl BenchmarkProfileResult {
+    /// `true` when this row was measured with exactly the settings in `spec`.
+    #[must_use]
+    pub fn matches_spec(&self, spec: &BenchmarkProfileSpec) -> bool {
+        self.format == spec.format
+            && self.level == spec.level
+            && self.lzlab_profile == spec.lzlab_profile
+            && self.lzlab_codec == spec.lzlab_codec
+            && self.parity_k == spec.parity_k
+    }
+
+    /// Projected minutes for packing plus upload. Without a known speed only packing counts.
+    fn total_minutes(&self, speed: Option<&UploadSpeedEstimate>) -> f64 {
+        self.projected_duration_minutes
+            + speed.map_or(0.0, |s| s.minutes_for_gib(self.projected_archive_gb))
+    }
+
+    /// "packing ~17 min + upload ~22 min = ~39 min" in English and German.
+    fn describe_total(&self, speed: Option<&UploadSpeedEstimate>) -> (String, String) {
+        let pack = self.projected_duration_minutes;
+        let Some(speed) = speed else {
+            return (
+                format!("packing ~{pack:.0} min"),
+                format!("Packen ~{pack:.0} Min."),
+            );
+        };
+        let upload = speed.minutes_for_gib(self.projected_archive_gb);
+        let total = self.total_minutes(Some(speed));
+        (
+            format!("packing ~{pack:.0} min + upload ~{upload:.0} min = ~{total:.0} min"),
+            format!("Packen ~{pack:.0} Min. + Upload ~{upload:.0} Min. = ~{total:.0} Min."),
+        )
+    }
+}
+
+/// Totals this close to the best one count as equally fast. A repeated run differs by as much.
+const EQUALLY_FAST_FACTOR: f64 = 1.05;
+/// Archives this close to the smallest one count as equally small.
+const EQUALLY_SMALL_FACTOR: f64 = 1.01;
+/// Without a known upload speed, larger archives than this are no candidates for the fastest
+/// profile: their upload would eat up the time saved while packing.
+const MAX_SIZE_FACTOR_WITHOUT_SPEED: f64 = 1.25;
+
+/// Adds the upload time to `recommendation` and names the profile with the shortest total time.
+///
+/// Profiles that would hit the time limit of the archiver are never named. Among equally fast
+/// profiles the smallest archive wins, then the order of measurement. Returns
+/// `None` when the recommended profile is among the fastest, so nobody gives up encryption for a
+/// minute.
+#[must_use]
+pub fn add_time_estimates(
+    results: &[BenchmarkProfileResult],
+    recommendation: &mut BenchmarkRecommendation,
+    speed: Option<&UploadSpeedEstimate>,
+) -> Option<FastestBenchmarkProfile> {
+    let recommended = results.iter().find(|r| {
+        !r.is_beta && r.format == recommendation.format && r.level == recommendation.level
+    })?;
+    let in_time = || results.iter().filter(|r| !r.exceeds_timeout_budget);
+    let smallest_gb = in_time()
+        .map(|r| r.projected_archive_gb)
+        .fold(f64::INFINITY, f64::min);
+    let candidates: Vec<&BenchmarkProfileResult> = in_time()
+        .filter(|r| {
+            speed.is_some() || r.projected_archive_gb <= smallest_gb * MAX_SIZE_FACTOR_WITHOUT_SPEED
+        })
+        .collect();
+    let best_total = candidates
+        .iter()
+        .map(|r| r.total_minutes(speed))
+        .fold(f64::INFINITY, f64::min);
+
+    let (source_en, source_de) = match speed {
+        Some(s) => {
+            let (from_en, from_de) = match s.source {
+                UploadSpeedSource::Backup => ("the last large backup", "letztes großes Backup"),
+                UploadSpeedSource::Benchmark => ("the upload benchmark", "Upload-Benchmark"),
+            };
+            (
+                format!("Upload at {:.0} MB/s ({from_en}).", s.mb_per_sec),
+                format!("Upload mit {:.0} MB/s ({from_de}).", s.mb_per_sec),
+            )
+        }
+        None => (
+            "Upload time unknown until a large backup or the upload benchmark has run.".to_string(),
+            "Upload-Zeit unbekannt, bis ein großes Backup oder der Upload-Benchmark gelaufen ist."
+                .to_string(),
+        ),
+    };
+    let (time_en, time_de) = recommended.describe_total(speed);
+    recommendation
+        .reason_en
+        .push_str(&format!(" Time: {time_en}. {source_en}"));
+    recommendation
+        .reason_de
+        .push_str(&format!(" Zeit: {time_de} {source_de}"));
+
+    let limit = best_total * EQUALLY_FAST_FACTOR;
+    if recommended.total_minutes(speed) <= limit {
+        return None;
+    }
+    let equally_fast: Vec<&BenchmarkProfileResult> = candidates
+        .into_iter()
+        .filter(|r| r.total_minutes(speed) <= limit)
+        .collect();
+    let smallest_fast_gb = equally_fast
+        .iter()
+        .map(|r| r.projected_archive_gb)
+        .fold(f64::INFINITY, f64::min);
+    let fastest = equally_fast
+        .into_iter()
+        .find(|r| r.projected_archive_gb <= smallest_fast_gb * EQUALLY_SMALL_FACTOR)?;
+
+    let can_encrypt = fastest.format != ArchiveFormat::LzLab;
+    let saved = recommended.total_minutes(speed) - fastest.total_minutes(speed);
+    let (time_en, time_de) = fastest.describe_total(speed);
+    let (warning_en, warning_de) = if can_encrypt {
+        ("", "")
+    } else {
+        (
+            " Not encrypted: whoever can read the storage can read the backup. Encryption must be turned off for the job.",
+            " Nicht verschlüsselt: Wer den Speicher lesen kann, kann das Backup lesen. Im Job muss die Verschlüsselung ausgeschaltet sein.",
+        )
+    };
+    Some(FastestBenchmarkProfile {
+        spec: BenchmarkProfileSpec {
+            format: fastest.format,
+            level: fastest.level,
+            lzlab_profile: fastest.lzlab_profile,
+            lzlab_codec: fastest.lzlab_codec,
+            parity_k: fastest.parity_k,
+        },
+        label: fastest.label.clone(),
+        can_encrypt,
+        reason_en: format!(
+            "Time: {time_en}, ~{:.1} GiB. Saves ~{saved:.0} min vs {}.{warning_en}",
+            fastest.projected_archive_gb, recommended.label
+        ),
+        reason_de: format!(
+            "Zeit: {time_de}, ~{:.1} GiB. Spart ~{saved:.0} Min. gegenüber {}.{warning_de}",
+            fastest.projected_archive_gb, recommended.label
+        ),
+    })
+}
+
 /// Atomic JSON store persisting compression benchmark history (`compression_benchmarks.json`).
 pub struct CompressionBenchmarkStore;
 
@@ -954,10 +1120,12 @@ impl Drop for TempDirGuard {
 
 /// Runs all requested compression profiles sequentially, deletes temporary archives immediately,
 /// and appends the complete record (including 7-Zip version & hash prefix) to persistent history.
+/// Only an upload speed that fits the storage and connection settings in `cfg` is used.
 pub async fn run_compression_benchmark(
-    data_dir: &Path,
+    cfg: &DaemonConfig,
     req: &CompressionBenchmarkRequest,
 ) -> Result<CompressionBenchmarkRecord, String> {
+    let data_dir = cfg.data_dir.as_path();
     validate_benchmark_request(req, MAX_SAMPLE_MIB)?;
     let op_id = OperationId::new();
     let work_dir = data_dir.join("benchmark_tmp").join(op_id.to_string());
@@ -1193,7 +1361,12 @@ pub async fn run_compression_benchmark(
         results.push(m);
     }
 
-    let recommendation = select_recommendation(&results, req.projected_db_gb);
+    let mut recommendation = select_recommendation(&results, req.projected_db_gb);
+    let speed_cfg = cfg.clone();
+    let upload_speed = tokio::task::spawn_blocking(move || latest_upload_speed(&speed_cfg))
+        .await
+        .map_err(|e| format!("load upload speed task failed: {e}"))?;
+    let fastest = add_time_estimates(&results, &mut recommendation, upload_speed.as_ref());
     let cpu_count = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -1215,6 +1388,8 @@ pub async fn run_compression_benchmark(
         encrypted: req.encrypted,
         results,
         recommendation,
+        fastest,
+        upload_speed,
         chosen: None,
         lzlab_version,
         lzlab_sha256_prefix,
@@ -1321,6 +1496,13 @@ pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale
         {
             note.push_str(if is_de { "EMPFOHLEN" } else { "RECOMMENDED" });
         }
+        if record
+            .fastest
+            .as_ref()
+            .is_some_and(|f| r.matches_spec(&f.spec))
+        {
+            note.push_str(if is_de { "AM SCHNELLSTEN" } else { "FASTEST" });
+        }
         if r.exceeds_timeout_budget {
             if !note.is_empty() {
                 note.push(' ');
@@ -1348,6 +1530,14 @@ pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale
             "Recommendation: {}\n",
             record.recommendation.reason_en
         ));
+    }
+    if let Some(fastest) = &record.fastest {
+        let (title, reason) = if is_de {
+            ("Am schnellsten", &fastest.reason_de)
+        } else {
+            ("Fastest", &fastest.reason_en)
+        };
+        out.push_str(&format!("{title}: {} - {reason}\n", fastest.label));
     }
     out
 }
@@ -1630,6 +1820,8 @@ mod tests {
             encrypted: true,
             results: vec![store_overhead, fast_small, too_slow],
             recommendation: rec,
+            fastest: None,
+            upload_speed: None,
             chosen: None,
             lzlab_version: None,
             lzlab_sha256_prefix: None,
@@ -1639,6 +1831,136 @@ mod tests {
         let de = render_benchmark_text(&record, Locale::De);
         assert!(en.contains("RECOMMENDED") && en.contains(">3.5h!") && en.contains("v26.06"));
         assert!(de.contains("EMPFOHLEN") && de.contains(">3.5h!") && de.contains("ERP_FULL.bak"));
+    }
+
+    #[test]
+    fn fastest_profile_counts_the_upload_and_says_when_it_is_not_encrypted() {
+        let row = |format, level, ratio: f64, mib_per_sec: f64| {
+            let sample = 32 * MIB;
+            compute_profile_metrics(
+                format,
+                level,
+                sample,
+                (sample as f64 * ratio) as u64,
+                (32_000.0 / mib_per_sec) as u64,
+                138,
+            )
+        };
+        let lzl = |profile, codec, ratio, mib_per_sec| {
+            let mut r = row(ArchiveFormat::LzLab, 2, ratio, mib_per_sec);
+            r.lzlab_profile = Some(profile);
+            r.lzlab_codec = Some(codec);
+            r.parity_k = Some(32);
+            r.label = format!("LZLab {} {}", profile.as_str(), codec.as_str());
+            r
+        };
+        let speed = |mb_per_sec, source| UploadSpeedEstimate {
+            mb_per_sec,
+            source,
+            measured_at_utc: Utc::now(),
+        };
+        let seven_zip = vec![
+            row(ArchiveFormat::SevenZip, 0, 1.0, 273.5),
+            row(ArchiveFormat::SevenZip, 1, 0.281, 57.6),
+            row(ArchiveFormat::SevenZip, 3, 0.280, 32.8),
+        ];
+        let mut all = seven_zip.clone();
+        all.extend([
+            lzl(LzLabProfile::Compact, LzLabCodec::ZstdFast1, 0.316, 146.8),
+            lzl(LzLabProfile::Compact, LzLabCodec::Zstd, 0.309, 138.5),
+            lzl(LzLabProfile::Hybrid, LzLabCodec::Zstd, 0.3085, 142.9),
+            lzl(LzLabProfile::Compact, LzLabCodec::Lz4, 0.339, 155.3),
+        ]);
+
+        // The recommendation stays encrypted. Among equally fast rows the smallest archive wins,
+        // and among equally small ones the first, so noise does not change the answer.
+        let mut rec = select_recommendation(&all, 138);
+        let nas = speed(34.0, UploadSpeedSource::Backup);
+        let fastest = add_time_estimates(&all, &mut rec, Some(&nas)).unwrap();
+        assert_eq!((rec.format, rec.level), (ArchiveFormat::SevenZip, 1));
+        assert!(
+            rec.reason_en.ends_with(
+                " Time: packing ~41 min + upload ~20 min = ~61 min. Upload at 34 MB/s (the last large backup)."
+            ),
+            "{}",
+            rec.reason_en
+        );
+        assert!(rec.reason_de.contains("= ~61 Min. Upload mit 34 MB/s"));
+        assert_eq!(fastest.label, "LZLab compact zstd");
+        assert!(all[4].matches_spec(&fastest.spec));
+        assert_eq!(
+            all.iter().filter(|r| r.matches_spec(&fastest.spec)).count(),
+            1
+        );
+        assert!(!fastest.can_encrypt);
+        assert!(
+            fastest.reason_en.starts_with(
+                "Time: packing ~17 min + upload ~22 min = ~39 min, ~42.6 GiB. Saves ~22 min vs 7z L1. Not encrypted"
+            ),
+            "{}",
+            fastest.reason_en
+        );
+        assert!(
+            fastest
+                .reason_de
+                .contains("Spart ~22 Min. gegenüber 7z L1. Nicht verschlüsselt")
+        );
+
+        // On a very fast link storing without compression wins, and that can be encrypted.
+        let mut rec = select_recommendation(&seven_zip, 138);
+        let lan = speed(1_000.0, UploadSpeedSource::Benchmark);
+        let store = add_time_estimates(&seven_zip, &mut rec, Some(&lan)).unwrap();
+        assert_eq!(store.spec.level, 0);
+        assert!(store.can_encrypt);
+        assert!(!store.reason_en.contains("Not encrypted"));
+        assert!(rec.reason_en.contains("the upload benchmark"));
+
+        // Without a known speed the uncompressed archive is no candidate and the text says why.
+        let mut rec = select_recommendation(&seven_zip, 138);
+        assert_eq!(add_time_estimates(&seven_zip, &mut rec, None), None);
+        assert!(
+            rec.reason_en
+                .contains("packing ~41 min. Upload time unknown")
+        );
+        assert!(rec.reason_de.contains("Upload-Zeit unbekannt"));
+        let mut rec = select_recommendation(&all, 138);
+        let unknown = add_time_estimates(&all, &mut rec, None).unwrap();
+        assert_eq!(unknown.label, "LZLab compact lz4");
+        assert!(
+            unknown
+                .reason_en
+                .starts_with("Time: packing ~15 min, ~46.8 GiB.")
+        );
+
+        // Nobody has to give up encryption for a minute.
+        let close = vec![
+            row(ArchiveFormat::SevenZip, 1, 0.281, 100.0),
+            lzl(LzLabProfile::Compact, LzLabCodec::Zstd, 0.30, 110.0),
+        ];
+        let mut rec = select_recommendation(&close, 138);
+        assert_eq!(add_time_estimates(&close, &mut rec, Some(&nas)), None);
+        assert_eq!(add_time_estimates(&[], &mut rec, Some(&nas)), None);
+
+        // On a very slow link the smallest archive would win, but its packing hits the time limit.
+        let slow = vec![
+            row(ArchiveFormat::SevenZip, 1, 0.281, 57.6),
+            row(ArchiveFormat::SevenZip, 5, 0.1, 10.0),
+        ];
+        assert!(slow[1].exceeds_timeout_budget);
+        let link = speed(0.5, UploadSpeedSource::Backup);
+        assert!(slow[1].total_minutes(Some(&link)) < slow[0].total_minutes(Some(&link)));
+        let mut rec = select_recommendation(&slow, 138);
+        assert_eq!(add_time_estimates(&slow, &mut rec, Some(&link)), None);
+        assert_eq!(add_time_estimates(&slow[1..], &mut rec, Some(&link)), None);
+
+        // The stored form is flat, and records without the new fields still load.
+        let json = serde_json::to_value(&fastest).unwrap();
+        assert_eq!(json["format"], "lz_lab");
+        assert_eq!(json["lzlab_profile"], "compact");
+        assert_eq!(
+            serde_json::from_value::<FastestBenchmarkProfile>(json).unwrap(),
+            fastest
+        );
     }
 
     #[test]
@@ -1676,6 +1998,8 @@ mod tests {
                 encrypted: false,
                 results: Vec::new(),
                 recommendation: select_recommendation(&[], 120),
+                fastest: None,
+                upload_speed: None,
                 chosen: None,
                 lzlab_version: None,
                 lzlab_sha256_prefix: None,
@@ -1848,6 +2172,13 @@ mod tests {
         assert_eq!(sz_lzf.chosen.as_ref().unwrap().parity_k, Some(32));
     }
 
+    fn cfg_in(data_dir: &Path) -> DaemonConfig {
+        DaemonConfig {
+            data_dir: data_dir.to_path_buf(),
+            ..Default::default()
+        }
+    }
+
     #[tokio::test]
     async fn run_compression_benchmark_executes_real_7zip_and_cleans_temp_files() {
         if SevenZipConfig::discover().is_err() {
@@ -1871,7 +2202,9 @@ mod tests {
             lzlab: None,
             include_lzlab: false,
         };
-        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        let rec = run_compression_benchmark(&cfg_in(tmp.path()), &req)
+            .await
+            .unwrap();
         assert_eq!(rec.results.len(), 2);
         assert!(rec.results.iter().all(|r| r.archive_size_bytes > 0));
         assert!(!rec.seven_zip_sha256_prefix.is_empty());
@@ -1895,7 +2228,7 @@ mod tests {
             profiles: vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 0)],
             ..req
         };
-        let rec2 = run_compression_benchmark(tmp.path(), &req_file)
+        let rec2 = run_compression_benchmark(&cfg_in(tmp.path()), &req_file)
             .await
             .unwrap();
         assert_eq!(
@@ -1953,7 +2286,9 @@ mod tests {
             lzlab: Some(lzlab),
             include_lzlab: false,
         };
-        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        let rec = run_compression_benchmark(&cfg_in(tmp.path()), &req)
+            .await
+            .unwrap();
         assert_eq!(rec.results.len(), 3);
         assert!(
             rec.results
@@ -1978,7 +2313,7 @@ mod tests {
             ..req.clone()
         };
         assert!(
-            run_compression_benchmark(tmp.path(), &missing_lz_req)
+            run_compression_benchmark(&cfg_in(tmp.path()), &missing_lz_req)
                 .await
                 .is_err()
         );
@@ -1991,7 +2326,7 @@ mod tests {
                 include_lzlab: true,
                 ..req
             };
-            let mixed = run_compression_benchmark(tmp.path(), &mixed_req)
+            let mixed = run_compression_benchmark(&cfg_in(tmp.path()), &mixed_req)
                 .await
                 .unwrap();
             assert_eq!(mixed.results.len(), 6);
@@ -2075,7 +2410,9 @@ mod tests {
             lzlab: Some(lzlab),
             include_lzlab: false,
         };
-        let rec = run_compression_benchmark(tmp.path(), &req).await.unwrap();
+        let rec = run_compression_benchmark(&cfg_in(tmp.path()), &req)
+            .await
+            .unwrap();
         assert_eq!(rec.lzlab_version.as_deref(), Some("0.7.5"));
         assert_eq!(rec.results.len(), 2);
         assert!(rec.results[0].label.contains("adaptive"));

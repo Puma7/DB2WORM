@@ -50,7 +50,7 @@ cargo run -p db2worm-daemon -- init-config --output ./tmp-test.toml
 cargo run -p db2worm-daemon -- test-storage --config ./tmp-test.toml
 
 # 3b. Run the live A/B storage upload benchmark (records history & bottleneck diagnosis) and inspect terminal status
-cargo run -p db2worm-daemon -- benchmark-upload --config ./tmp-test.toml --mib 16
+cargo run -p db2worm-daemon -- benchmark-upload --config ./tmp-test.toml
 cargo run -p db2worm-daemon -- status --config ./tmp-test.toml
 
 # 4. Run the live 6-barrier pre-flight check (MS SQL, PostgreSQL, storage & secrets)

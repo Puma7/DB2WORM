@@ -227,6 +227,26 @@ class StandbyTests(PageChecks, LabTestCase):
         self.assertIsNone(takeover.get_attribute("open"))
 
 
+class BenchmarkTests(LabTestCase):
+    scenario = "windows-prod-safe-onboarding"
+
+    def test_benchmark_suggests_an_encrypted_and_the_fastest_profile(self):
+        for lang, title, warning in [
+            ("en", "Fastest, without encryption", "Not encrypted"),
+            ("de", "Am schnellsten, ohne Verschlüsselung", "Nicht verschlüsselt"),
+        ]:
+            page = self.open("/backup-jobs", lang)
+            page.locator("#compression-benchmark-card > summary").click()
+            page.evaluate("refreshBenchmarkHistory()")
+            boxes = page.locator(".bench-suggestion")
+            expect(boxes).to_have_count(2)
+            expect(boxes.nth(0)).to_contain_text("7z L")
+            expect(boxes.nth(1)).to_contain_text(title)
+            expect(boxes.nth(1)).to_contain_text("LZLab compact")
+            expect(boxes.nth(1)).to_contain_text(warning)
+            self.assert_clean(page)
+
+
 class LoginTests(LabTestCase):
     scenario = "remote-auth-login"
 

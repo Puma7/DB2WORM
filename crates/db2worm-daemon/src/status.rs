@@ -1704,6 +1704,8 @@ mod tests {
             encrypted: true,
             recommendation: crate::benchmark::select_recommendation(&old_res, 50),
             results: old_res,
+            fastest: None,
+            upload_speed: None,
             chosen: None,
             lzlab_version: None,
             lzlab_sha256_prefix: None,

@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Fastest Profile Beside the Recommendation (`db2worm-daemon`):** The compression benchmark adds the upload time to every suggestion and names two profiles: the best one that can be encrypted, and the one that is done first, including unencrypted LZLab. The upload speed comes from the last large backup or the upload benchmark, if that ran with the same storage and connection settings. The recommendation itself still never picks an unencrypted format.
+
+### Changed
+- **Upload Benchmark With Real Sizes (`db2worm-daemon`):** The test file grows up to 2 GiB on SMB3 targets instead of 64 MiB, and "Automatic" picks a size that takes long enough to judge. A small upload before the measurement wakes the link, so a Tailscale connection that starts on a relay is no longer reported as relayed. If the slower pass takes under ten seconds, the result says so and suggests no setting. When the baseline wins, the advice names exactly the settings that were measured. A test file that cannot be deleted is tried again and named in the result, including the one of the first small upload.
+
 ## [1.0.0-rc.27] - 2026-12-22
 
 ### Added
