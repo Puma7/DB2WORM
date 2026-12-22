@@ -462,6 +462,8 @@ fn quote_systemd_fs_path(path: &Path) -> String {
 /// Places both `data_dir` and the configuration directory inside `ReadWritePaths`, runs as the
 /// dedicated non-root `db2worm` account, sets `WorkingDirectory`, loads optional secrets via
 /// `EnvironmentFile=-<config_dir>/db2worm.env`, and allows graceful drain (`TimeoutStopSec=120`).
+/// `KillMode=mixed` sends the stop signal only to `db2wormd`, so that a running 7-Zip, LZLab or
+/// `pg_dump` can finish within that time. The low priority leaves CPU and disk to the database.
 /// `extra_write_paths` are further directories the configuration writes to (see
 /// `DaemonConfig::external_write_paths`); `ProtectSystem=strict` would block them otherwise.
 #[must_use]
@@ -506,6 +508,10 @@ ExecStart={bin} serve --config {cfg}
 Restart=on-failure
 RestartSec=15
 TimeoutStopSec=120
+KillMode=mixed
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict

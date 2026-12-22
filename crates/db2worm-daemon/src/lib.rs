@@ -2359,6 +2359,10 @@ impl JobCoordinator {
     }
 }
 
+/// How long a stop waits for running jobs. On Linux it has to fit into `TimeoutStopSec=120` of the
+/// systemd unit, on Windows into the 35 s announced to the service manager.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(if cfg!(unix) { 100 } else { 30 });
+
 /// Builds a bounded multi-thread Tokio runtime tailored for the DB2WORM daemon.
 ///
 /// Caps worker threads (`2..=4`) and blocking pool size (`16`) so `db2wormd` stays
@@ -2693,6 +2697,12 @@ pub async fn run_daemon_server_with_ready(
     }
     let mut cfg = DaemonConfig::load(&cfg_path)?;
     anchor_relative_data_dir(&mut cfg, &cfg_path);
+
+    if cfg.fill_empty_time_zone()
+        && let Err(err) = cfg.save(&cfg_path)
+    {
+        warn!(error = %err, "Could not save the time zone of this machine; it applies until the next restart");
+    }
 
     // Block accidental LAN/wildcard exposure under `tailscale_strict` BEFORE binding the listener.
     validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile)?;
@@ -3050,7 +3060,7 @@ pub async fn run_daemon_server_with_ready(
             running = state.coordinator.running_jobs_count(),
             "Waiting for in-flight backup jobs to finish before exit"
         );
-        state.coordinator.drain(Duration::from_secs(30)).await;
+        state.coordinator.drain(SHUTDOWN_DRAIN).await;
     }
     persist_scheduled_runs(&state, &scheduled_runs).await;
     if let Ok(cat) = state.catalog.lock() {

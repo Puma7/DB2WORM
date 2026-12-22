@@ -48,6 +48,10 @@ enum Commands {
         /// Overwrite an existing configuration file at `--output` (#125).
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Leave the time zone empty; the service enters that of its own machine at the first start
+        /// (for installers that are built elsewhere).
+        #[arg(long, default_value_t = false)]
+        time_zone_at_first_start: bool,
     },
     /// Runs the background scheduler + embedded local Web UI (`127.0.0.1:8742`).
     Serve {
@@ -352,7 +356,8 @@ fn main() -> ExitCode {
             output,
             data_dir,
             force,
-        } => run_init_config(output, data_dir, force, op_id),
+            time_zone_at_first_start,
+        } => run_init_config(output, data_dir, force, time_zone_at_first_start, op_id),
         Commands::Status { config, lang, json } => run_status_cmd(config, &lang, json),
         Commands::RecoverySheet {
             config,
@@ -548,6 +553,7 @@ fn run_init_config(
     output: PathBuf,
     data_dir: Option<PathBuf>,
     force: bool,
+    time_zone_at_first_start: bool,
     op_id: OperationId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if output.exists() && !force {
@@ -558,7 +564,11 @@ fn run_init_config(
         .into());
     }
     let mut cfg = DaemonConfig::for_config_path(&output, data_dir);
-    cfg.server.timezone = system_time_zone_name();
+    cfg.server.timezone = if time_zone_at_first_start {
+        String::new()
+    } else {
+        system_time_zone_name()
+    };
     cfg.use_local_schedules_if_unused();
     cfg.save(&output)?;
     info!(
@@ -3359,6 +3369,8 @@ mod tests {
         assert!(unit.contains("NoNewPrivileges=true"));
         assert!(unit.contains("User=db2worm"));
         assert!(unit.contains("TimeoutStopSec=120"));
+        assert!(unit.contains("\nKillMode=mixed\n"));
+        assert!(unit.contains("\nNice=10\n"));
         assert!(unit.contains("ReadWritePaths=/var/lib/db2worm /etc/db2worm"));
 
         let win_cmds = render_windows_service_commands(

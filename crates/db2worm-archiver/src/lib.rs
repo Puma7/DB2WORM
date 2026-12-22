@@ -1037,7 +1037,7 @@ impl SevenZipArchiver {
 
     fn build_base_command(&self) -> Command {
         // Always spawn the verified binary directly (never unverified `$PATH` wrappers like `nice`).
-        // On Linux, process niceness is configured cleanly via systemd `Nice=19`.
+        // On Linux, process niceness is configured cleanly via systemd `Nice=10`.
         let mut cmd = Command::new(&self.config.binary_path);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())

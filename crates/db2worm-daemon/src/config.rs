@@ -615,6 +615,17 @@ impl DaemonConfig {
         }
     }
 
+    /// Enters the time zone of this machine when the configuration of an installer left it empty and
+    /// nothing is planned yet. Otherwise an empty zone keeps meaning UTC.
+    #[must_use]
+    pub fn fill_empty_time_zone(&mut self) -> bool {
+        let fill = self.server.timezone.trim().is_empty() && self.is_unused();
+        if fill {
+            self.server.timezone = crate::local_time::system_time_zone_name();
+        }
+        fill
+    }
+
     /// Whether the vault entry `key` encrypts archives (the default key or one chosen in a job).
     #[must_use]
     pub fn is_archive_password_key(&self, key: &str) -> bool {
@@ -1074,6 +1085,25 @@ mod tests {
     use db2worm_notify::{SmtpConfig, SmtpTlsMode};
 
     use super::*;
+
+    #[test]
+    fn only_an_unused_server_gets_the_time_zone_of_the_machine() {
+        let mut cfg = DaemonConfig::default();
+        cfg.server.timezone = "Europe/Berlin".to_string();
+        assert!(!cfg.fill_empty_time_zone());
+        assert_eq!(cfg.server.timezone, "Europe/Berlin");
+        cfg.server.timezone = String::new();
+        assert!(cfg.fill_empty_time_zone());
+        assert_eq!(
+            cfg.server.timezone,
+            crate::local_time::system_time_zone_name()
+        );
+        // With plans, an empty zone keeps its meaning (UTC).
+        cfg.server.timezone = String::new();
+        cfg.jobs.push(crate::jobs::BackupJobConfig::default());
+        assert!(!cfg.fill_empty_time_zone());
+        assert!(cfg.server.timezone.is_empty());
+    }
 
     #[test]
     fn an_unused_server_schedules_in_its_own_time_zone() {
