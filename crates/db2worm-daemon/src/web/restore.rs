@@ -873,23 +873,12 @@ pub(super) fn describe_skipped_manifests(
     ))
 }
 
-pub(super) async fn reconstruct_action_handler(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Query(params): Query<UiParams>,
-    body: String,
-) -> Response {
-    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
-    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
-        return err.into_response();
-    }
-    let cfg = state.config_snapshot();
-    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-
+/// Rebuilds the catalog from the manifests on the storage target in the background.
+pub(crate) fn spawn_catalog_reconstruction(state: &Arc<AppState>) -> OperationId {
     // Run catalog reconstruction on the daemon-owned JobCoordinator so browser disconnects never
     // abort NAS scans and errors are redacted before logging (#119, #126).
-    let recon_op_id = state.coordinator.spawn_serialized_task(
-        Arc::clone(&state),
+    state.coordinator.spawn_serialized_task(
+        Arc::clone(state),
         ScheduledAction::RestoreTest,
         "catalog:reconstruct".to_string(),
         move |bg_state, bg_op_id| async move {
@@ -998,8 +987,23 @@ pub(super) async fn reconstruct_action_handler(
                 }
             }
         },
-    );
+    )
+}
 
+pub(super) async fn reconstruct_action_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
+    let cfg = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+
+    let recon_op_id = spawn_catalog_reconstruction(&state);
     let msg = match ui_locale {
         Locale::De => format!(
             "Katalog-Rekonstruktion vom NAS im Hintergrund gestartet (op={recon_op_id}). Status unter /jobs/{recon_op_id} oder Verlauf."

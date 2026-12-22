@@ -135,6 +135,7 @@ mod settings;
 mod tests;
 mod wizards;
 
+pub(crate) use self::restore::spawn_catalog_reconstruction;
 use self::{auth::*, benchmarks::*, dashboard::*, jobs::*, restore::*, settings::*, wizards::*};
 
 const SESSION_COOKIE_NAME: &str = "db2worm_session";

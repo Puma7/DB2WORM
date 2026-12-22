@@ -2636,6 +2636,45 @@ pub(crate) fn write_json_atomic<T: serde::Serialize>(
     Ok(())
 }
 
+/// Records and sends that `catalog.db` was unreadable and is being rebuilt.
+fn report_damaged_catalog(
+    state: &Arc<AppState>,
+    op_id: OperationId,
+    damaged: &std::path::Path,
+    rebuild_op_id: OperationId,
+) {
+    let detail = format!(
+        "The backup catalog was damaged and could not be opened. The file was moved to '{}', and DB2WORM is rebuilding the catalog from the backups on the storage target (operation {rebuild_op_id}). The backups themselves are not affected; the history before now is only in the moved file. Next step: check in the web interface that all databases are listed again. If not, start the rebuild once more in the settings, and check the local drive for errors",
+        damaged.display()
+    );
+    tracing::error!(operation_id = %op_id, "{detail}");
+    if let Ok(cat) = state.catalog.lock() {
+        let _ = cat.record_audit_event(&AuditEvent::failure(
+            op_id,
+            "catalog.damaged",
+            "E_CATALOG_DAMAGED",
+            detail.clone(),
+        ));
+    }
+    let notify_cfg = executor::hydrated_notify_config(&state.config_snapshot());
+    tokio::spawn(async move {
+        let Ok(notifier) = db2worm_notify::Notifier::new(notify_cfg) else {
+            return;
+        };
+        let sent = notifier
+            .dispatch_report(&db2worm_notify::NotificationMessage {
+                operation_id: op_id,
+                severity: "CRITICAL".to_string(),
+                title: "DB2WORM backup catalog was damaged".to_string(),
+                body: detail,
+            })
+            .await;
+        if !notifier.confirms_delivery(&sent) {
+            warn!(operation_id = %op_id, errors = ?sent.errors, "Could not send the alert about the damaged catalog");
+        }
+    });
+}
+
 /// Same as `run_daemon_server`, invoking `on_ready` only AFTER config validation, SQLite catalog
 /// open, and `TcpListener::bind` succeed (used by the Windows SCM `StartPending -> Running` transition).
 pub async fn run_daemon_server_with_ready(
@@ -2679,7 +2718,7 @@ pub async fn run_daemon_server_with_ready(
 
     let cleanup_data_dir = cfg.data_dir.clone();
     let db_path = cfg.data_dir.join("catalog.db");
-    let store = CatalogStore::open(&db_path)?;
+    let (store, damaged_catalog) = CatalogStore::open_or_replace_damaged(&db_path)?;
     let _ = store.record_audit_event(&AuditEvent::success(
         op_id,
         "daemon.start",
@@ -2706,6 +2745,11 @@ pub async fn run_daemon_server_with_ready(
     })?;
     if let Some(ready_cb) = on_ready {
         ready_cb();
+    }
+    if let Some(damaged) = damaged_catalog {
+        // Queued before the scheduler starts, so that it runs before the first FULL or DIFF.
+        let rebuild_op_id = web::spawn_catalog_reconstruction(&state);
+        report_damaged_catalog(&state, op_id, &damaged, rebuild_op_id);
     }
 
     // Run stale restore-test/standby_work & orphaned FULL/DIFF staging cleanup & old catalog pruning
