@@ -9,7 +9,7 @@ use db2worm_core::{
 use db2worm_db_mssql::{BackupHeaderInfo, BestReachablePlan, resolve_best_reachable_chain};
 use db2worm_db_postgres::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgWalSegmentInfo, parse_wal_filename,
-    resolve_pg_best_reachable_chain_with_segsize,
+    pg_system_identifiers_compatible, resolve_pg_best_reachable_chain_with_segsize,
 };
 use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
 use rusqlite::{Connection, params};
@@ -2135,10 +2135,27 @@ fn best_pg_physical_pitr_summary(items: &[SummaryChainItem]) -> Option<PgPhysica
     }
     let newest_wal_utc = wals.iter().map(|w| w.archived_at_utc).max();
     let reached_utc = best.plan.archive_current_until_utc();
+    let base = &best.plan.base_backup;
+    let chain_end = best.plan.wal_segments.last().map_or_else(
+        || parse_wal_filename(&base.stop_wal).ok(),
+        |seg| parse_wal_filename(&seg.file_name).ok(),
+    );
+    let is_unreachable = |wal: &PgWalSegmentInfo| {
+        let coords = parse_wal_filename(&wal.file_name).ok();
+        let continues_chain = coords.is_some_and(|(timeline, _, _)| timeline == base.timeline_id)
+            && pg_system_identifiers_compatible(base.system_identifier, wal.system_identifier);
+        if continues_chain {
+            // Segments can arrive out of order, so their position decides and not their arrival.
+            // Older ones are left over from a cluster that was re-initialised.
+            coords > chain_end && wal.archived_at_utc > base.finished_at_utc
+        } else {
+            wal.archived_at_utc > reached_utc
+        }
+    };
     let first_unreachable_utc = wals
         .iter()
-        .map(|w| w.archived_at_utc)
-        .filter(|archived| *archived > reached_utc)
+        .filter(|wal| is_unreachable(wal))
+        .map(|wal| wal.archived_at_utc)
         .min();
     let has_gap = best.limitation.is_some()
         && first_unreachable_utc.is_some_and(|archived| {
@@ -2478,25 +2495,34 @@ mod store_tests {
             m.pg_pitr = Some(serde_json::from_value(pitr).unwrap());
             m
         };
-        // Segment 2 is missing. Both segments behind it arrived within a few minutes.
-        for (minutes_ago, expected) in [(30, None), (120, Some(ChainBreak::LogGap))] {
+        // Segment 2 is missing. Both segments behind it arrived within a few minutes, and
+        // segment 1 is on time or arrives after them.
+        let gap = Some(ChainBreak::LogGap);
+        for (minutes_ago, first_after, expected) in
+            [(30, 1, None), (30, 9, None), (120, 1, gap), (120, 9, gap)]
+        {
             let start = Utc::now() - chrono::Duration::minutes(minutes_ago);
             let after = |minutes| start + chrono::Duration::minutes(minutes);
             let wal = |number: u32, minutes| {
                 let name = format!("0000000100000000{number:08X}");
-                let pitr = serde_json::json!({"timeline_id": 1, "wal_segment_name": name});
+                let pitr = serde_json::json!({
+                    "timeline_id": 1, "wal_segment_name": name, "wal_commits_inspected": true
+                });
                 pg_backup(BackupKind::Log, after(minutes), pitr)
             };
             let first = "000000010000000000000001";
             let base = serde_json::json!({"timeline_id": 1, "start_wal": first, "stop_wal": first});
             let store = store_with(&[
                 pg_backup(BackupKind::Full, start, base),
-                wal(1, 1),
+                wal(1, first_after),
                 wal(3, 2),
                 wal(4, 3),
             ]);
             let summary = &store.database_summaries().unwrap()[0];
-            assert_eq!(summary.chain_break, expected, "{minutes_ago}");
+            assert_eq!(
+                summary.chain_break, expected,
+                "{minutes_ago}, {first_after}"
+            );
         }
     }
 

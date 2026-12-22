@@ -73,9 +73,20 @@ impl AlertState {
 
     /// Corrects a planned transition whose message reached nobody. A failure is recorded and
     /// reported again by the next run, a recovered incident stays open until the all-clear arrives.
+    /// What was delivered before stays recorded, so its recipients still get the all-clear.
     pub fn mark_undelivered(&mut self, previous: &Self, scope: &str) {
         if let Some(incident) = self.scoped.get_mut(scope) {
             incident.last_notified_utc = None;
+            if let Some(told) = previous
+                .scoped
+                .get(scope)
+                .filter(|told| told.last_notified_utc.is_some())
+            {
+                incident
+                    .active_fingerprint
+                    .clone_from(&told.active_fingerprint);
+                incident.last_notified_utc = told.last_notified_utc;
+            }
         } else if let Some(open) = previous.scoped.get(scope) {
             self.scoped.insert(scope.to_string(), open.clone());
         }
@@ -487,6 +498,36 @@ mod tests {
         let (_, mut recovered) = plan(&told, &[], 20);
         recovered.mark_undelivered(&told, "Log");
         assert_eq!(recovered.scoped, told.scoped);
+    }
+
+    #[test]
+    fn a_failed_follow_up_is_retried_and_keeps_the_all_clear() {
+        let now = Utc::now();
+        let plan = |state: &AlertState, code: Option<&str>, hours| {
+            let keys: Vec<_> = code
+                .iter()
+                .map(|c| ProblemKey::new("db", "Log", *c))
+                .collect();
+            plan_scoped_alert_transition(state, "Log", &keys, 6, now + Duration::hours(hours))
+        };
+        let (_, told) = plan(&AlertState::default(), Some("E_X"), 0);
+
+        // The reminder fails.
+        let (decision, mut state) = plan(&told, Some("E_X"), 7);
+        assert!(matches!(decision, AlertDecision::SendReminder { .. }));
+        state.mark_undelivered(&told, "Log");
+        let last_failed = state.scoped["Log"].last_failed_utc;
+        assert_eq!(last_failed, Some(now + Duration::hours(7)));
+        let (decision, _) = plan(&state, Some("E_X"), 8);
+        assert!(matches!(decision, AlertDecision::SendReminder { .. }));
+        assert_eq!(plan(&state, None, 8).0, AlertDecision::SendRecovery);
+
+        // The message about another failure of the same job fails.
+        let (_, mut state) = plan(&told, Some("E_Y"), 1);
+        state.mark_undelivered(&told, "Log");
+        let (decision, _) = plan(&state, Some("E_Y"), 2);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+        assert_eq!(plan(&state, None, 2).0, AlertDecision::SendRecovery);
     }
 
     #[test]
