@@ -5,6 +5,7 @@ pub mod config_history;
 pub mod discovery;
 pub mod doctor;
 pub mod executor;
+pub mod health_verdict;
 pub mod jobs;
 pub mod lanes;
 pub mod local_time;

@@ -2349,9 +2349,9 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
         "saving modified settings must auto-capture a db2worm.toml snapshot"
     );
 
-    // 1b. `/restore?lang=en` must not leak German placeholder wording.
+    // 1b. `/standby?lang=en` must not leak German placeholder wording.
     let restore_en = client
-        .get(format!("{base}/restore?lang=en"))
+        .get(format!("{base}/standby?lang=en"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
         .send()
         .await
@@ -2599,6 +2599,10 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
     cfg.storage.smb_parallel_streams = 4;
     cfg.storage.smb_adaptive_large_mtu = true;
     cfg.storage.smb_transport_encryption = SmbTransportEncryption::Required;
+    cfg.jobs.push(BackupJobConfig {
+        enabled: false,
+        ..Default::default()
+    });
     cfg.save(&cfg_path).unwrap();
 
     // Persist an observed DERP relay snapshot so Dashboard and Settings render the DERP warning banners!
@@ -2651,10 +2655,9 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         .text()
         .await
         .unwrap();
-    assert!(dash_de.contains("id=\"dashboard-derp-warning-banner\""));
-    assert!(dash_de.contains("DERP Relay (fra)"));
-    assert!(dash_de.contains("id=\"dashboard-worm-probe-banner\""));
-    assert!(dash_de.contains("Synology WriteOnce"));
+    assert!(dash_de.contains("Umweg (DERP-Relay)"));
+    assert!(dash_de.contains("#tailscale-direct-panel"));
+    assert!(dash_de.contains("#section-worm-test"));
 
     // 2. Settings renders Direct-UDP guard panel, observed DERP badge, and WORM Probe notice!
     let settings_en = client
@@ -2830,8 +2833,8 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         .text()
         .await
         .unwrap();
-    assert!(!dash_after.contains("id=\"dashboard-worm-probe-banner\""));
-    assert!(!dash_after.contains("id=\"dashboard-derp-warning-banner\""));
+    assert!(!dash_after.contains("#section-worm-test"));
+    assert!(!dash_after.contains("detour (DERP relay)"));
 
     handle.abort();
 }
@@ -3319,7 +3322,7 @@ async fn utc_schedules_switch_to_local_time_on_request() {
     assert_eq!(saved.schedule_zone_name(), "Asia/Tokyo");
     let after = body_text(jobs_page(&state).await.into_response()).await;
     assert!(!after.contains("Auf Ortszeit umstellen"));
-    assert!(after.contains("10:05 Ortszeit"));
+    assert!(after.contains("täglich um 10:05 Uhr"));
 }
 
 #[test]

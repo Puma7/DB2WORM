@@ -7,13 +7,10 @@ pub(super) async fn restore_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    let (flash_msg, flash_err) = state.take_flash(params.flash_id.as_deref());
     let st = Arc::clone(&state);
-    tokio::task::spawn_blocking(move || {
-        render_restore_page(&st, &cfg, &params, locale, theme, flash_msg, flash_err)
-    })
-    .await
-    .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
+    tokio::task::spawn_blocking(move || render_restore_page(&st, &cfg, &params, locale, theme))
+        .await
+        .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
 }
 
 pub(super) fn render_restore_page(
@@ -22,8 +19,6 @@ pub(super) fn render_restore_page(
     params: &UiParams,
     locale: Locale,
     theme: Theme,
-    status_message: String,
-    status_is_error: bool,
 ) -> Html<String> {
     let chrome = UiChrome::build(cfg, locale, theme);
     let clock = cfg.display_clock(locale);
@@ -616,7 +611,6 @@ pub(super) fn render_restore_page(
 
     let has_custom_stop_at =
         !stop_at.trim().is_empty() && !recovery_points.iter().any(|pt| pt.selected);
-    let vault_snap = SecretVault::load(&cfg.data_dir).unwrap_or_default();
 
     render_template(RestoreTemplate {
         is_de: locale == Locale::De,
@@ -626,10 +620,10 @@ pub(super) fn render_restore_page(
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
         time_zone: chrome.time_zone,
-        schedule_clock: chrome.schedule_clock,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
+        nav_standby: chrome.nav_standby,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         css_version: chrome.css_version,
@@ -651,7 +645,6 @@ pub(super) fn render_restore_page(
         stop_at_label: typed_stop.map_or_else(|| stop_at.clone(), |t| clock.second(t)),
         has_custom_stop_at,
         stop_at,
-        default_worm_subdir: cfg.storage.subdir.clone(),
         covered_until,
         plan_error,
         plan_steps,
@@ -666,45 +659,71 @@ pub(super) fn render_restore_page(
         has_backups,
         worm_lock_days: cfg.storage.worm_lock_days,
         chain_generations,
-        restore_tasks: build_restore_task_views(cfg, locale),
-        connections: build_connection_views_with_vault(cfg, &vault_snap),
-        jobs: cfg
-            .jobs
-            .iter()
-            .map(|j| JobOptionView {
-                id: j.id.clone(),
-                name: j.name.clone(),
-            })
-            .collect(),
         csrf_token: state.csrf_token.clone(),
         auth_active: state.admin_token.is_some(),
-        status_message,
-        status_is_error,
     })
 }
 
-pub(super) async fn render_restore_page_async(
+pub(super) async fn standby_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+) -> impl IntoResponse {
+    let cfg = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let (message, is_error) = state.take_flash(params.flash_id.as_deref());
+    render_standby_page(state, cfg, locale, theme, message, is_error).await
+}
+
+/// Page of the mirrored databases on this server, with an optional result message.
+pub(super) async fn render_standby_page(
     state: Arc<AppState>,
     cfg: DaemonConfig,
-    params: UiParams,
     locale: Locale,
     theme: Theme,
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
     tokio::task::spawn_blocking(move || {
-        render_restore_page(
-            &state,
-            &cfg,
-            &params,
-            locale,
-            theme,
+        let chrome = UiChrome::build(&cfg, locale, theme);
+        let vault_snap = SecretVault::load(&cfg.data_dir).unwrap_or_default();
+        render_template(StandbyTemplate {
+            is_de: locale == Locale::De,
+            lang: chrome.lang,
+            theme: chrome.theme,
+            alt_theme: chrome.alt_theme,
+            theme_toggle_label: chrome.theme_toggle_label,
+            mode_label: chrome.mode_label,
+            time_zone: chrome.time_zone,
+            schedule_clock: chrome.schedule_clock,
+            nav_overview: chrome.nav_overview,
+            nav_jobs: chrome.nav_jobs,
+            nav_restore: chrome.nav_restore,
+            page_title: chrome.nav_standby.clone(),
+            nav_standby: chrome.nav_standby,
+            nav_history: chrome.nav_history,
+            nav_settings: chrome.nav_settings,
+            css_version: chrome.css_version,
+            current_path: "/standby".to_string(),
+            default_worm_subdir: cfg.storage.subdir.clone(),
+            restore_tasks: build_restore_task_views(&cfg, locale),
+            connections: build_connection_views_with_vault(&cfg, &vault_snap),
+            jobs: cfg
+                .jobs
+                .iter()
+                .map(|j| JobOptionView {
+                    id: j.id.clone(),
+                    name: j.name.clone(),
+                })
+                .collect(),
+            csrf_token: state.csrf_token.clone(),
+            auth_active: state.admin_token.is_some(),
             status_message,
             status_is_error,
-        )
+        })
     })
     .await
-    .unwrap_or_else(|e| Html(format!("Restore render error: {e}")))
+    .unwrap_or_else(|e| Html(format!("Standby render error: {e}")))
 }
 
 pub(super) async fn restore_test_action_handler(
@@ -1149,10 +1168,9 @@ pub(super) async fn save_restore_task_handler(
             .iter()
             .any(|t| t.id.eq_ignore_ascii_case(&id))
     {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!(
@@ -1168,10 +1186,9 @@ pub(super) async fn save_restore_task_handler(
         Some(raw) => match raw.parse::<u32>() {
             Ok(h) => Some(h),
             Err(_) => {
-                return render_restore_page_async(
+                return render_standby_page(
                     Arc::clone(&state),
                     current,
-                    UiParams::default(),
                     ui_locale,
                     ui_theme,
                     format!(
@@ -1189,10 +1206,9 @@ pub(super) async fn save_restore_task_handler(
         Some(raw) => match raw.parse::<u32>() {
             Ok(m) => m,
             Err(_) => {
-                return render_restore_page_async(
+                return render_standby_page(
                     Arc::clone(&state),
                     current,
-                    UiParams::default(),
                     ui_locale,
                     ui_theme,
                     format!(
@@ -1240,10 +1256,9 @@ pub(super) async fn save_restore_task_handler(
             task.target_database_name.as_deref(),
         )
     {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Rejected restore task: {reason} (op={op_id})"),
@@ -1259,7 +1274,7 @@ pub(super) async fn save_restore_task_handler(
     candidate.restore_tasks.push(task);
 
     let redirect_loc = format!(
-        "/restore?lang={}&theme={}#section-standby",
+        "/standby?lang={}&theme={}",
         ui_locale.code(),
         ui_theme.as_str()
     );
@@ -1276,10 +1291,9 @@ pub(super) async fn save_restore_task_handler(
             }
             (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
         }
-        Err(err) => render_restore_page_async(
+        Err(err) => render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Rejected restore task: {err} (op={op_id})"),
@@ -1311,10 +1325,9 @@ pub(super) async fn toggle_restore_task_handler(
         .iter_mut()
         .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
     else {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Standby restore task '{id}' not found (op={op_id})."),
@@ -1326,7 +1339,7 @@ pub(super) async fn toggle_restore_task_handler(
     task.enabled = !task.enabled;
     let new_enabled = task.enabled;
     let redirect_loc = format!(
-        "/restore?lang={}&theme={}#section-standby",
+        "/standby?lang={}&theme={}",
         ui_locale.code(),
         ui_theme.as_str()
     );
@@ -1342,10 +1355,9 @@ pub(super) async fn toggle_restore_task_handler(
             }
             (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
         }
-        Err(err) => render_restore_page_async(
+        Err(err) => render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Failed to update restore task '{id}': {err} (op={op_id})"),
@@ -1376,7 +1388,7 @@ pub(super) async fn delete_restore_task_handler(
         .restore_tasks
         .retain(|t| !t.id.eq_ignore_ascii_case(id.trim()));
     let redirect_loc = format!(
-        "/restore?lang={}&theme={}#section-standby",
+        "/standby?lang={}&theme={}",
         ui_locale.code(),
         ui_theme.as_str()
     );
@@ -1391,10 +1403,9 @@ pub(super) async fn delete_restore_task_handler(
             ));
             (StatusCode::SEE_OTHER, [(header::LOCATION, redirect_loc)]).into_response()
         }
-        Err(err) => render_restore_page_async(
+        Err(err) => render_standby_page(
             Arc::clone(&state),
             current,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Failed to delete restore task '{id}': {err} (op={op_id})"),
@@ -1443,10 +1454,9 @@ pub(super) async fn dispatch_restore_task_action(
         .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
         .cloned()
     else {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             cfg,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Standby restore task '{id}' not found."),
@@ -1466,10 +1476,9 @@ pub(super) async fn dispatch_restore_task_action(
             task.target_database_name.as_deref(),
         )
     {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             cfg,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Refused running restore task '{}': {reason}", task.name),
@@ -1501,7 +1510,7 @@ pub(super) async fn dispatch_restore_task_action(
         ),
     };
     let flash_id = state.push_flash(msg, false);
-    build_prg_redirect("/restore", ui_locale, ui_theme, &flash_id, None)
+    build_prg_redirect("/standby", ui_locale, ui_theme, &flash_id, None)
 }
 
 pub(super) async fn promote_restore_task_handler(
@@ -1534,17 +1543,9 @@ pub(super) async fn promote_restore_task_handler(
                 "Emergency Failover cancelled: check the confirmation box before promoting the warm-standby database ONLINE (op={op_id})."
             ),
         };
-        return render_restore_page_async(
-            Arc::clone(&state),
-            cfg,
-            UiParams::default(),
-            ui_locale,
-            ui_theme,
-            msg,
-            true,
-        )
-        .await
-        .into_response();
+        return render_standby_page(Arc::clone(&state), cfg, ui_locale, ui_theme, msg, true)
+            .await
+            .into_response();
     }
 
     if !cfg
@@ -1552,10 +1553,9 @@ pub(super) async fn promote_restore_task_handler(
         .iter()
         .any(|t| t.id.eq_ignore_ascii_case(id.trim()))
     {
-        return render_restore_page_async(
+        return render_standby_page(
             Arc::clone(&state),
             cfg,
-            UiParams::default(),
             ui_locale,
             ui_theme,
             format!("Standby restore task '{id}' not found (op={op_id})."),
@@ -1664,7 +1664,7 @@ pub(super) async fn promote_restore_task_handler(
         ),
     };
     let flash_id = state.push_flash(msg, false);
-    build_prg_redirect("/restore", ui_locale, ui_theme, &flash_id, None)
+    build_prg_redirect("/standby", ui_locale, ui_theme, &flash_id, None)
 }
 
 pub(super) async fn preview_restore_task_handler(

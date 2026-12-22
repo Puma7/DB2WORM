@@ -307,7 +307,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(healthy_dash.contains("Optional NAS / S3 Watcher"));
+        assert!(healthy_dash.contains("NAS watcher"));
         let healthy_restore = client
             .get(format!("{ui}/restore?db=eazybusiness&lang=en"))
             .send()

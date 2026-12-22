@@ -28,8 +28,8 @@ use db2worm_db_postgres::{
     DEFAULT_POSTGRES_PORT, PgConfig, check_pg_tool_version, discover_postgres_databases,
 };
 use db2worm_notify::{
-    DEFAULT_TELEGRAM_BOT_TOKEN_ENV, NotificationMessage, Notifier, NotifyConfig, SmtpConfig,
-    SmtpTlsMode, TelegramConfig, validate_telegram_chat_id,
+    AlertState, DEFAULT_TELEGRAM_BOT_TOKEN_ENV, NotificationMessage, Notifier, NotifyConfig,
+    SmtpConfig, SmtpTlsMode, TelegramConfig, validate_telegram_chat_id,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, PgRestoreStrategy, build_mssql_best_reachable_from_manifests,
@@ -67,6 +67,9 @@ use crate::executor::{
     format_restore_test_target_label, load_observed_worm_level, promote_standby_mirror_task,
     save_observed_worm_level,
 };
+use crate::health_verdict::{
+    HealthFacts, HealthLevel, HealthVerdict, judge_health, relays_nas_traffic, worm_probe_missing,
+};
 use crate::jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
     ConfigWormLockProjection, CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig,
@@ -79,7 +82,7 @@ use crate::local_time::{DisplayClock, parse_time_zone};
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
-    check_network_gate, diagnose_configured_tailscale,
+    check_network_gate, diagnose_configured_tailscale, list_pending_uploads,
     load_observed_tailscale_link_state_for_config, open_configured_storage,
     open_configured_storage_interactive, parse_smb_transport_encryption_strict,
     run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
@@ -1323,6 +1326,7 @@ struct UiChrome {
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1343,33 +1347,42 @@ impl UiChrome {
             Theme::Light => "dark",
             Theme::Dark => "light",
         };
-        let (theme_toggle, nav_overview, nav_jobs, nav_restore, nav_history, nav_settings) =
-            match locale {
-                Locale::En => (
-                    if theme == Theme::Light {
-                        "Dark Mode"
-                    } else {
-                        "Light Mode"
-                    },
-                    "Servers & Overview",
-                    "Backup Jobs",
-                    "Restore & Mirror",
-                    "History",
-                    "Settings",
-                ),
-                Locale::De => (
-                    if theme == Theme::Light {
-                        "Dunkel"
-                    } else {
-                        "Hell"
-                    },
-                    "Server & Übersicht",
-                    "Backup-Jobs",
-                    "Restore & Mirror",
-                    "Verlauf",
-                    "Einstellungen",
-                ),
-            };
+        let (
+            theme_toggle,
+            nav_overview,
+            nav_jobs,
+            nav_restore,
+            nav_standby,
+            nav_history,
+            nav_settings,
+        ) = match locale {
+            Locale::En => (
+                if theme == Theme::Light {
+                    "Dark Mode"
+                } else {
+                    "Light Mode"
+                },
+                "Overview",
+                "Backup Jobs",
+                "Restore",
+                "Standby Server",
+                "History",
+                "Settings",
+            ),
+            Locale::De => (
+                if theme == Theme::Light {
+                    "Dunkel"
+                } else {
+                    "Hell"
+                },
+                "Übersicht",
+                "Backup-Jobs",
+                "Wiederherstellen",
+                "Ersatzserver",
+                "Verlauf",
+                "Einstellungen",
+            ),
+        };
         let mode_label = match cfg.mode {
             OperatingMode::Test => "TEST",
             OperatingMode::Production => "PRODUCTION",
@@ -1385,6 +1398,7 @@ impl UiChrome {
             nav_overview: nav_overview.to_string(),
             nav_jobs: nav_jobs.to_string(),
             nav_restore: nav_restore.to_string(),
+            nav_standby: nav_standby.to_string(),
             nav_history: nav_history.to_string(),
             nav_settings: nav_settings.to_string(),
             css_version: app_css_version(),
@@ -1401,7 +1415,70 @@ struct DbRowView {
     latest_log: String,
     recoverable_until: String,
     worm_label: String,
+    worm_detail: String,
     worm_badge_class: String,
+}
+
+/// The status light on top of the overview.
+struct HealthView {
+    /// `ok`, `warn` or `err`.
+    tone: &'static str,
+    headline: String,
+    detail: String,
+    /// The button that leads to the solution of the most urgent finding.
+    solve: Option<HealthFindingView>,
+    /// The findings that the headline does not mention.
+    others: Vec<HealthFindingView>,
+}
+
+struct HealthFindingView {
+    is_hint: bool,
+    text: String,
+    action: String,
+    href: String,
+}
+
+impl HealthView {
+    fn new(verdict: HealthVerdict, lang: &str, theme: &str) -> Self {
+        let mut others: Vec<HealthFindingView> = verdict
+            .findings
+            .into_iter()
+            .map(|f| HealthFindingView {
+                is_hint: f.level == HealthLevel::Hint,
+                text: f.text,
+                action: f.action,
+                href: page_link(&f.path, lang, theme),
+            })
+            .collect();
+        let needs_action = verdict.level >= HealthLevel::Warning && !others.is_empty();
+        Self {
+            tone: match verdict.level {
+                HealthLevel::Ok | HealthLevel::Hint => "ok",
+                HealthLevel::Warning => "warn",
+                HealthLevel::Problem => "err",
+            },
+            headline: verdict.headline,
+            detail: verdict.detail,
+            solve: needs_action.then(|| others.remove(0)),
+            others,
+        }
+    }
+}
+
+/// Adds the language and theme to a page path such as `/settings#section-storage`.
+fn page_link(path: &str, lang: &str, theme: &str) -> String {
+    let (page, anchor) = path.split_once('#').unwrap_or((path, ""));
+    if page.is_empty() {
+        return format!("#{anchor}");
+    }
+    let join = if page.contains('?') { '&' } else { '?' };
+    let hash = if anchor.is_empty() { "" } else { "#" };
+    format!("{page}{join}lang={lang}&theme={theme}{hash}{anchor}")
+}
+
+struct StartStepView {
+    done: bool,
+    label: String,
 }
 
 #[derive(Template)]
@@ -1418,6 +1495,7 @@ struct DashboardTemplate {
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1427,18 +1505,15 @@ struct DashboardTemplate {
     kpi_databases: String,
     kpi_storage: String,
     kpi_restore_test: String,
-    latest_recoverable: String,
     storage_usage_pct: u8,
     days_remaining: String,
     worm_lock_summary: String,
-    worm_lock_warn: bool,
-    worm_lock_over_quota: bool,
     last_restore_test: String,
+    last_restore_test_day: String,
     heading_databases: String,
     empty_databases: String,
     heading_nas_guidance: String,
     nas_guidance: String,
-    zero_db_warning: String,
     next_runs_summary: String,
     next_restore_test_summary: String,
     databases: Vec<DbRowView>,
@@ -1447,7 +1522,9 @@ struct DashboardTemplate {
     jobs: Vec<BackupJobSummaryView>,
     server_role: String,
     is_hotspare: bool,
-    is_first_run: bool,
+    health: HealthView,
+    start_steps: Vec<StartStepView>,
+    is_unused: bool,
     hotspare_task_count: usize,
     hotspare_synced_count: usize,
     hotspare_last_sync: String,
@@ -1460,12 +1537,6 @@ struct DashboardTemplate {
     watcher_problems_count: usize,
     watcher_degraded_sidecars: usize,
     watcher_summary_detail: String,
-    tailscale_derp_active: bool,
-    tailscale_derp_region: String,
-    tailscale_link_label: String,
-    tailscale_require_direct: bool,
-    worm_probe_unconfirmed: bool,
-    worm_vendor_label: String,
     csrf_token: String,
     auth_active: bool,
 }
@@ -1525,6 +1596,7 @@ struct BackupJobsTemplate {
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1614,11 +1686,10 @@ struct RestoreTemplate {
     mode_label: String,
     /// Zone of every time on the page, e.g. `Europe/Berlin`.
     time_zone: String,
-    /// Name of the clock that schedule fields use: `UTC` or the local time.
-    schedule_clock: &'static str,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1634,7 +1705,6 @@ struct RestoreTemplate {
     stop_at_input: String,
     stop_at_label: String,
     has_custom_stop_at: bool,
-    default_worm_subdir: String,
     covered_until: String,
     plan_error: String,
     plan_steps: Vec<PlanStepView>,
@@ -1649,6 +1719,33 @@ struct RestoreTemplate {
     has_backups: bool,
     worm_lock_days: u32,
     chain_generations: Vec<ChainGenerationView>,
+    csrf_token: String,
+    auth_active: bool,
+}
+
+#[derive(Template)]
+#[template(path = "standby.html")]
+struct StandbyTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_standby: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    default_worm_subdir: String,
     restore_tasks: Vec<RestoreTaskView>,
     connections: Vec<DbmsConnectionView>,
     jobs: Vec<JobOptionView>,
@@ -1686,6 +1783,7 @@ struct HistoryTemplate {
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1731,6 +1829,7 @@ struct SettingsTemplate {
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
+    nav_standby: String,
     nav_history: String,
     nav_settings: String,
     css_version: &'static str,
@@ -1918,6 +2017,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(benchmark_choose_handler),
         )
         .route("/restore", get(restore_handler))
+        .route("/standby", get(standby_handler))
         .route("/restore/tasks/save", post(save_restore_task_handler))
         .route("/restore/tasks/toggle", post(toggle_restore_task_handler))
         .route("/restore/tasks/delete", post(delete_restore_task_handler))

@@ -291,6 +291,7 @@ fn shift_day_of_month(day: u32, days: i64) -> u32 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 

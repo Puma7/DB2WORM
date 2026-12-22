@@ -20,6 +20,14 @@ pub struct HostHealthSnapshot {
     pub warnings: Vec<String>,
 }
 
+impl HostHealthSnapshot {
+    /// Free and required gigabytes when the local drive is too full.
+    #[must_use]
+    pub fn low_disk_gb(&self) -> Option<(u64, u64)> {
+        (!self.disk_healthy).then_some((self.data_dir_free_gb, self.min_free_disk_gb))
+    }
+}
+
 /// Detects the primary outbound IPv4 address via OS routing table lookup (sends zero packets).
 /// Probes public and RFC 1918 / RFC 5737 routes so air-gapped `OfflineLan` hosts still detect their LAN IP (#104).
 #[must_use]

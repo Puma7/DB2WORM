@@ -403,6 +403,7 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
     '/': '/',
     '/backup-jobs': '/backup-jobs',
     '/restore': '/restore',
+    '/standby': '/standby',
     '/history': '/history',
     '/settings': '/settings',
     '/setup': '/setup'
@@ -536,6 +537,33 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       if (themeSelect) themeSelect.value = ev.newValue;
       syncThemeControls(ev.newValue);
     }
+  });
+
+  document.querySelector('nav a.active')?.scrollIntoView({ block: 'nearest', inline: 'center' });
+
+  // The standby section moved from /restore to its own page; keep old links working.
+  if (window.location.pathname === '/restore' && window.location.hash === '#section-standby') {
+    window.location.replace('/standby' + window.location.search);
+  }
+
+  // Opens the collapsed parts around the element that the address names, then scrolls to it.
+  function revealHashTarget() {
+    const target = SAFE_HASH_RE.test(window.location.hash)
+      ? document.getElementById(window.location.hash.slice(1))
+      : null;
+    if (!target) return;
+    document.dispatchEvent(new CustomEvent('db2worm:reveal', { detail: target }));
+    for (let el = target; el; el = el.parentElement) {
+      if (el.tagName === 'DETAILS') el.open = true;
+    }
+    target.scrollIntoView({ block: 'start' });
+  }
+  window.addEventListener('hashchange', revealHashTarget);
+  revealHashTarget();
+  // A second click on the same link does not change the hash.
+  document.addEventListener('click', function (e) {
+    const link = e.target.closest && e.target.closest('a[href*="#"]');
+    if (link && window.location.href === link.href) setTimeout(revealHashTarget, 0);
   });
 
   // Lightweight global running-job header indicator (polls /health, pauses when tab is hidden)

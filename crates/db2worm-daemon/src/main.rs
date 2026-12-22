@@ -2357,8 +2357,9 @@ mod tests {
         assert!(en_html.contains(r#"lang="en" data-theme="light""#));
         assert!(en_html.contains("Recoverable Until"));
         assert!(en_html.contains("eazybusiness"));
-        // Zero enabled databases warning banner & next-run summary (#63, #68)
-        assert!(en_html.contains("Zero enabled databases configured"));
+        // Backups exist but nothing is planned: the page offers the setup, not a green light (#63, #68)
+        assert!(en_html.contains("health-err"));
+        assert!(en_html.contains("No backup is set up"));
         assert!(en_html.contains("Next runs"));
 
         let de_html = client
@@ -3461,7 +3462,14 @@ mod tests {
         assert_eq!(css_304.status(), reqwest::StatusCode::NOT_MODIFIED);
 
         // 2. ALL HTML GET routes require auth when DB2WORM_ADMIN_TOKEN is set (#91)
-        for path in ["/", "/settings", "/backup-jobs", "/restore", "/history"] {
+        for path in [
+            "/",
+            "/settings",
+            "/backup-jobs",
+            "/restore",
+            "/standby",
+            "/history",
+        ] {
             let resp = client.get(format!("{base}{path}")).send().await.unwrap();
             assert_eq!(
                 resp.status(),
@@ -4239,7 +4247,7 @@ mod tests {
         sb.save(&data_dir).unwrap();
 
         let restore_html = client
-            .get(format!("{base}/restore?lang=en"))
+            .get(format!("{base}/standby?lang=en"))
             .send()
             .await
             .unwrap()
@@ -4249,7 +4257,7 @@ mod tests {
         assert!(restore_html.contains("CHECKDB OK"));
         assert!(restore_html.contains("03:00 UTC"));
         assert!(restore_html.contains("Sync Now"));
-        assert!(restore_html.contains("Verify + CHECKDB"));
+        assert!(restore_html.contains("Verify now"));
         assert!(restore_html.contains("Emergency Failover (Promote ONLINE)"));
 
         // 4) Sync Now & Verify + CHECKDB enqueue background jobs cleanly via 303 PRG redirects
@@ -4757,7 +4765,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(dash_first.contains("first-run-wizard-banner"));
+        assert!(dash_first.contains(r#"id="start-card""#));
         assert!(dash_first.contains("/setup?wizard=backup"));
         assert!(dash_first.contains("/setup?wizard=hotspare"));
         assert!(dash_first.contains("/setup?wizard=disaster"));
@@ -5365,10 +5373,10 @@ mod tests {
             .unwrap();
         assert!(dash_hs.contains("hotspare-kpi-grid"));
         assert!(dash_hs.contains("Role: Hotspare Server"));
-        assert!(!dash_hs.contains("Zero enabled databases configured"));
+        assert!(!dash_hs.contains("No backup is set up"));
         // Fresh Hotspare with zero recorded CHECKDB runs MUST NOT show false-positive "DATA_PURITY OK"!
         assert!(dash_hs.contains("Not yet verified"));
-        assert!(!dash_hs.contains("DATA_PURITY OK"));
+        assert!(!dash_hs.contains("Passed"));
 
         // Wizard doctor in Hotspare mode runs Read-Only storage check & pauses backup schedule cleanly
         let doc_json: serde_json::Value = client
@@ -7246,7 +7254,7 @@ mod tests {
             .await
             .unwrap();
         assert!(dash_de.contains("Übersicht"));
-        assert!(dash_de.contains("Nächste Läufe"));
+        assert!(dash_de.contains("Noch keine Sicherung von"));
         assert!(dash_de.contains("ShopUncovered"));
 
         // 6. #40: Omitting recovery_key_confirmed in save_settings preserves existing `true`.

@@ -5260,6 +5260,7 @@ pub(super) fn render_settings_page(
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
+        nav_standby: chrome.nav_standby,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         css_version: chrome.css_version,

@@ -423,6 +423,57 @@ pub(super) async fn worm_estimate_api_handler(
     .into_response()
 }
 
+/// The schedule of a job in plain words, e.g. `Vollsicherung täglich um 01:05 Uhr · Änderungen alle
+/// 4 Stunden · Protokoll alle 10 Minuten`.
+pub(super) fn describe_job_schedule(
+    cfg: &DaemonConfig,
+    schedule: &JobScheduleConfig,
+    locale: Locale,
+) -> String {
+    let is_de = locale == Locale::De;
+    let time = format!(
+        "{:02}:{:02}",
+        schedule.full_hour_utc, schedule.full_minute_utc
+    );
+    // Times without a zone are local, as the page footer says.
+    let time = match (cfg.server.schedule_time_basis, is_de) {
+        (ScheduleTimeBasis::Utc, _) => format!("{time} UTC"),
+        (ScheduleTimeBasis::Local, true) => format!("{time} Uhr"),
+        (ScheduleTimeBasis::Local, false) => time,
+    };
+    let every_day = (1..=7).all(|d| schedule.run_weekdays.contains(&d));
+    let limited_days =
+        !schedule.days_of_month.is_empty() || !(schedule.run_weekdays.is_empty() || every_day);
+    let mut parts = vec![match (schedule.full_interval_hours, limited_days, is_de) {
+        (24, false, true) => format!("Vollsicherung täglich um {time}"),
+        (24, false, false) => format!("Full backup daily at {time}"),
+        (24, true, true) => format!("Vollsicherung an ausgewählten Tagen um {time}"),
+        (24, true, false) => format!("Full backup on selected days at {time}"),
+        (h, _, true) => format!("Vollsicherung alle {h} Stunden ab {time}"),
+        (h, _, false) => format!("Full backup every {h} hours from {time}"),
+    }];
+    if cfg.mode == OperatingMode::Test {
+        return parts.remove(0);
+    }
+    if schedule.diff_enabled {
+        let h = schedule.diff_interval_hours;
+        parts.push(if is_de {
+            format!("Änderungen (DIFF) alle {h} Std.")
+        } else {
+            format!("changes (DIFF) every {h} h")
+        });
+    }
+    if schedule.log_enabled {
+        let m = schedule.log_interval_minutes;
+        parts.push(if is_de {
+            format!("Protokoll (LOG) alle {m} Min.")
+        } else {
+            format!("log every {m} min")
+        });
+    }
+    parts.join(" · ")
+}
+
 pub(super) fn build_job_summary_views(
     cfg: &DaemonConfig,
     locale: Locale,
@@ -450,8 +501,8 @@ pub(super) fn build_job_summary_views(
                 });
             let databases_label = match j.selection_mode {
                 DatabaseSelectionMode::AllNonSystem => match locale {
-                    Locale::De => "Alle Nicht-System-DBs".to_string(),
-                    Locale::En => "All Non-System DBs".to_string(),
+                    Locale::De => "Alle Datenbanken".to_string(),
+                    Locale::En => "All databases".to_string(),
                 },
                 DatabaseSelectionMode::Selected => {
                     if j.selected_databases.is_empty() {
@@ -471,23 +522,7 @@ pub(super) fn build_job_summary_views(
             if let Some(ref local_cp) = j.options.local_backup_copy_dir {
                 dest.push_str(&format!(" + {}", local_cp.display()));
             }
-            let schedule_label = format!(
-                "FULL /{}h ({:02}:{:02} {}) · DIFF {} · LOG {}",
-                j.schedule.full_interval_hours,
-                j.schedule.full_hour_utc,
-                j.schedule.full_minute_utc,
-                schedule_clock_label(cfg, locale),
-                if j.schedule.diff_enabled {
-                    format!("/{}h", j.schedule.diff_interval_hours)
-                } else {
-                    "off".to_string()
-                },
-                if j.schedule.log_enabled {
-                    format!("/{}m", j.schedule.log_interval_minutes)
-                } else {
-                    "off".to_string()
-                }
-            );
+            let schedule_label = describe_job_schedule(cfg, &j.schedule, locale);
             let next_run_label =
                 next_job_run(&j.schedule, cfg.mode, full_act, cfg.schedule_clock(), now)
                     .map_or_else(|| "—".to_string(), |t| clock.minute(t));
@@ -838,6 +873,7 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
+        nav_standby: chrome.nav_standby,
         nav_history: chrome.nav_history,
         nav_settings: chrome.nav_settings,
         css_version: chrome.css_version,

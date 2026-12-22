@@ -13,6 +13,10 @@ use serde::{Deserialize, Serialize};
 use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
 use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopback_bind};
 use crate::config_history::list_config_snapshots;
+use crate::executor::load_observed_worm_level;
+use crate::health_verdict::{
+    HealthFacts, HealthLevel, HealthVerdict, judge_health, relays_nas_traffic, worm_probe_missing,
+};
 use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space};
 use crate::local_time::DisplayClock;
 use crate::pipeline::{
@@ -22,8 +26,9 @@ use crate::pipeline::{
 use crate::schedule_clock::{next_job_run, next_run};
 use crate::scheduler::ScheduledAction;
 use crate::secrets::{SecretSource, resolve_admin_token_with};
-use crate::standby::StandbyStateStore;
+use crate::standby::{StandbyStateStore, collect_host_health_snapshot};
 use crate::{is_tailscale_bind, validate_bind_addr_for_profile};
+use db2worm_notify::AlertState;
 
 /// Default filename written by the optional `db2worm-watch` auditor (`--state-dir`).
 pub const WATCHER_STATUS_FILENAME: &str = "watcher_status.json";
@@ -593,6 +598,8 @@ pub struct DaemonStatusReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub watcher_status: Option<WatcherStatusSnapshot>,
     pub next_runs: Vec<StatusNextRun>,
+    /// The same verdict as the status light in the web UI.
+    pub health: HealthVerdict,
 }
 
 /// Collects a complete headless operational status snapshot from `cfg`, `catalog.db`,
@@ -727,13 +734,37 @@ where
         .unwrap_or(0)
         .min(100) as u8;
 
+    let comp_benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
+    let worm_proj = estimate_daemon_worm_locked_space(cfg, None, catalog_store, &comp_benchmarks);
+    let watcher_status = load_watcher_status_snapshot(cfg);
+    let tailscale_link = load_observed_tailscale_link_state_for_config(cfg);
+    let host = collect_host_health_snapshot(cfg);
+    let health = judge_health(
+        cfg,
+        &HealthFacts {
+            summaries: &summaries,
+            alerts: &AlertState::load(&cfg.data_dir.join("daemon_alert_state.json"))
+                .unwrap_or_default(),
+            standby: &sb_state,
+            last_restore_test: last_restore_test.as_ref(),
+            watcher: watcher_status.as_ref(),
+            pending_uploads,
+            low_disk_gb: host.low_disk_gb(),
+            worm_over_quota: worm_proj.estimate.exceeds_total_quota,
+            relayed_nas_link: relays_nas_traffic(cfg, tailscale_link.as_ref()),
+            worm_probe_missing: worm_probe_missing(
+                cfg,
+                load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id),
+            ),
+            job_running: None,
+        },
+        now_utc,
+        locale,
+    );
     let databases = summaries
         .into_iter()
         .map(|s| summary_to_status_row(s, locale))
         .collect();
-
-    let comp_benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
-    let worm_proj = estimate_daemon_worm_locked_space(cfg, None, catalog_store, &comp_benchmarks);
     let worm_locked_estimate_bytes = worm_proj.estimate.estimated_locked_bytes;
     let smb_streaming = if cfg.storage.local_path.is_none()
         && cfg
@@ -829,7 +860,7 @@ where
         }
         .to_string(),
         tailscale_require_direct: cfg.tailscale_require_direct,
-        tailscale_link: load_observed_tailscale_link_state_for_config(cfg),
+        tailscale_link,
         admin_auth_source,
         storage_target,
         storage_used_bytes,
@@ -853,8 +884,9 @@ where
         s3_ca_cert_path,
         pg_physical_pitr_jobs,
         config_history_snapshots,
-        watcher_status: load_watcher_status_snapshot(cfg),
+        watcher_status,
         next_runs,
+        health,
     })
 }
 
@@ -919,6 +951,21 @@ pub fn render_status_text(
         report.server_name, report.server_role, report.mode
     );
     let _ = writeln!(out, "{}", "=".repeat(72));
+    let sign = match report.health.level {
+        HealthLevel::Ok | HealthLevel::Hint => "OK",
+        HealthLevel::Warning => "!",
+        HealthLevel::Problem => "!!",
+    };
+    let _ = writeln!(out, "[{sign}] {}", report.health.headline);
+    if !report.health.detail.is_empty() {
+        let _ = writeln!(out, "     {}", report.health.detail);
+    }
+    // The headline already names the most urgent warning.
+    let named = usize::from(report.health.level >= HealthLevel::Warning);
+    for finding in report.health.findings.iter().skip(named) {
+        let _ = writeln!(out, "     - {}", finding.text);
+    }
+    let _ = writeln!(out);
     let _ = writeln!(
         out,
         "{:<18} {}",
