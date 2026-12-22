@@ -11,29 +11,89 @@ ENV_FILE="/etc/db2worm/db2worm.env"
 SERVICE_USER="db2worm"
 UNIT="db2worm.service"
 DAEMON="/usr/local/bin/db2wormd"
+SUDOERS_DIR="/etc/sudoers.d"
 
-# Internal step, already running as the service user: read the secrets file like systemd does
-# and start db2wormd. The file is read as data and never executed.
-if [[ "${1:-}" == "--as-service-user" ]]; then
-  shift
+# read_env_file <file>: exports the secrets with the same quoting rules as systemd's
+# EnvironmentFile=, so that a password means the same here and in the service. The file is read as
+# data and never executed.
+read_env_file() {
+  local text i c state=start name="" value="" custom_names
   # Database passwords may use a name of their own (`password_env = "ERP_PASS"`).
   custom_names=" $(grep -oE "_env[[:space:]]*=[[:space:]]*[\"'][A-Za-z0-9_]+" "${CONFIG}" 2>/dev/null | sed "s/.*[\"']//" | tr '\n' ' ' || true)"
-  if [[ -r "${ENV_FILE}" ]]; then
-    while IFS= read -r line || [[ -n "${line}" ]]; do
-      line="${line%$'\r'}"
-      if [[ "${line}" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]]; then
-        name="${BASH_REMATCH[1]}"
-        value="${BASH_REMATCH[2]}"
-        [[ "${name}" == DB2WORM_* || "${custom_names}" == *" ${name} "* ]] || continue
-        value="${value%"${value##*[![:space:]]}"}"
-        if [[ "${value}" =~ ^\"(.*)\"$ || "${value}" =~ ^\'(.*)\'$ ]]; then
-          value="${BASH_REMATCH[1]}"
+  text="$(<"$1")"$'\n'
+  for ((i = 0; i < ${#text}; i++)); do
+    c="${text:i:1}"
+    case "${state}:${c}" in
+      start:['#;']) state=comment ;;
+      start:[[:space:]]) ;;
+      start:*) state=name name="${c}" value="" ;;
+      comment:[$'\n\r'] | name:[$'\n\r']) state=start ;;
+      comment:*) ;;
+      name:=) state=before ;;
+      name:*) name+="${c}" ;;
+      # A value may consist of several parts, each with its own quotes.
+      before:\') state=single ;;
+      before:\") state=double ;;
+      before:\\ | plain:\\) state=escape ;;
+      before:[$'\n\r'] | plain:[$'\n\r'])
+        if [[ "${state}" == plain ]]; then value="${value%"${value##*[![:space:]]}"}"; fi
+        name="${name%"${name##*[![:space:]]}"}"
+        if [[ "${name}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] &&
+          [[ "${name}" == DB2WORM_* || "${custom_names}" == *" ${name} "* ]]; then
+          export "${name}=${value}"
         fi
-        export "${name}=${value}"
-      fi
-    done < "${ENV_FILE}"
-  fi
+        state=start
+        ;;
+      before:[[:space:]]) ;;
+      before:* | plain:*) state=plain value+="${c}" ;;
+      escape:$'\n') state=plain ;;
+      escape:*) state=plain value+="${c}" ;;
+      single:\') state=before ;;
+      double:\") state=before ;;
+      double:\\) state=double_escape ;;
+      single:* | double:*) value+="${c}" ;;
+      double_escape:$'\n') state=double ;;
+      double_escape:[\"\\\`\$]) state=double value+="${c}" ;;
+      double_escape:*) state=double value+="\\${c}" ;;
+    esac
+  done
+}
+
+# Internal step, already running as the service user: read the secrets file and start db2wormd.
+if [[ "${1:-}" == "--as-service-user" ]]; then
+  shift
+  if [[ -r "${ENV_FILE}" ]]; then read_env_file "${ENV_FILE}"; fi
   exec "${DAEMON}" "$@"
+fi
+
+config_value() {
+  sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "${CONFIG}" 2>/dev/null | head -n 1 || true
+}
+
+# archive-wal <file name> <database> < WAL file: called by PostgreSQL (`archive_command`) with the
+# sudo rule of `wal-setup`. PostgreSQL opens the file itself and gets no access to the files of
+# DB2WORM. Any failure must end with an exit code from 1 to 125, so that PostgreSQL tries again.
+if [[ "${1:-}" == "archive-wal" ]]; then
+  if [[ "$(id -un)" != "${SERVICE_USER}" ]]; then
+    echo "archive-wal is for PostgreSQL. Run 'sudo db2worm wal-setup' to see the line for postgresql.conf." >&2
+    exit 1
+  fi
+  if [[ $# -ne 3 || ! "$2" =~ ^[0-9A-F]{8}([0-9A-F]{16}(\.partial|\.[0-9A-F]{8}\.backup)?|\.history)$ || -z "$3" || "$3" == -* ]]; then
+    echo "Usage: archive-wal <WAL file name> <database> < <WAL file>" >&2
+    exit 1
+  fi
+  umask 077
+  cd / # The caller's directory belongs to PostgreSQL.
+  data_dir="$(config_value data_dir)"
+  data_dir="${data_dir:-/var/lib/db2worm}"
+  # Left behind when the server lost power.
+  find "${data_dir}" -maxdepth 1 -name '.wal-in.*' -mmin +1440 -exec rm -rf {} + 2>/dev/null || true
+  tmp="$(mktemp -d "${data_dir}/.wal-in.XXXXXX")" || exit 1
+  trap 'rm -rf "${tmp}"' EXIT
+  cat > "${tmp}/$2" || exit 1
+  "${BASH_SOURCE[0]}" --as-service-user archive-wal --config "${CONFIG}" \
+    --wal-path "${tmp}/$2" --wal-file "$2" --database "$3" || exit 1
+  exit 0
 fi
 
 LANG_CODE=""
@@ -56,10 +116,6 @@ if [[ "${EUID}" -ne 0 && "${1:-}" != "help" && "${1:-}" != "--help" && "${1:-}" 
   fi
   exec sudo -- "${BASH_SOURCE[0]}" ${LANG_CODE:+--lang "${LANG_CODE}"} "$@"
 fi
-
-config_value() {
-  sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "${CONFIG}" 2>/dev/null | head -n 1 || true
-}
 
 if [[ -z "${LANG_CODE}" ]]; then
   LANG_CODE="$(config_value locale)"
@@ -104,8 +160,8 @@ cmd_check() {
 }
 
 cmd_restart() {
-  say "Der Dienst startet neu. Eine laufende Sicherung bekommt bis zu 2 Minuten, um fertig zu werden." \
-    "The service restarts. A running backup gets up to 2 minutes to finish."
+  say "Der Dienst startet neu. Eine laufende Sicherung bekommt bis zu 100 Sekunden, um fertig zu werden." \
+    "The service restarts. A running backup gets up to 100 seconds to finish."
   if systemctl restart "${UNIT}"; then
     say "Der Dienst läuft." "The service is running."
   else
@@ -190,6 +246,42 @@ cmd_web() {
   esac
 }
 
+# Lets the PostgreSQL user hand over WAL files, and nothing else, without a password.
+cmd_wal_setup() {
+  local pg_user="${1:-postgres}" command="/usr/local/bin/db2worm" tmp
+  if ! id -u -- "${pg_user}" >/dev/null 2>&1; then
+    say "Den Benutzer ${pg_user} gibt es hier nicht. Rufe den Befehl auf dem PostgreSQL-Server auf und nenne dessen Benutzer: sudo db2worm wal-setup <Benutzer>" \
+      "There is no user ${pg_user} here. Run this command on the PostgreSQL server and name its user: sudo db2worm wal-setup <user>" >&2
+    return 1
+  fi
+  if ! command -v visudo >/dev/null 2>&1 || [[ ! -d "${SUDOERS_DIR}" ]]; then
+    say "Dafür wird das Paket sudo gebraucht. Installiere es und rufe den Befehl noch einmal auf." \
+      "This needs the package sudo. Install it and run the command again." >&2
+    return 1
+  fi
+  if ! confirm "Darf der Benutzer ${pg_user} WAL-Dateien an DB2WORM übergeben? Dafür entsteht ${SUDOERS_DIR}/db2worm-wal." \
+    "May the user ${pg_user} hand over WAL files to DB2WORM? This creates ${SUDOERS_DIR}/db2worm-wal."; then
+    say "Abgebrochen, nichts geändert." "Cancelled, nothing changed."
+    return 0
+  fi
+  tmp="$(mktemp)" || return 1
+  printf '%s\n' "# Created by 'db2worm wal-setup' for the archive_command of PostgreSQL." \
+    "${pg_user} ALL=(${SERVICE_USER}) NOPASSWD: ${command} archive-wal *" > "${tmp}"
+  if ! visudo -cqf "${tmp}" || ! install -m 0440 -o root -g root "${tmp}" "${SUDOERS_DIR}/db2worm-wal"; then
+    rm -f "${tmp}"
+    say "Die Regel für sudo konnte nicht angelegt werden." "Could not create the rule for sudo." >&2
+    return 1
+  fi
+  rm -f "${tmp}"
+  say "Fertig. Trage in postgresql.conf ein (pg_cluster ist der Name der Datenbank im Backup-Job) und starte PostgreSQL neu:" \
+    "Done. Add to postgresql.conf (pg_cluster is the database name in the backup job) and restart PostgreSQL:"
+  echo "wal_level = replica"
+  echo "archive_mode = on"
+  echo "archive_command = 'sudo -n -u ${SERVICE_USER} ${command} archive-wal \"%f\" \"pg_cluster\" < \"%p\"'"
+  say "Danach zeigt sudo db2worm check, ob die Archivierung klappt." \
+    "Afterwards, sudo db2worm check shows whether archiving works."
+}
+
 usage() {
   if [[ "${LANG_CODE}" == "de" ]]; then
     cat <<'EOF'
@@ -203,6 +295,7 @@ Aufruf: sudo db2worm [Befehl]     (ohne Befehl erscheint ein Menü)
   sheet [Datei]     Notfallblatt zum Ausdrucken speichern
   logs [Zeilen]     Letzte Meldungen des Dienstes
   restart           Dienst neu starten
+  wal-setup [Name]  PostgreSQL erlauben, WAL-Dateien zu übergeben (PITR)
 
 Für Fortgeschrittene, mit allen Optionen von db2wormd:
   auth, config, run-once, run-standby, test-storage, recovery-sheet,
@@ -222,6 +315,7 @@ Usage: sudo db2worm [command]     (no command opens a menu)
   sheet [file]      Save the printable emergency sheet
   logs [lines]      Latest messages of the service
   restart           Restart the service
+  wal-setup [user]  Allow PostgreSQL to hand over WAL files (PITR)
 
 Advanced, with all options of db2wormd:
   auth, config, run-once, run-standby, test-storage, recovery-sheet,
@@ -282,6 +376,7 @@ case "${command}" in
   sheet) cmd_sheet "$@" ;;
   logs) cmd_logs "$@" ;;
   restart) cmd_restart ;;
+  wal-setup) cmd_wal_setup "$@" ;;
   auth|config|run-once|run-standby|test-storage|recovery-sheet|support-bundle|benchmark-compression|benchmark-upload|recommend-lzlab)
     if [[ $# -eq 0 && ( "${command}" == "auth" || "${command}" == "config" ) ]]; then
       run_daemon "${command}" --help
