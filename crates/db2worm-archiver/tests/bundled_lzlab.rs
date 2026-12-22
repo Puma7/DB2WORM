@@ -5,9 +5,11 @@
 use std::path::{Path, PathBuf};
 
 use db2worm_archiver::{
-    ArchiveProgressHooks, LZLAB_LATEST_REVIEWED_VERSION, LzLabArchiver, LzLabConfig, LzLabError,
-    LzLabRecommendOptions, recommended_auto_threads,
+    ArchiveProgressHooks, LZLAB_LATEST_REVIEWED_VERSION, LzLabArchiver, LzLabConfig,
+    LzLabRecommendOptions,
 };
+#[cfg(unix)]
+use db2worm_archiver::{LzLabError, recommended_auto_threads};
 use db2worm_core::{LzLabCodec, LzLabProfile, sha256_file};
 
 fn vendor_dir() -> PathBuf {
