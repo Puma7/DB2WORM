@@ -352,7 +352,7 @@ pub(super) fn render_restore_page(
                 if is_postgres {
                     match select_postgres_restore_strategy(&manifests, target_utc) {
                         Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
-                            covered_until = plan.covered_until_utc.to_rfc3339();
+                            covered_until = clock.second(plan.covered_until_utc);
                             let base_matched = manifests
                                 .iter()
                                 .find(|m| m.archive_file_name == plan.base_backup.path);
@@ -429,7 +429,7 @@ pub(super) fn render_restore_page(
                             );
                         }
                         Ok(PgRestoreStrategy::LogicalDump(manifest)) => {
-                            covered_until = manifest.created_at_utc.to_rfc3339();
+                            covered_until = clock.second(manifest.created_at_utc);
                             plan_steps.push(PlanStepView {
                                 kind: manifest.backup_kind.as_str().to_string(),
                                 finished_utc: clock
@@ -491,7 +491,7 @@ pub(super) fn render_restore_page(
                     // local-TZ STOPAT, WITH MOVE, and db2worm-restore prepare instructions — never `.7z` paths, #21)!
                     match build_mssql_plan_from_manifests(&manifests, target_utc) {
                         Ok(plan) => {
-                            covered_until = plan.covered_until_utc.to_rfc3339();
+                            covered_until = clock.second(plan.covered_until_utc);
                             let test_db = format!("{}_RestoreTest", plan.database_name);
                             let mut native_steps = Vec::with_capacity(plan.steps.len());
                             let mut chain_uses_lzlab = false;
@@ -599,14 +599,10 @@ pub(super) fn render_restore_page(
     let (heading_restore, btn_calculate, heading_chain) = match locale {
         Locale::En => (
             "Point-in-Time Restore Assistant",
-            "Calculate Chain",
+            "Check This Point",
             "Verified Chain",
         ),
-        Locale::De => (
-            "Zeitpunkt-Wiederherstellung",
-            "Kette berechnen",
-            "Geprüfte Kette",
-        ),
+        Locale::De => ("Wiederherstellen", "Stand prüfen", "Geprüfte Kette"),
     };
 
     let has_custom_stop_at =
@@ -770,7 +766,9 @@ pub(super) async fn restore_test_action_handler(
     let first_op = op_ids.first().cloned().unwrap_or_default();
     let msg = if has_targets {
         if op_ids.len() == 1 {
-            format!(
+            say!(
+                ui_locale,
+                "Der Restore-Test läuft im Hintergrund. Den Fortschritt siehst du unter Backup-Jobs (op={first_op}).",
                 "Restore test started in background (op={first_op}). Track live progress at /jobs/{first_op}."
             )
         } else {
@@ -781,7 +779,9 @@ pub(super) async fn restore_test_action_handler(
             )
         }
     } else {
-        format!(
+        say!(
+            ui_locale,
+            "Es gibt nichts zu testen: Keine Datenbank und kein Backup-Job ist aktiv. Richte zuerst einen Backup-Job ein (op={first_op}).",
             "Restore test dispatched in background (op={first_op}, status: /jobs/{first_op}) — Warning: No enabled databases or backup jobs configured."
         )
     };
@@ -1173,8 +1173,7 @@ pub(super) async fn save_restore_task_handler(
             current,
             ui_locale,
             ui_theme,
-            format!(
-                "Rejected restore task: a task with id '{id}' already exists. Edit it or choose a distinct name (op={op_id})."
+            say!(ui_locale, "Nicht gespeichert: '{id}' gibt es schon. Bearbeite den vorhandenen Eintrag oder wähle einen anderen Namen (op={op_id}).", "Rejected restore task: a task with id '{id}' already exists. Edit it or choose a distinct name (op={op_id})."
             ),
             true,
         )
@@ -1191,8 +1190,7 @@ pub(super) async fn save_restore_task_handler(
                     current,
                     ui_locale,
                     ui_theme,
-                    format!(
-                        "Rejected restore task: checkdb_hour_utc must be an integer 0..23 or blank (op={op_id})."
+                    say!(ui_locale, "Nicht gespeichert: Die Stunde der nächtlichen Prüfung muss zwischen 0 und 23 liegen oder leer sein (op={op_id}).", "Rejected restore task: checkdb_hour_utc must be an integer 0..23 or blank (op={op_id})."
                     ),
                     true,
                 )
@@ -1211,8 +1209,7 @@ pub(super) async fn save_restore_task_handler(
                     current,
                     ui_locale,
                     ui_theme,
-                    format!(
-                        "Rejected restore task: poll_interval_minutes must be a non-negative integer (op={op_id})."
+                    say!(ui_locale, "Nicht gespeichert: Das Abgleich-Intervall muss eine ganze Zahl ab 0 sein (op={op_id}).", "Rejected restore task: poll_interval_minutes must be a non-negative integer (op={op_id})."
                     ),
                     true,
                 )
@@ -1261,7 +1258,11 @@ pub(super) async fn save_restore_task_handler(
             current,
             ui_locale,
             ui_theme,
-            format!("Rejected restore task: {reason} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Nicht gespeichert: {reason} (op={op_id})",
+                "Rejected restore task: {reason} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1296,7 +1297,11 @@ pub(super) async fn save_restore_task_handler(
             current,
             ui_locale,
             ui_theme,
-            format!("Rejected restore task: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Nicht gespeichert: {err} (op={op_id})",
+                "Rejected restore task: {err} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1330,7 +1335,11 @@ pub(super) async fn toggle_restore_task_handler(
             current,
             ui_locale,
             ui_theme,
-            format!("Standby restore task '{id}' not found (op={op_id})."),
+            say!(
+                ui_locale,
+                "Den Eintrag '{id}' gibt es nicht mehr (op={op_id}).",
+                "Standby restore task '{id}' not found (op={op_id})."
+            ),
             true,
         )
         .await
@@ -1360,7 +1369,11 @@ pub(super) async fn toggle_restore_task_handler(
             current,
             ui_locale,
             ui_theme,
-            format!("Failed to update restore task '{id}': {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "'{id}' wurde nicht geändert: {err} (op={op_id})",
+                "Failed to update restore task '{id}': {err} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1408,7 +1421,11 @@ pub(super) async fn delete_restore_task_handler(
             current,
             ui_locale,
             ui_theme,
-            format!("Failed to delete restore task '{id}': {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "'{id}' wurde nicht gelöscht: {err} (op={op_id})",
+                "Failed to delete restore task '{id}': {err} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1459,7 +1476,11 @@ pub(super) async fn dispatch_restore_task_action(
             cfg,
             ui_locale,
             ui_theme,
-            format!("Standby restore task '{id}' not found."),
+            say!(
+                ui_locale,
+                "Den Eintrag '{id}' gibt es nicht mehr.",
+                "Standby restore task '{id}' not found."
+            ),
             true,
         )
         .await
@@ -1481,7 +1502,12 @@ pub(super) async fn dispatch_restore_task_action(
             cfg,
             ui_locale,
             ui_theme,
-            format!("Refused running restore task '{}': {reason}", task.name),
+            say!(
+                ui_locale,
+                "'{}' kann nicht gestartet werden: {reason}",
+                "Refused running restore task '{}': {reason}",
+                task.name
+            ),
             true,
         )
         .await
@@ -1558,7 +1584,11 @@ pub(super) async fn promote_restore_task_handler(
             cfg,
             ui_locale,
             ui_theme,
-            format!("Standby restore task '{id}' not found (op={op_id})."),
+            say!(
+                ui_locale,
+                "Den Eintrag '{id}' gibt es nicht mehr (op={op_id}).",
+                "Standby restore task '{id}' not found (op={op_id})."
+            ),
             true,
         )
         .await
@@ -1677,6 +1707,7 @@ pub(super) async fn preview_restore_task_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
     let Some(task) = cfg
         .restore_tasks
         .iter()
@@ -1686,7 +1717,12 @@ pub(super) async fn preview_restore_task_handler(
         return Json(PreviewRestoreTaskResponse {
             ok: false,
             plan: None,
-            error: Some(format!("Restore task '{}' not found.", req.task_id)),
+            error: Some(say!(
+                ui_locale,
+                "Den Eintrag '{}' gibt es nicht mehr.",
+                "Restore task '{}' not found.",
+                req.task_id
+            )),
             operation_id: op_id.to_string(),
         })
         .into_response();
@@ -1700,7 +1736,9 @@ pub(super) async fn preview_restore_task_handler(
         return Json(PreviewRestoreTaskResponse {
             ok: false,
             plan: None,
-            error: Some(format!(
+            error: Some(say!(
+                ui_locale,
+                "Die Verbindung '{}' gibt es nicht.",
                 "Target DBMS connection '{}' not found.",
                 task.target_connection_id
             )),
@@ -1774,7 +1812,11 @@ pub(super) async fn preview_restore_task_handler(
         return Json(PreviewRestoreTaskResponse {
             ok: false,
             plan: None,
-            error: Some(format!("WORM scan failed: {err_msg}")),
+            error: Some(say!(
+                ui_locale,
+                "Die Suche nach Sicherungen ist fehlgeschlagen: {err_msg}",
+                "WORM scan failed: {err_msg}"
+            )),
             operation_id: op_id.to_string(),
         })
         .into_response();

@@ -53,7 +53,9 @@ pub(super) async fn save_settings_handler(
 
     // Never allow bypassing the guided 3-step cutover from Test directly to Production (#7)!
     if current.mode == OperatingMode::Test && candidate.mode == OperatingMode::Production {
-        let msg = format!(
+        let msg = say!(
+            ui_locale,
+            "Nicht gespeichert: Der Wechsel vom Test- in den Produktivbetrieb läuft über „Geführte Umstellung“ unter Datenbanken. Dort prüft DB2WORM zuerst eine Vollsicherung und das erste Protokoll (op={op_id}).",
             "Rejected: Direct switch from Test to Production is blocked. Use the Guided Cutover workflow below so a verified regular FULL and first LOG succeed first (op={op_id})."
         );
         let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -172,7 +174,11 @@ pub(super) async fn save_settings_handler(
             &state,
             ui_locale,
             ui_theme,
-            format!("Rejected: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Nicht gespeichert: {err} (op={op_id})",
+                "Rejected: {err} (op={op_id})"
+            ),
             true,
         )
         .into_response();
@@ -428,7 +434,11 @@ pub(super) async fn save_settings_handler(
                     err.to_string(),
                 ));
             }
-            let msg = format!("Rejected: {err} (op={op_id})");
+            let msg = say!(
+                ui_locale,
+                "Nicht gespeichert: {err} (op={op_id})",
+                "Rejected: {err} (op={op_id})"
+            );
             render_settings_page(&current, &state, ui_locale, ui_theme, msg, true).into_response()
         }
     }
@@ -492,7 +502,11 @@ pub(super) async fn save_update_settings_handler(
             &state,
             ui_locale,
             ui_theme,
-            format!("Failed to save update channel: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Der Update-Kanal wurde nicht gespeichert: {err} (op={op_id})",
+                "Failed to save update channel: {err} (op={op_id})"
+            ),
             true,
         )
         .into_response(),
@@ -607,7 +621,11 @@ pub(super) async fn save_secret_handler(
             key: req.key,
             source: "missing".to_string(),
             vault_keys: Vec::new(),
-            summary: format!("Vault task failed: {join_err}"),
+            summary: say!(
+                ui_locale,
+                "Der Tresor konnte nicht bearbeitet werden: {join_err}",
+                "Vault task failed: {join_err}"
+            ),
             operation_id: op_id.to_string(),
             fingerprint: None,
         })
@@ -695,7 +713,11 @@ pub(super) async fn delete_secret_handler(
             key: req.key,
             source: "missing".to_string(),
             vault_keys: Vec::new(),
-            summary: format!("Vault task failed: {join_err}"),
+            summary: say!(
+                ui_locale,
+                "Der Tresor konnte nicht bearbeitet werden: {join_err}",
+                "Vault task failed: {join_err}"
+            ),
             operation_id: op_id.to_string(),
             fingerprint: None,
         })
@@ -846,7 +868,11 @@ pub(super) async fn verify_secret_fingerprint_handler(
                 source: "error".to_string(),
                 expected_fingerprint: None,
                 candidate_fingerprint: None,
-                summary: "Key verification task failed.".to_string(),
+                summary: say!(
+                    ui_locale,
+                    "Die Schlüsselprüfung ist fehlgeschlagen. Bitte erneut versuchen.",
+                    "Key verification task failed."
+                ),
                 operation_id: op_id.to_string(),
             }),
         )
@@ -1005,7 +1031,11 @@ pub(super) async fn config_history_diff_handler(
                 sha256_prefix: String::new(),
                 has_changes: false,
                 lines: Vec::new(),
-                error: Some(format!("Diff task failed: {join_err}")),
+                error: Some(say!(
+                    ui_locale,
+                    "Der Vergleich ist fehlgeschlagen: {join_err}",
+                    "Diff task failed: {join_err}"
+                )),
                 operation_id: op_id.to_string(),
             }),
         )
@@ -1347,8 +1377,7 @@ pub(super) async fn add_database_handler(
                     Arc::clone(&state),
                     ui_locale,
                     ui_theme,
-                    format!(
-                        "Rejected database target: invalid port '{raw}' (1..=65535, op={op_id})"
+                    say!(ui_locale, "Datenbank nicht gespeichert: Der Port '{raw}' ist ungültig, erlaubt sind 1 bis 65535 (op={op_id})", "Rejected database target: invalid port '{raw}' (1..=65535, op={op_id})"
                     ),
                     true,
                 )
@@ -1421,7 +1450,11 @@ pub(super) async fn add_database_handler(
             Arc::clone(&state),
             ui_locale,
             ui_theme,
-            format!("Rejected database target: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Datenbank nicht gespeichert: {err} (op={op_id})",
+                "Rejected database target: {err} (op={op_id})"
+            ),
             true,
         )
         .await
@@ -1446,7 +1479,7 @@ pub(super) async fn add_database_handler(
                 Arc::clone(&state),
                 ui_locale,
                 ui_theme,
-                format!("Rejected database target secret key: {err} (op={op_id})"),
+                say!(ui_locale, "Datenbank nicht gespeichert, der Name des Passworts ist ungültig: {err} (op={op_id})", "Rejected database target secret key: {err} (op={op_id})"),
                 true,
             )
             .await
@@ -1474,8 +1507,7 @@ pub(super) async fn add_database_handler(
                 Arc::clone(&state),
                 ui_locale,
                 ui_theme,
-                format!(
-                    "Rejected database target '{}': storing password in Secret Vault failed: {ve} (op={op_id})",
+                say!(ui_locale, "Datenbank '{}' nicht gespeichert, das Passwort ließ sich nicht im Tresor ablegen: {ve} (op={op_id})", "Rejected database target '{}': storing password in Secret Vault failed: {ve} (op={op_id})",
                     target.name
                 ),
                 true,
@@ -1496,7 +1528,12 @@ pub(super) async fn add_database_handler(
                     format!("Configured {:?} database '{}'", target.engine, target.name),
                 ));
             }
-            let msg = format!("Saved database target '{}' (op={op_id}).", target.name);
+            let msg = say!(
+                ui_locale,
+                "Datenbank '{}' gespeichert (op={op_id}).",
+                "Saved database target '{}' (op={op_id}).",
+                target.name
+            );
             render_settings_page_async(
                 candidate,
                 Arc::clone(&state),
@@ -1523,7 +1560,11 @@ pub(super) async fn add_database_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("Rejected database target: {err} (op={op_id})"),
+                say!(
+                    ui_locale,
+                    "Datenbank nicht gespeichert: {err} (op={op_id})",
+                    "Rejected database target: {err} (op={op_id})"
+                ),
                 true,
             )
             .into_response()
@@ -1691,7 +1732,11 @@ pub(super) async fn bulk_add_databases_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("Rejected database selection: {err} (op={op_id})"),
+                say!(
+                    ui_locale,
+                    "Auswahl nicht gespeichert: {err} (op={op_id})",
+                    "Rejected database selection: {err} (op={op_id})"
+                ),
                 true,
             )
             .into_response()
@@ -1737,6 +1782,7 @@ pub(super) async fn test_storage_connection_handler(
     let op_id = OperationId::new();
     let started = Instant::now();
     let saved_cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&saved_cfg, &headers, None);
     let mut test_cfg = saved_cfg.clone();
     let clean_opt =
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
@@ -1856,8 +1902,7 @@ pub(super) async fn test_storage_connection_handler(
             (Some(ak), Some(sk)) => Some((ak, sk)),
             (Some(_), None) | (None, Some(_)) => {
                 return Err(
-                    "Provide both one-time S3 Access Key and S3 Secret Key together to test an unsaved S3 endpoint."
-                        .to_string(),
+                    say!(ui_locale, "Zum Testen eines noch nicht gespeicherten S3-Ziels werden Access Key und Secret Key zusammen gebraucht.", "Provide both one-time S3 Access Key and S3 Secret Key together to test an unsaved S3 endpoint."),
                 );
             }
             (None, None) => None,
@@ -1868,8 +1913,7 @@ pub(super) async fn test_storage_connection_handler(
             && s3_keys_once.is_none()
         {
             return Err(
-                "S3 endpoint/bucket differs from saved configuration; enter one-time S3 Access & Secret Keys or save settings first so stored daemon S3 keys are never sent to an unsaved host (#92)."
-                    .to_string(),
+                say!(ui_locale, "Das S3-Ziel ist noch nicht gespeichert. Gib Access Key und Secret Key einmalig ein oder speichere zuerst, denn gespeicherte Schlüssel gehen nie an ein ungespeichertes Ziel (#92).", "S3 endpoint/bucket differs from saved configuration; enter one-time S3 Access & Secret Keys or save settings first so stored daemon S3 keys are never sent to an unsaved host (#92)."),
             );
         }
         if test_cfg.storage.local_path.is_none()
@@ -1879,8 +1923,7 @@ pub(super) async fn test_storage_connection_handler(
             && smb_pw_once.is_none()
         {
             return Err(
-                "SMB target differs from saved configuration; enter a one-time SMB password or save settings first so DB2WORM_SMB_PASSWORD is never sent to an unsaved host (#92)."
-                    .to_string(),
+                say!(ui_locale, "Das NAS-Ziel ist noch nicht gespeichert. Gib das SMB-Passwort einmalig ein oder speichere zuerst, denn das gespeicherte Passwort geht nie an ein ungespeichertes Ziel (#92).", "SMB target differs from saved configuration; enter a one-time SMB password or save settings first so DB2WORM_SMB_PASSWORD is never sent to an unsaved host (#92)."),
             );
         }
 
@@ -1895,14 +1938,12 @@ pub(super) async fn test_storage_connection_handler(
         // Read-only local path check (never create arbitrary directories on unsaved paths, #92).
         let entry_count = if let Some(local_root) = &test_cfg.storage.local_path {
             let root_meta = tokio::fs::metadata(local_root).await.map_err(|e| {
-                format!(
-                    "Local storage path '{}' is not accessible: {e}",
+                say!(ui_locale, "Der Ordner '{}' ist nicht erreichbar: {e}", "Local storage path '{}' is not accessible: {e}",
                     local_root.display()
                 )
             })?;
             if !root_meta.is_dir() {
-                return Err(format!(
-                    "Local storage path '{}' is not a directory.",
+                return Err(say!(ui_locale, "'{}' ist kein Ordner.", "Local storage path '{}' is not a directory.",
                     local_root.display()
                 ));
             }
@@ -1918,8 +1959,7 @@ pub(super) async fn test_storage_connection_handler(
                         .next_entry()
                         .await
                         .map_err(|e| {
-                            format!(
-                                "Local storage subdirectory '{}' is not readable: {e}",
+                            say!(ui_locale, "Der Unterordner '{}' ist nicht lesbar: {e}", "Local storage subdirectory '{}' is not readable: {e}",
                                 sub_path.display()
                             )
                         })?
@@ -1976,7 +2016,6 @@ pub(super) async fn test_storage_connection_handler(
                 .clone()
                 .unwrap_or_else(|| "storage".to_string())
         };
-        let (ui_locale, _) = resolve_ui_prefs(&test_cfg, &headers, None);
         let summary = match ui_locale {
             Locale::En => format!(
                 "Connection verified: {target_label} / {} ({entry_count} item(s) visible, network gate OK).",
@@ -2440,7 +2479,11 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
     let next_toml = match candidate.to_pretty_toml() {
         Ok(toml) => toml,
         Err(err) => {
-            let err_msg = format!("Failed to serialize db2worm.toml: {err}");
+            let err_msg = say!(
+                ui_locale,
+                "db2worm.toml konnte nicht erzeugt werden: {err}",
+                "Failed to serialize db2worm.toml: {err}"
+            );
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -2516,7 +2559,11 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
             .into_response()
         }
         Ok(Err(err)) => {
-            let err_msg = format!("Failed to save db2worm.toml: {err}");
+            let err_msg = say!(
+                ui_locale,
+                "db2worm.toml konnte nicht gespeichert werden: {err}",
+                "Failed to save db2worm.toml: {err}"
+            );
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -2538,7 +2585,11 @@ pub(super) async fn apply_upload_benchmark_recommendation_handler(
                 .into_response()
         }
         Err(err) => {
-            let err_msg = format!("Save task failed: {err}");
+            let err_msg = say!(
+                ui_locale,
+                "Das Speichern ist fehlgeschlagen: {err}",
+                "Save task failed: {err}"
+            );
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -2645,6 +2696,7 @@ pub(super) async fn test_smtp_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
     let clean = |opt: &Option<String>| {
         opt.as_deref()
             .map(str::trim)
@@ -2656,7 +2708,11 @@ pub(super) async fn test_smtp_handler(
         None => {
             return Json(SmtpTestResponse {
                 ok: false,
-                summary: "SMTP host is required.".to_string(),
+                summary: say!(
+                    ui_locale,
+                    "Bitte den SMTP-Server angeben.",
+                    "SMTP host is required."
+                ),
                 operation_id: op_id.to_string(),
             })
             .into_response();
@@ -2668,7 +2724,11 @@ pub(super) async fn test_smtp_handler(
             _ => {
                 return Json(SmtpTestResponse {
                     ok: false,
-                    summary: format!("Invalid SMTP port '{raw}'."),
+                    summary: say!(
+                        ui_locale,
+                        "Der SMTP-Port '{raw}' ist ungültig.",
+                        "Invalid SMTP port '{raw}'."
+                    ),
                     operation_id: op_id.to_string(),
                 })
                 .into_response();
@@ -2689,7 +2749,11 @@ pub(super) async fn test_smtp_handler(
     if from.is_empty() || to.is_empty() {
         return Json(SmtpTestResponse {
             ok: false,
-            summary: "SMTP 'From' and at least one recipient ('To') are required.".to_string(),
+            summary: say!(
+                ui_locale,
+                "Bitte einen Absender und mindestens einen Empfänger angeben.",
+                "SMTP 'From' and at least one recipient ('To') are required."
+            ),
             operation_id: op_id.to_string(),
         })
         .into_response();
@@ -2713,7 +2777,7 @@ pub(super) async fn test_smtp_handler(
     if !username.is_empty() && pw_once.is_none() && !same_saved_host {
         return Json(SmtpTestResponse {
             ok: false,
-            summary: "SMTP host/port differs from saved configuration; save Server & SMTP settings first so DB2WORM_SMTP_PASSWORD is never sent to an unsaved host (#92).".to_string(),
+            summary: say!(ui_locale, "Der SMTP-Server ist noch nicht gespeichert. Speichere zuerst die E-Mail-Einstellungen, denn das gespeicherte Passwort geht nie an einen ungespeicherten Server (#92).", "SMTP host/port differs from saved configuration; save Server & SMTP settings first so DB2WORM_SMTP_PASSWORD is never sent to an unsaved host (#92)."),
             operation_id: op_id.to_string(),
         })
         .into_response();
@@ -2741,7 +2805,6 @@ pub(super) async fn test_smtp_handler(
         reminder_hours: cfg.notify.reminder_hours,
         allow_insecure_local_urls: cfg.notify.allow_insecure_local_urls,
     };
-    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
     let send_res: Result<String, String> = async {
         let notifier = Notifier::new(notify_cfg).map_err(|e| e.to_string())?;
         let report = notifier
@@ -3104,6 +3167,7 @@ pub(super) fn resolve_db_env_password(
 pub(super) fn resolve_db_connection_request(
     cfg: &DaemonConfig,
     req: &DbConnectionRequest,
+    ui_locale: Locale,
 ) -> Result<ResolvedDbConn, String> {
     let clean_opt = |opt: &Option<String>| {
         opt.as_deref()
@@ -3122,7 +3186,13 @@ pub(super) fn resolve_db_connection_request(
             .connections
             .iter()
             .find(|c| c.id.eq_ignore_ascii_case(&conn_id))
-            .ok_or_else(|| format!("DBMS connection '{conn_id}' not found."))?;
+            .ok_or_else(|| {
+                say!(
+                    ui_locale,
+                    "Die Verbindung '{conn_id}' gibt es nicht.",
+                    "DBMS connection '{conn_id}' not found."
+                )
+            })?;
         let pw = once_pw
             .or_else(|| resolve_db_env_password(&cfg.data_dir, conn.password_env.as_deref()));
         return Ok(ResolvedDbConn {
@@ -3146,7 +3216,13 @@ pub(super) fn resolve_db_connection_request(
             .databases
             .iter()
             .find(|d| d.name.eq_ignore_ascii_case(&conf_name))
-            .ok_or_else(|| format!("Configured database '{conf_name}' not found."))?;
+            .ok_or_else(|| {
+                say!(
+                    ui_locale,
+                    "Die Datenbank '{conf_name}' ist nicht eingerichtet.",
+                    "Configured database '{conf_name}' not found."
+                )
+            })?;
         let pw = once_pw
             .or_else(|| resolve_db_env_password(&cfg.data_dir, target.password_env.as_deref()));
         return Ok(ResolvedDbConn {
@@ -3176,13 +3252,21 @@ pub(super) fn resolve_db_connection_request(
         "postgresql" | "postgres" => DatabaseEngine::PostgreSql,
         _ => DatabaseEngine::MsSql,
     };
-    let host = clean_opt(&req.host).ok_or_else(|| "Database host is required.".to_string())?;
+    let host = clean_opt(&req.host).ok_or_else(|| {
+        say!(
+            ui_locale,
+            "Bitte den Datenbankserver (Host) angeben.",
+            "Database host is required."
+        )
+    })?;
     let port = match clean_opt(&req.port) {
         None => None,
         Some(raw) => match raw.parse::<u16>() {
             Ok(p) if p > 0 => Some(p),
             _ => {
-                return Err(format!(
+                return Err(say!(
+                    ui_locale,
+                    "Der Port '{raw}' ist ungültig, erlaubt sind 1 bis 65535.",
                     "Invalid TCP port '{raw}': expected integer 1..=65535."
                 ));
             }
@@ -3225,10 +3309,11 @@ pub(super) fn resolve_db_connection_request(
     let matches_saved_endpoint = !matching_conns.is_empty() || !matching_dbs.is_empty();
     let reusing_saved_secret = !windows_auth && once_pw.is_none();
     if reusing_saved_secret && password_env.is_some() && !matches_saved_endpoint {
-        return Err(
+        return Err(say!(
+            ui_locale,
+            "Dieser Server ist noch nicht gespeichert. Gib das Passwort einmalig ein oder speichere die Verbindung zuerst, denn gespeicherte Passwörter gehen nie an fremde Server (#92).",
             "Testing an unsaved database host requires a one-time password (or save the connection first) so daemon env secrets are never sent to arbitrary hosts (#92)."
-                .to_string(),
-        );
+        ));
     }
     if reusing_saved_secret && matches_saved_endpoint {
         let req_env = password_env.as_deref().unwrap_or("DB2WORM_DB_PASSWORD");
@@ -3261,10 +3346,11 @@ pub(super) fn resolve_db_connection_request(
             !d.windows_auth && env_ok && encrypt_connection && trust_ok
         });
         if !allowed_conn && !allowed_db {
-            return Err(
+            return Err(say!(
+                ui_locale,
+                "Das gespeicherte Passwort wird nicht verwendet: Passwort-Name, Verschlüsselung und Zertifikatsprüfung müssen zur gespeicherten Verbindung passen (#20).",
                 "Refused reusing stored credentials: password_env, TLS encryption, or certificate trust must match the saved connection without downgrading security (#20)."
-                    .to_string(),
-            );
+            ));
         }
     }
     let pw = once_pw.or_else(|| {
@@ -3294,20 +3380,26 @@ pub(super) fn resolve_db_connection_request(
     })
 }
 
-pub(super) fn build_mssql_ui_config(conn: &ResolvedDbConn) -> Result<MsSqlConfig, String> {
+pub(super) fn build_mssql_ui_config(
+    conn: &ResolvedDbConn,
+    ui_locale: Locale,
+) -> Result<MsSqlConfig, String> {
     let auth = if conn.windows_auth {
         MsSqlAuth::WindowsIntegrated
     } else {
         let user = conn.username.clone().ok_or_else(|| {
-            "SQL username is required when Windows Integrated Auth is unchecked.".to_string()
+            say!(
+                ui_locale,
+                "Ohne Windows-Anmeldung wird ein SQL-Benutzername gebraucht.",
+                "SQL username is required when Windows Integrated Auth is unchecked."
+            )
         })?;
         let pass = conn.password.clone().ok_or_else(|| {
             let env_hint = conn
                 .password_env
                 .as_deref()
                 .unwrap_or("DB2WORM_DB_PASSWORD");
-            format!(
-                "Database password missing: set env var '{env_hint}' or enter a one-time test password."
+            say!(ui_locale, "Das Datenbank-Passwort fehlt: Speichere '{env_hint}' im Tresor oder gib das Passwort einmalig ein.", "Database password missing: set env var '{env_hint}' or enter a one-time test password."
             )
         })?;
         MsSqlAuth::SqlLogin {
@@ -3340,7 +3432,8 @@ pub(super) async fn test_database_connection_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
-    let conn = match resolve_db_connection_request(&cfg, &req) {
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let conn = match resolve_db_connection_request(&cfg, &req, ui_locale) {
         Ok(c) => c,
         Err(err) => {
             return Json(DbTestResponse {
@@ -3355,7 +3448,7 @@ pub(super) async fn test_database_connection_handler(
 
     let result: Result<(String, Vec<String>), String> = match conn.engine {
         DatabaseEngine::MsSql => async {
-            let ms_cfg = build_mssql_ui_config(&conn)?;
+            let ms_cfg = build_mssql_ui_config(&conn, ui_locale)?;
             let mut client = MsSqlClient::connect(&ms_cfg)
                 .await
                 .map_err(|e| e.to_string())?;
@@ -3370,18 +3463,17 @@ pub(super) async fn test_database_connection_handler(
                 .map_err(|e| e.to_string())?;
             let mut details = vec![
                 format!("Server: {first_line}"),
-                format!(
-                    "Login: {login} (sysadmin={})",
+                say!(ui_locale, "Angemeldet als: {login} (sysadmin={})", "Login: {login} (sysadmin={})",
                     if is_sysadmin { "yes" } else { "no" }
                 ),
-                format!("Visible databases: {}", dbs.len()),
+                say!(ui_locale, "Sichtbare Datenbanken: {}", "Visible databases: {}", dbs.len()),
             ];
             if let Some(db_name) = &conn.database_name {
                 let info = dbs
                     .iter()
                     .find(|d| d.name.eq_ignore_ascii_case(db_name))
                     .ok_or_else(|| {
-                        format!("Database '{db_name}' not found on SQL Server '{}'.", conn.host)
+                        say!(ui_locale, "Die Datenbank '{db_name}' gibt es auf dem SQL Server '{}' nicht.", "Database '{db_name}' not found on SQL Server '{}'.", conn.host)
                     })?;
                 let planned = if cfg.mode == OperatingMode::Production {
                     BackupKind::Log
@@ -3394,18 +3486,15 @@ pub(super) async fn test_database_connection_handler(
                     .await
                     .map_err(|e| e.to_string())?;
                 if !can_backup {
-                    return Err(format!(
-                        "Login '{login}' lacks BACKUP DATABASE permission on '{db_name}'."
+                    return Err(say!(ui_locale, "Der Benutzer '{login}' darf '{db_name}' nicht sichern (Recht BACKUP DATABASE fehlt).", "Login '{login}' lacks BACKUP DATABASE permission on '{db_name}'."
                     ));
                 }
-                details.push(format!(
-                    "Database '{db_name}': {} | recovery={} | {} MiB | BACKUP privilege OK",
+                details.push(say!(ui_locale, "Datenbank '{db_name}': {} | Wiederherstellungsmodell {} | {} MiB | Recht zum Sichern vorhanden", "Database '{db_name}': {} | recovery={} | {} MiB | BACKUP privilege OK",
                     info.state,
                     info.recovery_model,
                     info.data_size_bytes / (1024 * 1024)
                 ));
             }
-            let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
             let summary = match ui_locale {
                 Locale::En => format!(
                     "MS SQL connection verified ({}, {} database(s) visible).",
@@ -3440,14 +3529,13 @@ pub(super) async fn test_database_connection_handler(
             match check_pg_tool_version(&pg_cfg, "pg_dump").await {
                 Ok(v) => details.push(format!("Client: {v}")),
                 Err(e) => {
-                    return Err(format!(
-                        "PostgreSQL client `pg_dump` not found or failed: {e}"
+                    return Err(say!(ui_locale, "Das Programm `pg_dump` fehlt oder startet nicht: {e}", "PostgreSQL client `pg_dump` not found or failed: {e}"
                     ));
                 }
             }
             match discover_postgres_databases(&pg_cfg).await {
                 Ok(dbs) => {
-                    details.push(format!("Authenticated via psql ({} database(s) visible)", dbs.len()));
+                    details.push(say!(ui_locale, "Anmeldung über psql erfolgreich ({} Datenbank(en) sichtbar)", "Authenticated via psql ({} database(s) visible)", dbs.len()));
                     if let Some(db_name) = &conn.database_name {
                         let found = dbs
                             .iter()
@@ -3459,8 +3547,7 @@ pub(super) async fn test_database_connection_handler(
                                 )
                             })
                             .ok_or_else(|| {
-                                format!(
-                                    "Database '{db_name}' not found on PostgreSQL server '{}:{port}'.",
+                                say!(ui_locale, "Die Datenbank '{db_name}' gibt es auf dem PostgreSQL-Server '{}:{port}' nicht.", "Database '{db_name}' not found on PostgreSQL server '{}:{port}'.",
                                     conn.host
                                 )
                             })?;
@@ -3470,7 +3557,6 @@ pub(super) async fn test_database_connection_handler(
                             found.size_bytes / (1024 * 1024)
                         ));
                     }
-                    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
                     let summary = match ui_locale {
                         Locale::En => format!(
                             "PostgreSQL connection verified ({}:{port}, {} database(s) visible).",
@@ -3501,14 +3587,13 @@ pub(super) async fn test_database_connection_handler(
                         tokio::net::TcpStream::connect((clean_host, port)),
                     )
                     .await
-                    .map_err(|_| format!("TCP timeout connecting to {addr}"))?
-                    .map_err(|e| format!("TCP connect failed to {addr}: {e}"))?;
+                    .map_err(|_| say!(ui_locale, "{addr} antwortet nicht (Zeitüberschreitung)", "TCP timeout connecting to {addr}"))?
+                    .map_err(|e| say!(ui_locale, "Keine Verbindung zu {addr}: {e}", "TCP connect failed to {addr}: {e}"))?;
                     details.push(
-                        "TCP reachable (`psql` not installed for full auth & DB listing)."
-                            .to_string(),
+                        say!(ui_locale, "Erreichbar (für Anmeldung und Datenbankliste muss `psql` installiert sein).", "TCP reachable (`psql` not installed for full auth & DB listing)."),
                     );
                     Ok((
-                        format!("PostgreSQL TCP reachable at {addr} (install `psql` for full auth test)."),
+                        say!(ui_locale, "PostgreSQL ist unter {addr} erreichbar (für den Anmeldetest `psql` installieren).", "PostgreSQL TCP reachable at {addr} (install `psql` for full auth test)."),
                         details,
                     ))
                 }
@@ -3569,7 +3654,8 @@ pub(super) async fn discover_databases_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
-    let conn = match resolve_db_connection_request(&cfg, &req) {
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let conn = match resolve_db_connection_request(&cfg, &req, ui_locale) {
         Ok(c) => c,
         Err(err) => {
             return Json(DbDiscoverResponse {
@@ -3601,7 +3687,7 @@ pub(super) async fn discover_databases_handler(
     let result: Result<(String, Vec<DiscoveredDbItem>), String> = match conn.engine {
         DatabaseEngine::MsSql => {
             async {
-                let ms_cfg = build_mssql_ui_config(&conn)?;
+                let ms_cfg = build_mssql_ui_config(&conn, ui_locale)?;
                 let mut client = MsSqlClient::connect(&ms_cfg)
                     .await
                     .map_err(|e| e.to_string())?;
@@ -3809,6 +3895,7 @@ pub(super) async fn quick_save_connection_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&current, &headers, None);
     let engine = match req.engine.trim().to_ascii_lowercase().as_str() {
         "postgresql" | "postgres" => DatabaseEngine::PostgreSql,
         "mssql" | "sqlserver" | "ms_sql" => DatabaseEngine::MsSql,
@@ -3820,8 +3907,7 @@ pub(super) async fn quick_save_connection_handler(
                 connection_name: String::new(),
                 engine: String::new(),
                 endpoint: String::new(),
-                summary: format!(
-                    "Unsupported database engine '{other}' (supported: mssql, postgresql)"
+                summary: say!(ui_locale, "Der Datenbanktyp '{other}' wird nicht unterstützt (möglich: mssql, postgresql)", "Unsupported database engine '{other}' (supported: mssql, postgresql)"
                 ),
             })
             .into_response();
@@ -3836,7 +3922,11 @@ pub(super) async fn quick_save_connection_handler(
             connection_name: String::new(),
             engine: String::new(),
             endpoint: String::new(),
-            summary: "Host must not be empty.".to_string(),
+            summary: say!(
+                ui_locale,
+                "Bitte den Server (Host) angeben.",
+                "Host must not be empty."
+            ),
         })
         .into_response();
     }
@@ -3852,7 +3942,11 @@ pub(super) async fn quick_save_connection_handler(
                     connection_name: String::new(),
                     engine: String::new(),
                     endpoint: String::new(),
-                    summary: format!("Invalid port '{raw}' (expected 1..=65535)."),
+                    summary: say!(
+                        ui_locale,
+                        "Der Port '{raw}' ist ungültig, erlaubt sind 1 bis 65535.",
+                        "Invalid port '{raw}' (expected 1..=65535)."
+                    ),
                 })
                 .into_response();
             }
@@ -3908,8 +4002,7 @@ pub(super) async fn quick_save_connection_handler(
                 connection_name: String::new(),
                 engine: String::new(),
                 endpoint: String::new(),
-                summary: format!(
-                    "A saved connection with ID '{id}' already exists for a different endpoint (engine/host/port/instance). Choose a distinct name."
+                summary: say!(ui_locale, "Der Name '{id}' gehört schon zu einem anderen Server. Bitte einen anderen Namen wählen.", "A saved connection with ID '{id}' already exists for a different endpoint (engine/host/port/instance). Choose a distinct name."
                 ),
             })
             .into_response();
@@ -3940,7 +4033,11 @@ pub(super) async fn quick_save_connection_handler(
             connection_name: String::new(),
             engine: String::new(),
             endpoint: String::new(),
-            summary: format!("Rejected secret key name: {e}"),
+            summary: say!(
+                ui_locale,
+                "Der Name des Passworts ist ungültig: {e}",
+                "Rejected secret key name: {e}"
+            ),
         })
         .into_response();
     }
@@ -3983,7 +4080,11 @@ pub(super) async fn quick_save_connection_handler(
             connection_name: String::new(),
             engine: String::new(),
             endpoint: String::new(),
-            summary: format!("Rejected DBMS connection: {err}"),
+            summary: say!(
+                ui_locale,
+                "Verbindung nicht gespeichert: {err}",
+                "Rejected DBMS connection: {err}"
+            ),
         })
         .into_response();
     }
@@ -4007,7 +4108,11 @@ pub(super) async fn quick_save_connection_handler(
                 connection_name: String::new(),
                 engine: String::new(),
                 endpoint: String::new(),
-                summary: format!("Rejected secret key name: {err}"),
+                summary: say!(
+                    ui_locale,
+                    "Der Name des Passworts ist ungültig: {err}",
+                    "Rejected secret key name: {err}"
+                ),
             })
             .into_response();
         }
@@ -4031,7 +4136,7 @@ pub(super) async fn quick_save_connection_handler(
                     connection_name: String::new(),
                     engine: String::new(),
                     endpoint: String::new(),
-                    summary: format!("Storing password in Vault failed (config unchanged): {err}"),
+                    summary: say!(ui_locale, "Das Passwort ließ sich nicht im Tresor ablegen, es wurde nichts geändert: {err}", "Storing password in Vault failed (config unchanged): {err}"),
                 })
                 .into_response();
             }
@@ -4050,7 +4155,7 @@ pub(super) async fn quick_save_connection_handler(
                     connection_name: String::new(),
                     engine: String::new(),
                     endpoint: String::new(),
-                    summary: format!("Vault worker failed (config unchanged): {join_err}"),
+                    summary: say!(ui_locale, "Der Tresor konnte nicht bearbeitet werden, es wurde nichts geändert: {join_err}", "Vault worker failed (config unchanged): {join_err}"),
                 })
                 .into_response();
             }
@@ -4065,7 +4170,11 @@ pub(super) async fn quick_save_connection_handler(
             connection_name: String::new(),
             engine: String::new(),
             endpoint: String::new(),
-            summary: format!("Failed to save DBMS connection: {err}"),
+            summary: say!(
+                ui_locale,
+                "Verbindung nicht gespeichert: {err}",
+                "Failed to save DBMS connection: {err}"
+            ),
         })
         .into_response();
     }
@@ -4087,7 +4196,11 @@ pub(super) async fn quick_save_connection_handler(
         connection_name: name.clone(),
         engine: format!("{engine:?}"),
         endpoint,
-        summary: format!("Saved target connection '{name}'{vault_note}."),
+        summary: say!(
+            ui_locale,
+            "Verbindung '{name}' gespeichert{vault_note}.",
+            "Saved target connection '{name}'{vault_note}."
+        ),
     })
     .into_response()
 }
@@ -4131,7 +4244,11 @@ pub(super) async fn remove_database_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("Removed database target '{name}' (op={op_id})."),
+                say!(
+                    ui_locale,
+                    "Datenbank '{name}' entfernt (op={op_id}).",
+                    "Removed database target '{name}' (op={op_id})."
+                ),
                 false,
             )
             .into_response()
@@ -4141,7 +4258,11 @@ pub(super) async fn remove_database_handler(
             &state,
             ui_locale,
             ui_theme,
-            format!("Failed to update config: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Nicht gespeichert: {err} (op={op_id})",
+                "Failed to update config: {err} (op={op_id})"
+            ),
             true,
         )
         .into_response(),
@@ -4194,7 +4315,9 @@ pub(super) async fn backup_now_action_handler(
     let first_op = op_ids.first().cloned().unwrap_or_default();
     let msg = if has_targets {
         if op_ids.len() == 1 {
-            format!(
+            say!(
+                ui_locale,
+                "Die Sicherung läuft im Hintergrund. Den Fortschritt siehst du unter Backup-Jobs (op={first_op}).",
                 "Backup started in background (op={first_op}). Track live progress at /jobs/{first_op}."
             )
         } else {
@@ -4205,7 +4328,9 @@ pub(super) async fn backup_now_action_handler(
             )
         }
     } else {
-        format!(
+        say!(
+            ui_locale,
+            "Es gibt nichts zu sichern: Keine Datenbank und kein Backup-Job ist aktiv. Richte zuerst einen Backup-Job ein (op={first_op}).",
             "Backup dispatched in background (op={first_op}, status: /jobs/{first_op}) — Warning: No enabled databases or backup jobs configured."
         )
     };
@@ -4262,7 +4387,11 @@ pub(super) async fn cutover_action_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("Failed to switch mode: {err} (op={op_id})"),
+                say!(
+                    ui_locale,
+                    "Der Betriebsmodus wurde nicht gewechselt: {err} (op={op_id})",
+                    "Failed to switch mode: {err} (op={op_id})"
+                ),
                 true,
             )
             .into_response(),
@@ -4317,7 +4446,11 @@ pub(super) async fn cutover_action_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("Activation blocked: {err} (op={op_id})"),
+                say!(
+                    ui_locale,
+                    "Umstellung nicht möglich: {err} (op={op_id})",
+                    "Activation blocked: {err} (op={op_id})"
+                ),
                 true,
             )
             .into_response();
@@ -4369,7 +4502,11 @@ pub(super) async fn cutover_action_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("Cutover blocked: {err} (op={op_id})"),
+                say!(
+                    ui_locale,
+                    "Umstellung nicht möglich: {err} (op={op_id})",
+                    "Cutover blocked: {err} (op={op_id})"
+                ),
                 true,
             )
             .into_response(),
@@ -4390,7 +4527,7 @@ pub(super) async fn cutover_action_handler(
                     &state,
                     ui_locale,
                     ui_theme,
-                    format!("Cutover blocked: invalid minutes_since_foreign '{raw}' (op={op_id})"),
+                    say!(ui_locale, "Umstellung nicht möglich: Die Minutenangabe '{raw}' ist ungültig (op={op_id})", "Cutover blocked: invalid minutes_since_foreign '{raw}' (op={op_id})"),
                     true,
                 )
                 .into_response();
@@ -4427,7 +4564,9 @@ pub(super) async fn cutover_action_handler(
     }
 
     if enabled_dbs.is_empty() && enabled_jobs.is_empty() {
-        let msg = format!(
+        let msg = say!(
+            ui_locale,
+            "Umstellung nicht möglich: Zuerst muss mindestens eine Datenbank aktiv sein (op={op_id}).",
             "Cutover blocked: at least one enabled database target is required before activating Production mode (op={op_id})."
         );
         {
@@ -4460,7 +4599,11 @@ pub(super) async fn cutover_action_handler(
             &state,
             ui_locale,
             ui_theme,
-            format!("Cutover blocked: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Umstellung nicht möglich: {err} (op={op_id})",
+                "Cutover blocked: {err} (op={op_id})"
+            ),
             true,
         )
         .into_response();
@@ -4832,7 +4975,9 @@ pub(super) async fn worm_probe_action_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!(
+                say!(
+                    ui_locale,
+                    "Ergebnis der Löschschutz-Prüfung: {}{suffix}{warn_suffix} (op={op_id}).",
                     "WORM Probe Result: {}{suffix}{warn_suffix} (op={op_id}).",
                     level.label(ui_locale)
                 ),
@@ -4856,7 +5001,11 @@ pub(super) async fn worm_probe_action_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("WORM probe failed: {safe_err} (op={op_id})"),
+                say!(
+                    ui_locale,
+                    "Die Löschschutz-Prüfung ist fehlgeschlagen: {safe_err} (op={op_id})",
+                    "WORM probe failed: {safe_err} (op={op_id})"
+                ),
                 true,
             )
             .into_response()
@@ -4942,7 +5091,11 @@ pub(super) async fn test_upload_action_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("WORM test file upload failed: {safe_err} (op={op_id})"),
+                say!(
+                    ui_locale,
+                    "Die Testdatei konnte nicht hochgeladen werden: {safe_err} (op={op_id})",
+                    "WORM test file upload failed: {safe_err} (op={op_id})"
+                ),
                 true,
             )
             .into_response()
@@ -5561,8 +5714,7 @@ pub(super) async fn save_server_and_smtp_handler(
                     Arc::clone(&state),
                     ui_locale,
                     ui_theme,
-                    format!(
-                        "Rejected server/SMTP settings: invalid min_free_disk_gb '{raw_min}' (op={op_id})"
+                    say!(ui_locale, "Nicht gespeichert: Der freie Speicher '{raw_min}' ist keine ganze Zahl (op={op_id})", "Rejected server/SMTP settings: invalid min_free_disk_gb '{raw_min}' (op={op_id})"
                     ),
                     true,
                 )
@@ -5583,8 +5735,7 @@ pub(super) async fn save_server_and_smtp_handler(
                         Arc::clone(&state),
                         ui_locale,
                         ui_theme,
-                        format!(
-                            "Rejected server/SMTP settings: invalid smtp_port '{raw}' (1..=65535, op={op_id})"
+                        say!(ui_locale, "Nicht gespeichert: Der SMTP-Port '{raw}' ist ungültig, erlaubt sind 1 bis 65535 (op={op_id})", "Rejected server/SMTP settings: invalid smtp_port '{raw}' (1..=65535, op={op_id})"
                         ),
                         true,
                     )
@@ -5651,7 +5802,11 @@ pub(super) async fn save_server_and_smtp_handler(
             &state,
             ui_locale,
             ui_theme,
-            format!("Rejected server/SMTP settings: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Nicht gespeichert: {err} (op={op_id})",
+                "Rejected server/SMTP settings: {err} (op={op_id})"
+            ),
             true,
         )
         .into_response(),
@@ -5775,8 +5930,7 @@ pub(super) async fn save_connection_handler(
             &state,
             ui_locale,
             ui_theme,
-            format!(
-                "Rejected DBMS connection: a connection with id '{id}' already exists. Choose a distinct name or remove the existing connection first (op={op_id})."
+            say!(ui_locale, "Verbindung nicht gespeichert: '{id}' gibt es schon. Wähle einen anderen Namen oder entferne zuerst die vorhandene Verbindung (op={op_id}).", "Rejected DBMS connection: a connection with id '{id}' already exists. Choose a distinct name or remove the existing connection first (op={op_id})."
             ),
             true,
         )
@@ -5803,8 +5957,7 @@ pub(super) async fn save_connection_handler(
                     Arc::clone(&state),
                     ui_locale,
                     ui_theme,
-                    format!(
-                        "Rejected DBMS connection: invalid port '{raw}' (1..=65535, op={op_id})"
+                    say!(ui_locale, "Verbindung nicht gespeichert: Der Port '{raw}' ist ungültig, erlaubt sind 1 bis 65535 (op={op_id})", "Rejected DBMS connection: invalid port '{raw}' (1..=65535, op={op_id})"
                     ),
                     true,
                 )
@@ -5907,7 +6060,11 @@ pub(super) async fn save_connection_handler(
             &state,
             ui_locale,
             ui_theme,
-            format!("Rejected DBMS connection: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Verbindung nicht gespeichert: {err} (op={op_id})",
+                "Rejected DBMS connection: {err} (op={op_id})"
+            ),
             true,
         )
         .into_response(),
@@ -5949,7 +6106,11 @@ pub(super) async fn remove_connection_handler(
                 &state,
                 ui_locale,
                 ui_theme,
-                format!("Removed DBMS connection '{id}' (op={op_id})."),
+                say!(
+                    ui_locale,
+                    "Verbindung '{id}' entfernt (op={op_id}).",
+                    "Removed DBMS connection '{id}' (op={op_id})."
+                ),
                 false,
             )
             .into_response()
@@ -5959,7 +6120,11 @@ pub(super) async fn remove_connection_handler(
             &state,
             ui_locale,
             ui_theme,
-            format!("Cannot remove DBMS connection '{id}': {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Verbindung '{id}' kann nicht entfernt werden: {err} (op={op_id})",
+                "Cannot remove DBMS connection '{id}': {err} (op={op_id})"
+            ),
             true,
         )
         .into_response(),

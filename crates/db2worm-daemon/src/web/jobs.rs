@@ -970,8 +970,11 @@ pub(super) async fn save_backup_job_handler(
                 Ok(v) => v,
                 Err(_) => {
                     if err_slot.is_none() {
-                        *err_slot =
-                            Some(format!("Invalid integer for '{k}': '{raw}' (op={op_id})"));
+                        *err_slot = Some(say!(
+                            ui_locale,
+                            "Nicht gespeichert: '{raw}' ist für '{k}' keine gültige ganze Zahl (op={op_id})",
+                            "Invalid integer for '{k}': '{raw}' (op={op_id})"
+                        ));
                     }
                     default
                 }
@@ -1039,7 +1042,9 @@ pub(super) async fn save_backup_job_handler(
             Ok(w) => run_weekdays.push(w),
             Err(_) => {
                 if numeric_err.is_none() {
-                    numeric_err = Some(format!(
+                    numeric_err = Some(say!(
+                        ui_locale,
+                        "Nicht gespeichert: Der Wochentag '{trimmed}' ist ungültig, erlaubt sind 1 bis 7 (op={op_id})",
                         "Invalid weekday value '{trimmed}' (expected 1..=7, op={op_id})"
                     ));
                 }
@@ -1057,7 +1062,9 @@ pub(super) async fn save_backup_job_handler(
                 Ok(d) => days_of_month.push(d),
                 Err(_) => {
                     if numeric_err.is_none() {
-                        numeric_err = Some(format!(
+                        numeric_err = Some(say!(
+                            ui_locale,
+                            "Nicht gespeichert: Der Monatstag '{trimmed}' ist ungültig, erlaubt sind 1 bis 31 (op={op_id})",
                             "Invalid day-of-month value '{trimmed}' (expected 1..=31, op={op_id})"
                         ));
                     }
@@ -1077,7 +1084,14 @@ pub(super) async fn save_backup_job_handler(
     let (custom_7z_switches, switches_err) = match get_s("custom_7z_switches") {
         Some(raw) => match parse_and_validate_7z_switches(&raw) {
             Ok(v) => (v, None),
-            Err(e) => (Vec::new(), Some(format!("Rejected 7-Zip switches: {e}"))),
+            Err(e) => (
+                Vec::new(),
+                Some(say!(
+                    ui_locale,
+                    "Die 7-Zip-Parameter sind nicht erlaubt: {e}",
+                    "Rejected 7-Zip switches: {e}"
+                )),
+            ),
         },
         None => (Vec::new(), None),
     };
@@ -1088,7 +1102,9 @@ pub(super) async fn save_backup_job_handler(
             Ok(v) => Some(v),
             Err(_) => {
                 if numeric_err.is_none() {
-                    numeric_err = Some(format!(
+                    numeric_err = Some(say!(
+                        ui_locale,
+                        "Nicht gespeichert: Die Teilgröße '{raw}' ist keine ganze Zahl (op={op_id})",
                         "Invalid integer for 'split_volume_mb': '{raw}' (op={op_id})"
                     ));
                 }
@@ -1104,7 +1120,9 @@ pub(super) async fn save_backup_job_handler(
             Ok(v) => Some(v),
             Err(_) => {
                 if numeric_err.is_none() {
-                    numeric_err = Some(format!(
+                    numeric_err = Some(say!(
+                        ui_locale,
+                        "Nicht gespeichert: Die geschätzte Größe '{raw}' ist keine ganze Zahl (op={op_id})",
                         "Invalid integer for 'estimated_db_size_gb': '{raw}' (op={op_id})"
                     ));
                 }
@@ -1293,8 +1311,7 @@ pub(super) async fn save_backup_job_handler(
             None,
             true,
             Some(draft_for_retry(job)),
-            format!(
-                "Rejected backup job: a job with id '{id}' already exists. Edit the existing job or choose a distinct name (op={op_id})."
+            say!(ui_locale, "Backup-Job nicht gespeichert: '{id}' gibt es schon. Bearbeite den vorhandenen Job oder wähle einen anderen Namen (op={op_id}).", "Rejected backup job: a job with id '{id}' already exists. Edit the existing job or choose a distinct name (op={op_id})."
             ),
             true,
         )
@@ -1345,7 +1362,7 @@ pub(super) async fn save_backup_job_handler(
                     Some(&id),
                     false,
                     Some(draft_for_retry(job)),
-                    format!("Rejected custom OS script: {reason} (op={op_id})"),
+                    say!(ui_locale, "Backup-Job nicht gespeichert, das Skript ist nicht erlaubt: {reason} (op={op_id})", "Rejected custom OS script: {reason} (op={op_id})"),
                     true,
                 )
                 .into_response();
@@ -1377,7 +1394,11 @@ pub(super) async fn save_backup_job_handler(
                     Some(&id),
                     false,
                     Some(draft_for_retry(job)),
-                    format!("Rejected backup job: {reason} (op={op_id})"),
+                    say!(
+                        ui_locale,
+                        "Backup-Job nicht gespeichert: {reason} (op={op_id})",
+                        "Rejected backup job: {reason} (op={op_id})"
+                    ),
                     true,
                 )
                 .into_response();
@@ -1443,7 +1464,11 @@ pub(super) async fn save_backup_job_handler(
             Some(&id),
             false,
             Some(draft_for_retry(job)),
-            format!("Rejected backup job: {err} (op={op_id})"),
+            say!(
+                ui_locale,
+                "Backup-Job nicht gespeichert: {err} (op={op_id})",
+                "Rejected backup job: {err} (op={op_id})"
+            ),
             true,
         )
         .into_response(),
@@ -1486,7 +1511,11 @@ pub(super) async fn delete_backup_job_handler(
                 ui_theme,
                 None,
                 false,
-                format!("Deleted backup job '{id}' (op={op_id})."),
+                say!(
+                    ui_locale,
+                    "Backup-Job '{id}' gelöscht (op={op_id}).",
+                    "Deleted backup job '{id}' (op={op_id})."
+                ),
                 false,
             )
             .into_response()
@@ -1498,7 +1527,11 @@ pub(super) async fn delete_backup_job_handler(
             ui_theme,
             None,
             false,
-            format!("Failed to delete backup job: {err}"),
+            say!(
+                ui_locale,
+                "Der Backup-Job wurde nicht gelöscht: {err}",
+                "Failed to delete backup job: {err}"
+            ),
             true,
         )
         .into_response(),

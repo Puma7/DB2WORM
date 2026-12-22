@@ -411,7 +411,7 @@
           <span><strong>{% if is_de %}Live-Restore-Test direkt auf dem Quell-/Produktionsserver erlauben (nur wenn kein dedizierter Standby-Server existiert){% else %}Allow live restore test directly on source/production database server (only if no dedicated standby exists){% endif %}</strong></span>
         </label>
         <div class="small muted" style="margin-top:4px;">
-          {% if is_de %}Ohne dedizierten Standby-Server (unter <em>Restore &amp; Mirror</em>) und ohne diesen Haken führt DB2WORM <strong>niemals</strong> ein Live-<code>RESTORE</code> auf dem Produktivserver aus (nur Archiv-/SHA-256-Prüfung). Bei Aktivierung stellt DB2WORM eine temporäre Kopie <code>&lt;db&gt;_RestoreTest</code> in voller allokierter Daten-+Log-Größe wieder her (mit vorherigem Speicherplatz- und Ownership-Check) und führt <code>DBCC CHECKDB</code> aus — dies erzeugt spürbare Platten-, I/O- und <code>tempdb</code>-Last.{% else %}Without a dedicated standby server (under <em>Restore &amp; Mirror</em>) and without this checkbox, DB2WORM <strong>never</strong> runs a live <code>RESTORE</code> on the production server (archive/SHA-256 verification only). When enabled, DB2WORM restores a temporary <code>&lt;db&gt;_RestoreTest</code> copy at full allocated data+log size (guarded by pre-restore volume space &amp; ownership checks) and runs <code>DBCC CHECKDB</code> — incurring significant disk, I/O, and <code>tempdb</code> load.{% endif %}
+          {% if is_de %}Ohne dedizierten Standby-Server (Seite <em>Ersatzserver</em>) und ohne diesen Haken führt DB2WORM <strong>niemals</strong> ein Live-<code>RESTORE</code> auf dem Produktivserver aus (nur Archiv-/SHA-256-Prüfung). Bei Aktivierung stellt DB2WORM eine temporäre Kopie <code>&lt;db&gt;_RestoreTest</code> in voller allokierter Daten-+Log-Größe wieder her (mit vorherigem Speicherplatz- und Ownership-Check) und führt <code>DBCC CHECKDB</code> aus — dies erzeugt spürbare Platten-, I/O- und <code>tempdb</code>-Last.{% else %}Without a dedicated standby server (under <em>Restore &amp; Mirror</em>) and without this checkbox, DB2WORM <strong>never</strong> runs a live <code>RESTORE</code> on the production server (archive/SHA-256 verification only). When enabled, DB2WORM restores a temporary <code>&lt;db&gt;_RestoreTest</code> copy at full allocated data+log size (guarded by pre-restore volume space &amp; ownership checks) and runs <code>DBCC CHECKDB</code> — incurring significant disk, I/O, and <code>tempdb</code> load.{% endif %}
         </div>
       </div>
       </details>
@@ -982,7 +982,7 @@
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
         box.className = 'inline-result show err';
-        box.textContent = data.error || 'Discovery failed';
+        box.textContent = data.error || (JOB_IS_DE ? 'Die Datenbanken konnten nicht geladen werden.' : 'Discovery failed');
         return;
       }
       box.className = 'inline-result show ok';
@@ -1376,7 +1376,7 @@
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
         status.className = 'inline-result show err';
-        status.textContent = data.error || 'Failed to save selection';
+        status.textContent = data.error || (JOB_IS_DE ? 'Die Auswahl wurde nicht gespeichert.' : 'Failed to save selection');
         return;
       }
       const encHint = (fmt === 'lz_lab' || fmt === 'lzlab') && document.getElementById('job_encrypt')?.checked
@@ -1418,7 +1418,7 @@
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
         status.className = 'inline-result show err';
-        status.textContent = data.error || 'Benchmark rejected';
+        status.textContent = data.error || (JOB_IS_DE ? 'Die Messung wurde nicht gestartet.' : 'Benchmark rejected');
         btn.disabled = false;
         return;
       }

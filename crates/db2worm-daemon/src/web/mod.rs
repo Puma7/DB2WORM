@@ -1,3 +1,13 @@
+/// Formats a message for the web UI in the reader's language: German text first, then English.
+macro_rules! say {
+    ($locale:expr, $de:literal, $en:literal $(, $arg:expr)* $(,)?) => {
+        match $locale {
+            Locale::De => format!($de $(, $arg)*),
+            Locale::En => format!($en $(, $arg)*),
+        }
+    };
+}
+
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;

@@ -1915,7 +1915,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <div>
       <h2>{% if is_de %}Diagnose- &amp; Support-Paket (bereinigt){% else %}Diagnostics &amp; Sanitized Support Bundle{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Erzeugt eine lesbare JSON-Datei mit Systeminfos, Live-Doctor, Backup-/Restore-/Standby-Historie, Audit-Events und Service-Logs für die gezielte Fehlersuche. Passwörter, Tresor-Werte, Bot-Tokens, Webhook-URLs, echte IPs, Hostnamen, UNC-Freigaben, Benutzer- und Datenbanknamen werden automatisch entfernt bzw. konsistent pseudonymisiert (<code>IP_1</code>, <code>TS_IP_1</code>, <code>HOST_1</code>, <code>DB_1</code>).{% else %}Exports a plain, readable JSON bundle containing system info, live Doctor checks, backup/restore/standby history, audit events, and rotating service/daemon logs for troubleshooting. Passwords, Vault secrets, bot tokens, webhook URLs, real IPs, hostnames, UNC shares, usernames, and database names are automatically stripped or deterministically pseudonymized (<code>IP_1</code>, <code>TS_IP_1</code>, <code>HOST_1</code>, <code>DB_1</code>).{% endif %}
+        {% if is_de %}Erzeugt eine lesbare JSON-Datei mit Systeminfos, Systemprüfung, Backup-/Restore-/Standby-Historie, Audit-Events und Service-Logs für die gezielte Fehlersuche. Passwörter, Tresor-Werte, Bot-Tokens, Webhook-URLs, echte IPs, Hostnamen, UNC-Freigaben, Benutzer- und Datenbanknamen werden automatisch entfernt bzw. konsistent pseudonymisiert (<code>IP_1</code>, <code>TS_IP_1</code>, <code>HOST_1</code>, <code>DB_1</code>).{% else %}Exports a plain, readable JSON bundle containing system info, live Doctor checks, backup/restore/standby history, audit events, and rotating service/daemon logs for troubleshooting. Passwords, Vault secrets, bot tokens, webhook URLs, real IPs, hostnames, UNC shares, usernames, and database names are automatically stripped or deterministically pseudonymized (<code>IP_1</code>, <code>TS_IP_1</code>, <code>HOST_1</code>, <code>DB_1</code>).{% endif %}
       </div>
     </div>
     <span class="badge badge-ok">{% if is_de %}Keine Geheimnisse · JSON prüfbar{% else %}Zero Secrets · Inspectable JSON{% endif %}</span>
@@ -1939,7 +1939,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="field">
         <label class="check-row" style="margin-bottom:8px;">
           <input type="checkbox" name="include_doctor" value="true" checked />
-          <span>{% if is_de %}Live-Doctor-Prüfungen einschließen (Speicher, DB, Tailscale, ACLs){% else %}Include live Doctor checks (storage, DB, Tailscale, ACLs){% endif %}</span>
+          <span>{% if is_de %}Systemprüfung einschließen (Speicher, DB, Tailscale, ACLs){% else %}Include the system check (storage, DB, Tailscale, ACLs){% endif %}</span>
         </label>
       </div>
     </div>
@@ -2101,7 +2101,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         })
       });
       const data = await parseJsonResponse(resp);
-      showInlineResult('smtp-test-result', !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+      showInlineResult('smtp-test-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), ['op=' + data.operation_id]);
     } catch (e) {
       showInlineResult('smtp-test-result', false, (IS_DE ? 'SMTP-Test fehlgeschlagen: ' : 'SMTP test failed: ') + e, []);
     } finally {
@@ -2654,7 +2654,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const data = await parseJsonResponse(resp);
       const extra = (data.warnings || []).map(function (w) { return (IS_DE ? 'Warnung: ' : 'Warning: ') + w; });
       extra.push('op=' + data.operation_id + ' · ' + data.elapsed_ms + ' ms');
-      showInlineResult('storage-test-result', !!data.ok, data.summary || 'Done', extra);
+      showInlineResult('storage-test-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), extra);
     } catch (e) {
       showInlineResult('storage-test-result', false, (IS_DE ? 'Verbindungstest fehlgeschlagen: ' : 'Connection test failed: ') + e, []);
     } finally {
@@ -2953,7 +2953,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       const data = await parseJsonResponse(resp);
       const details = (data.details || []).concat(['op=' + data.operation_id]);
-      showInlineResult('draft-db-test-result', !!data.ok, data.summary || 'Done', details);
+      showInlineResult('draft-db-test-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), details);
     } catch (e) {
       showInlineResult('draft-db-test-result', false, String(e), []);
     } finally {
@@ -2973,7 +2973,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
-        showInlineResult('draft-db-test-result', false, data.error || 'Discovery failed', ['op=' + data.operation_id]);
+        showInlineResult('draft-db-test-result', false, data.error || (IS_DE ? 'Die Datenbanken konnten nicht geladen werden.' : 'Discovery failed'), ['op=' + data.operation_id]);
         return;
       }
       showInlineResult('draft-db-test-result', true,
@@ -3115,7 +3115,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         })
       });
       const data = await parseJsonResponse(resp);
-      showInlineResult('conn-editor-test-result', !!data.ok, data.summary || 'Done', (data.details || []).concat(['op=' + data.operation_id]));
+      showInlineResult('conn-editor-test-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), (data.details || []).concat(['op=' + data.operation_id]));
     } catch (e) {
       showInlineResult('conn-editor-test-result', false, String(e), []);
     } finally {
@@ -3320,7 +3320,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         })
       });
       const data = await parseJsonResponse(resp);
-      showInlineResult('telegram-test-result', !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+      showInlineResult('telegram-test-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), ['op=' + data.operation_id]);
     } catch (e) {
       showInlineResult('telegram-test-result', false, (IS_DE ? 'Telegram-Test fehlgeschlagen: ' : 'Telegram test failed: ') + e, []);
     } finally {
@@ -3342,7 +3342,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         })
       });
       const data = await parseJsonResponse(resp);
-      showInlineResult('webhooks-test-result', !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+      showInlineResult('webhooks-test-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), ['op=' + data.operation_id]);
     } catch (e) {
       showInlineResult('webhooks-test-result', false, (IS_DE ? 'Webhook-Test fehlgeschlagen: ' : 'Webhook test failed: ') + e, []);
     } finally {
@@ -3504,7 +3504,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         body: JSON.stringify({ csrf_token: CSRF_TOKEN, key: key, value: val })
       });
       const data = await parseJsonResponse(resp);
-      showInlineResult(resultId, !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+      showInlineResult(resultId, !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), ['op=' + data.operation_id]);
       if (data.ok) {
         if (input) input.value = '';
         const canonical = data.key || key;
@@ -3555,7 +3555,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         body: JSON.stringify({ csrf_token: CSRF_TOKEN, key: key })
       });
       const data = await parseJsonResponse(resp);
-      showInlineResult(resultId, !!data.ok, data.summary || 'Done', ['op=' + data.operation_id]);
+      showInlineResult(resultId, !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), ['op=' + data.operation_id]);
       if (data.ok) {
         const canonical = data.key || key;
         if (badgeId && badgeId !== 'badge-secret-s3') {
@@ -3624,7 +3624,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
-        showInlineResult('lzlab-test-result', false, data.error || 'LZLab self-test failed', ['op=' + (data.operation_id || '')]);
+        showInlineResult('lzlab-test-result', false, data.error || (IS_DE ? 'Der LZLab-Selbsttest ist fehlgeschlagen.' : 'LZLab self-test failed'), ['op=' + (data.operation_id || '')]);
         if (badge) {
           badge.className = 'badge badge-err';
           badge.textContent = IS_DE ? 'Self-Test fehlgeschlagen' : 'Self-Test Failed';
@@ -3717,7 +3717,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok || !data.result) {
-        showInlineResult('update-check-result', false, data.error || 'Update check failed', ['op=' + (data.operation_id || '')]);
+        showInlineResult('update-check-result', false, data.error || (IS_DE ? 'Die Suche nach Updates ist fehlgeschlagen.' : 'Update check failed'), ['op=' + (data.operation_id || '')]);
         return;
       }
       const r = data.result;
@@ -3780,7 +3780,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok || !data.result) {
-        showInlineResult('update-apply-result', false, data.error || 'Update failed', ['op=' + (data.operation_id || '')]);
+        showInlineResult('update-apply-result', false, data.error || (IS_DE ? 'Das Update ist fehlgeschlagen.' : 'Update failed'), ['op=' + (data.operation_id || '')]);
         return;
       }
       const r = data.result;
@@ -3844,7 +3844,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           extra.push((IS_DE ? 'Eingegebene Prüfsumme: ' : 'Entered fingerprint: ') + data.candidate_fingerprint);
         }
         extra.push('op=' + (data.operation_id || ''));
-        showInlineResult('verify-key-result', !!(data.ok && data.matched), data.summary || 'Done', extra);
+        showInlineResult('verify-key-result', !!(data.ok && data.matched), data.summary || (IS_DE ? 'Fertig' : 'Done'), extra);
         if (data.ok && data.matched) {
           const chk = document.getElementById('recovery_key_confirmed');
           if (chk) chk.checked = true;
@@ -3890,7 +3890,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             return;
           }
           if (!data.ok) {
-            metaEl.textContent = data.error || 'Failed to load diff';
+            metaEl.textContent = data.error || (IS_DE ? 'Der Vergleich konnte nicht geladen werden.' : 'Failed to load diff');
             return;
           }
           metaEl.textContent =
@@ -3934,7 +3934,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           body: JSON.stringify({ csrf_token: CSRF_TOKEN, id: targetId })
         });
         const data = await parseJsonResponse(resp);
-        showInlineResult('config-rollback-result', !!data.ok, data.summary || 'Done', ['op=' + (data.operation_id || '')]);
+        showInlineResult('config-rollback-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), ['op=' + (data.operation_id || '')]);
         if (data.ok) {
           setTimeout(function () { window.location.reload(); }, 900);
         }

@@ -49,7 +49,6 @@ pub(super) struct SetupTemplate {
     pub(super) auth_active: bool,
     pub(super) detected_os: String,
     pub(super) seven_zip_ok: bool,
-    pub(super) seven_zip_status: String,
     pub(super) cfg_server_name: String,
     pub(super) cfg_server_role: String,
     pub(super) time_zone_options: Vec<&'static str>,
@@ -344,7 +343,6 @@ pub(super) async fn setup_wizards_handler(
         auth_active: state.admin_token.is_some(),
         detected_os,
         seven_zip_ok: sz_info.0,
-        seven_zip_status: sz_info.1,
         cfg_server_name: cfg_for_bg.server.server_name.clone(),
         cfg_server_role: cfg_for_bg.server.role.as_str().to_string(),
         time_zone_options: time_zone_options(&cfg_for_bg),
@@ -654,10 +652,11 @@ pub(super) async fn wizard_doctor_handler(
                     .to_string();
                 opts.blocked_stored_keys.insert(ak_env);
                 opts.blocked_stored_keys.insert(sk_env);
-                opts.storage_exfil_block_reason = Some(
+                opts.storage_exfil_block_reason = Some(say!(
+                    ui_locale,
+                    "Das S3-Ziel ist noch nicht gespeichert. Speichere es zuerst, dann nutzt die Prüfung die gespeicherten Schlüssel (#92).",
                     "S3 target differs from saved configuration — save storage settings first before testing with stored S3 keys (#92)."
-                        .to_string(),
-                );
+                ));
             }
         } else if draft.storage.smb_unc.is_some() {
             if !same_smb {
@@ -667,10 +666,11 @@ pub(super) async fn wizard_doctor_handler(
                     opts.secret_overrides
                         .insert("DB2WORM_SMB_PASSWORD".to_string(), pw);
                 } else {
-                    opts.storage_exfil_block_reason = Some(
+                    opts.storage_exfil_block_reason = Some(say!(
+                        ui_locale,
+                        "Das NAS-Ziel ist noch nicht gespeichert. Gib in Schritt 3 das SMB-Passwort ein und prüfe dann erneut (#92).",
                         "SMB target differs from saved configuration — enter a one-time SMB password (or click Vault in Step 3) before running Doctor (#92)."
-                            .to_string(),
-                    );
+                    ));
                 }
             } else if let Some(pw) = smb_once {
                 opts.secret_overrides
@@ -700,7 +700,11 @@ pub(super) async fn wizard_doctor_handler(
                     checks: vec![DoctorCheck {
                         name: "config".to_string(),
                         status: CheckStatus::Fail,
-                        detail: format!("Invalid database port '{raw}' (must be 1..65535)."),
+                        detail: say!(
+                            ui_locale,
+                            "Der Port '{raw}' ist ungültig, erlaubt sind 1 bis 65535.",
+                            "Invalid database port '{raw}' (must be 1..65535)."
+                        ),
                     }],
                 })
                 .into_response();
@@ -796,10 +800,11 @@ pub(super) async fn wizard_doctor_handler(
             opts.secret_overrides.insert(key.clone(), pw);
         } else if !same_db_endpoint {
             opts.blocked_stored_keys.insert(key.clone());
-            opts.db_exfil_block_reason = Some(
+            opts.db_exfil_block_reason = Some(say!(
+                ui_locale,
+                "Der Datenbankserver ist noch nicht gespeichert. Gib in Schritt 2 das Passwort ein und prüfe dann erneut (#92).",
                 "Database target differs from saved configuration — enter the DB password in Step 2 (or save first) before running Doctor (#92)."
-                    .to_string(),
-            );
+            ));
         } else {
             // Mirror `resolve_db_connection_request` (#20, #92): only allow reusing a stored DB secret
             // when a matching saved connection/DB owns that `password_env` (SQL login, not Windows Auth)
@@ -833,10 +838,11 @@ pub(super) async fn wizard_doctor_handler(
             });
             if !allowed_conn && !allowed_db {
                 opts.blocked_stored_keys.insert(key.clone());
-                opts.db_exfil_block_reason = Some(
+                opts.db_exfil_block_reason = Some(say!(
+                    ui_locale,
+                    "Das gespeicherte Passwort wird nicht verwendet: Anmeldung, Verschlüsselung und Zertifikatsprüfung müssen zur gespeicherten Verbindung passen (#20, #92).",
                     "Refused reusing stored database credentials: password_env, authentication mode, TLS encryption, or certificate trust must match the saved connection without downgrading security (#20, #92)."
-                        .to_string(),
-                );
+                ));
             }
         }
     }
@@ -1168,7 +1174,7 @@ pub(super) async fn wizard_reconstruct_handler(
         (Some(_), None) | (None, Some(_)) => {
             return Json(WizardReconstructResponse {
                 ok: false,
-                summary: "Provide both one-time S3 Access Key and Secret Key together before scanning an unsaved S3 endpoint.".to_string(),
+                summary: say!(ui_locale, "Für ein noch nicht gespeichertes S3-Ziel werden Access Key und Secret Key zusammen gebraucht.", "Provide both one-time S3 Access Key and Secret Key together before scanning an unsaved S3 endpoint."),
                 reconstructed_count: 0,
                 databases: Vec::new(),
                 operation_id: op_id.to_string(),
@@ -1185,7 +1191,7 @@ pub(super) async fn wizard_reconstruct_handler(
     {
         return Json(WizardReconstructResponse {
             ok: false,
-            summary: "S3 target differs from saved configuration — enter one-time S3 Access & Secret Keys or save storage settings first before scanning with stored S3 keys (#92).".to_string(),
+            summary: say!(ui_locale, "Das S3-Ziel ist noch nicht gespeichert. Gib Access Key und Secret Key einmalig ein oder speichere das Ziel zuerst (#92).", "S3 target differs from saved configuration — enter one-time S3 Access & Secret Keys or save storage settings first before scanning with stored S3 keys (#92)."),
             reconstructed_count: 0,
             databases: Vec::new(),
             operation_id: op_id.to_string(),
@@ -1200,7 +1206,7 @@ pub(super) async fn wizard_reconstruct_handler(
     {
         return Json(WizardReconstructResponse {
             ok: false,
-            summary: "SMB target differs from saved configuration — enter a one-time SMB password or save storage settings first (#92).".to_string(),
+            summary: say!(ui_locale, "Das NAS-Ziel ist noch nicht gespeichert. Gib das SMB-Passwort einmalig ein oder speichere das Ziel zuerst (#92).", "SMB target differs from saved configuration — enter a one-time SMB password or save storage settings first (#92)."),
             reconstructed_count: 0,
             databases: Vec::new(),
             operation_id: op_id.to_string(),
@@ -1211,7 +1217,11 @@ pub(super) async fn wizard_reconstruct_handler(
     if let Err(err) = check_network_gate(&scan_cfg).await {
         return Json(WizardReconstructResponse {
             ok: false,
-            summary: format!("Network gate blocked scan: {err}"),
+            summary: say!(
+                ui_locale,
+                "Die Netzwerkprüfung hat die Suche verhindert: {err}",
+                "Network gate blocked scan: {err}"
+            ),
             reconstructed_count: 0,
             databases: Vec::new(),
             operation_id: op_id.to_string(),
@@ -1236,7 +1246,11 @@ pub(super) async fn wizard_reconstruct_handler(
                 let safe = redact_secret(&safe2, s3_sk_once.as_ref());
                 return Json(WizardReconstructResponse {
                     ok: false,
-                    summary: format!("Storage connection failed: {safe}"),
+                    summary: say!(
+                        ui_locale,
+                        "Keine Verbindung zum Speicher: {safe}",
+                        "Storage connection failed: {safe}"
+                    ),
                     reconstructed_count: 0,
                     databases: Vec::new(),
                     operation_id: op_id.to_string(),
@@ -1305,7 +1319,7 @@ pub(super) async fn wizard_reconstruct_handler(
                     ))
                 })
                 .await
-                .unwrap_or_else(|e| Err(format!("Catalog persistence task failed: {e}")));
+                .unwrap_or_else(|e| Err(say!(ui_locale, "Der Katalog konnte nicht gespeichert werden: {e}", "Catalog persistence task failed: {e}")));
 
             let (count, dbs) = match persist_res {
                 Ok(pair) => pair,
@@ -1322,12 +1336,16 @@ pub(super) async fn wizard_reconstruct_handler(
             };
 
             let summary = if corrupted > 0 {
-                format!(
+                say!(
+                    ui_locale,
+                    "{count} Sicherung(en) von {} Datenbank(en) gefunden, {corrupted} unlesbare Beschreibung(en) übersprungen.",
                     "Scanned {count} backup manifest(s) across {} database(s) ({corrupted} unreadable manifest(s) skipped).",
                     dbs.len()
                 )
             } else {
-                format!(
+                say!(
+                    ui_locale,
+                    "{count} Sicherung(en) von {} Datenbank(en) auf dem Speicher gefunden.",
                     "Scanned {count} backup manifest(s) across {} database(s) directly from WORM storage.",
                     dbs.len()
                 )
@@ -1345,7 +1363,11 @@ pub(super) async fn wizard_reconstruct_handler(
             let safe = redact_secret(&err.to_string(), smb_pw.as_ref());
             Json(WizardReconstructResponse {
                 ok: false,
-                summary: format!("Failed scanning WORM manifests: {safe}"),
+                summary: say!(
+                    ui_locale,
+                    "Die Suche nach Sicherungen ist fehlgeschlagen: {safe}",
+                    "Failed scanning WORM manifests: {safe}"
+                ),
                 reconstructed_count: 0,
                 databases: Vec::new(),
                 operation_id: op_id.to_string(),
@@ -1707,7 +1729,11 @@ pub(super) async fn wizard_apply_backup_handler(
     if host.is_empty() {
         return Json(WizardApplyResponse {
             ok: false,
-            summary: "Database server host must not be empty.".to_string(),
+            summary: say!(
+                ui_locale,
+                "Bitte den Datenbankserver (Host) angeben.",
+                "Database server host must not be empty."
+            ),
             operation_id: op_id.to_string(),
             job_ids: Vec::new(),
             server_role: candidate.server.role.as_str().to_string(),
@@ -1721,7 +1747,11 @@ pub(super) async fn wizard_apply_backup_handler(
             _ => {
                 return Json(WizardApplyResponse {
                     ok: false,
-                    summary: format!("Invalid database port '{raw}' (must be 1..65535)."),
+                    summary: say!(
+                        ui_locale,
+                        "Der Port '{raw}' ist ungültig, erlaubt sind 1 bis 65535.",
+                        "Invalid database port '{raw}' (must be 1..65535)."
+                    ),
                     operation_id: op_id.to_string(),
                     job_ids: Vec::new(),
                     server_role: candidate.server.role.as_str().to_string(),
@@ -1861,7 +1891,7 @@ pub(super) async fn wizard_apply_backup_handler(
             if existing_targets {
                 return Json(WizardApplyResponse {
                     ok: false,
-                    summary: "Cutover safeguard: an existing TEST installation cannot switch directly to PRODUCTION from the wizard. Use Settings -> Guided Test-to-Production Cutover so competing backup tools (e.g. SqlBak) cannot lose their differential/log chain.".to_string(),
+                    summary: say!(ui_locale, "Eine Installation im Testbetrieb wechselt nicht über den Assistenten in den Produktivbetrieb. Nutze Einstellungen, Datenbanken, „Geführte Umstellung“, damit ein anderes Backup-Programm (z. B. SqlBak) seine Kette nicht verliert.", "Cutover safeguard: an existing TEST installation cannot switch directly to PRODUCTION from the wizard. Use Settings -> Guided Test-to-Production Cutover so competing backup tools (e.g. SqlBak) cannot lose their differential/log chain."),
                     operation_id: op_id.to_string(),
                     job_ids: Vec::new(),
                     server_role: candidate.server.role.as_str().to_string(),
@@ -1872,7 +1902,7 @@ pub(super) async fn wizard_apply_backup_handler(
             if !req.confirm_no_competing_backup_tool.unwrap_or(false) {
                 return Json(WizardApplyResponse {
                     ok: false,
-                    summary: "Cutover safeguard: direct PRODUCTION activation on a fresh server requires explicit confirmation that no competing backup tool (e.g. SqlBak, Veeam, SQL Agent backup jobs) is active on this server.".to_string(),
+                    summary: say!(ui_locale, "Bitte bestätige zuerst, dass auf diesem Server kein anderes Backup-Programm läuft (z. B. SqlBak, Veeam oder Sicherungen im SQL-Agent).", "Cutover safeguard: direct PRODUCTION activation on a fresh server requires explicit confirmation that no competing backup tool (e.g. SqlBak, Veeam, SQL Agent backup jobs) is active on this server."),
                     operation_id: op_id.to_string(),
                     job_ids: Vec::new(),
                     server_role: candidate.server.role.as_str().to_string(),
@@ -1902,8 +1932,7 @@ pub(super) async fn wizard_apply_backup_handler(
     if selection_mode == DatabaseSelectionMode::Selected && selected_dbs.is_empty() {
         return Json(WizardApplyResponse {
             ok: false,
-            summary: "Select at least one database (or choose 'All Non-System Databases')."
-                .to_string(),
+            summary: say!(ui_locale, "Bitte mindestens eine Datenbank auswählen oder „Alle Benutzer-Datenbanken“ wählen.", "Select at least one database (or choose 'All Non-System Databases')."),
             operation_id: op_id.to_string(),
             job_ids: Vec::new(),
             server_role: candidate.server.role.as_str().to_string(),
@@ -2015,7 +2044,11 @@ pub(super) async fn wizard_apply_backup_handler(
     if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
         return Json(WizardApplyResponse {
             ok: false,
-            summary: format!("Configuration validation failed: {err}"),
+            summary: say!(
+                ui_locale,
+                "Die Einstellungen passen noch nicht: {err}",
+                "Configuration validation failed: {err}"
+            ),
             operation_id: op_id.to_string(),
             job_ids: Vec::new(),
             server_role: candidate.server.role.as_str().to_string(),
@@ -2064,13 +2097,11 @@ pub(super) async fn wizard_apply_backup_handler(
     Json(WizardApplyResponse {
         ok: true,
         summary: if dispatched_jobs.is_empty() {
-            format!(
-                "Backup Server configuration saved (role={}, mode={mode_str}).",
+            say!(ui_locale, "Gespeichert. Dieser Server sichert jetzt deine Datenbanken (Rolle {}, Modus {mode_str}).", "Backup Server configuration saved (role={}, mode={mode_str}).",
                 candidate.server.role.as_str()
             )
         } else {
-            format!(
-                "Backup Server saved (role={}, mode={mode_str}) and first backup started in background (job {}).",
+            say!(ui_locale, "Gespeichert (Rolle {}, Modus {mode_str}). Die erste Sicherung läuft im Hintergrund (Job {}).", "Backup Server saved (role={}, mode={mode_str}) and first backup started in background (job {}).",
                 candidate.server.role.as_str(),
                 dispatched_jobs[0]
             )
@@ -2133,6 +2164,7 @@ pub(super) async fn wizard_apply_hotspare_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&current, &headers, None);
     let mut candidate = current.clone();
 
     if let Some(name) = clean_opt(req.server_name) {
@@ -2157,7 +2189,11 @@ pub(super) async fn wizard_apply_hotspare_handler(
     if host.is_empty() {
         return Json(WizardApplyResponse {
             ok: false,
-            summary: "Hotspare target database host must not be empty.".to_string(),
+            summary: say!(
+                ui_locale,
+                "Bitte den Datenbankserver (Host) des Ersatzservers angeben.",
+                "Hotspare target database host must not be empty."
+            ),
             operation_id: op_id.to_string(),
             job_ids: Vec::new(),
             server_role: candidate.server.role.as_str().to_string(),
@@ -2171,7 +2207,11 @@ pub(super) async fn wizard_apply_hotspare_handler(
             _ => {
                 return Json(WizardApplyResponse {
                     ok: false,
-                    summary: format!("Invalid target database port '{raw}' (must be 1..65535)."),
+                    summary: say!(
+                        ui_locale,
+                        "Der Port '{raw}' ist ungültig, erlaubt sind 1 bis 65535.",
+                        "Invalid target database port '{raw}' (must be 1..65535)."
+                    ),
                     operation_id: op_id.to_string(),
                     job_ids: Vec::new(),
                     server_role: candidate.server.role.as_str().to_string(),
@@ -2347,7 +2387,11 @@ pub(super) async fn wizard_apply_hotspare_handler(
     if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
         return Json(WizardApplyResponse {
             ok: false,
-            summary: format!("Hotspare configuration validation failed: {err}"),
+            summary: say!(
+                ui_locale,
+                "Die Einstellungen passen noch nicht: {err}",
+                "Hotspare configuration validation failed: {err}"
+            ),
             operation_id: op_id.to_string(),
             job_ids: Vec::new(),
             server_role: candidate.server.role.as_str().to_string(),
@@ -2390,13 +2434,11 @@ pub(super) async fn wizard_apply_hotspare_handler(
     Json(WizardApplyResponse {
         ok: true,
         summary: if dispatched.is_empty() {
-            format!(
-                "Hotspare Server saved (server_role={}) — {sched_note}, continuous sync & nightly {verify_label} active.",
+            say!(ui_locale, "Ersatzserver gespeichert (Rolle {}): {sched_note}, laufender Abgleich und nächtliche Prüfung ({verify_label}) sind aktiv.", "Hotspare Server saved (server_role={}) — {sched_note}, continuous sync & nightly {verify_label} active.",
                 candidate.server.role.as_str()
             )
         } else {
-            format!(
-                "Hotspare Server activated (server_role={}) — {sched_note}, initial Sync + {verify_label} started (job {}).",
+            say!(ui_locale, "Ersatzserver gestartet (Rolle {}): {sched_note}, erster Abgleich und Prüfung ({verify_label}) laufen (Job {}).", "Hotspare Server activated (server_role={}) — {sched_note}, initial Sync + {verify_label} started (job {}).",
                 candidate.server.role.as_str(),
                 dispatched[0]
             )
@@ -2538,7 +2580,11 @@ pub(super) async fn wizard_disaster_plan_handler(
             limitation: None,
             restore_script: String::new(),
             cli_command: String::new(),
-            error: Some("Please select a database first.".to_string()),
+            error: Some(say!(
+                ui_locale,
+                "Bitte zuerst eine Datenbank auswählen.",
+                "Please select a database first."
+            )),
             operation_id: op_id.to_string(),
         })
         .into_response();
@@ -2582,7 +2628,9 @@ pub(super) async fn wizard_disaster_plan_handler(
                 limitation: None,
                 restore_script: String::new(),
                 cli_command: String::new(),
-                error: Some(format!(
+                error: Some(say!(
+                    ui_locale,
+                    "Der Unterordner '{raw_plan_subdir}' ist ungültig: {err}",
                     "Invalid WORM storage subdirectory '{raw_plan_subdir}': {err}"
                 )),
                 operation_id: op_id.to_string(),
@@ -2608,8 +2656,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                     limitation: None,
                     restore_script: String::new(),
                     cli_command: String::new(),
-                    error: Some(format!(
-                        "Invalid database engine '{raw}' (expected 'mssql' or 'postgresql')."
+                    error: Some(say!(ui_locale, "Der Datenbanktyp '{raw}' ist ungültig (möglich: 'mssql' oder 'postgresql').", "Invalid database engine '{raw}' (expected 'mssql' or 'postgresql')."
                     )),
                     operation_id: op_id.to_string(),
                 })
@@ -2757,8 +2804,7 @@ pub(super) async fn wizard_disaster_plan_handler(
             limitation: None,
             restore_script: String::new(),
             cli_command: String::new(),
-            error: Some(format!(
-                "No backups indexed for '{db_name}'. Run 'Scan WORM Storage' in Step 1 first."
+            error: Some(say!(ui_locale, "Für '{db_name}' sind keine Sicherungen bekannt. Klicke zuerst in Schritt 1 auf „Sicherungen suchen“.", "No backups indexed for '{db_name}'. Run 'Scan WORM Storage' in Step 1 first."
             )),
             operation_id: op_id.to_string(),
         })
@@ -2895,7 +2941,11 @@ pub(super) async fn wizard_disaster_plan_handler(
                             limitation: None,
                             restore_script: String::new(),
                             cli_command,
-                            error: Some(format!("Restore script generation failed: {e}")),
+                            error: Some(say!(
+                                ui_locale,
+                                "Das Wiederherstellungs-Skript konnte nicht erzeugt werden: {e}",
+                                "Restore script generation failed: {e}"
+                            )),
                             operation_id: op_id.to_string(),
                         })
                         .into_response();
@@ -2994,8 +3044,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                 let (stopat_tz_offset, dst_ambiguous) =
                     db2worm_core::select_stopat_offset_minutes(&offset_windows, target_utc, None);
                 let dst_limitation = dst_ambiguous.then(|| {
-                    "Target timestamp falls between backup steps spanning a DST transition; verify local STOPAT offset before executing restore."
-                        .to_string()
+                    say!(ui_locale, "In diesem Zeitraum wurde die Uhr umgestellt. Prüfe vor der Wiederherstellung, ob der gewählte Zeitpunkt stimmt.", "Target timestamp falls between backup steps spanning a DST transition; verify local STOPAT offset before executing restore.")
                 });
                 // Preserve per-step logical file membership so post-FULL files emit MOVE on their
                 // introducing DIFF/LOG step rather than failing on the FULL statement.
@@ -3037,7 +3086,11 @@ pub(super) async fn wizard_disaster_plan_handler(
                             limitation: dst_limitation,
                             restore_script: String::new(),
                             cli_command,
-                            error: Some(format!("Restore script generation failed: {e}")),
+                            error: Some(say!(
+                                ui_locale,
+                                "Das Wiederherstellungs-Skript konnte nicht erzeugt werden: {e}",
+                                "Restore script generation failed: {e}"
+                            )),
                             operation_id: op_id.to_string(),
                         })
                         .into_response();
@@ -3064,8 +3117,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                     build_mssql_best_reachable_from_manifests(&manifests, target_utc)
                         .ok()
                         .map(|best| {
-                            format!(
-                                "Best reachable intact recovery point: {} ({} step(s)). Use --latest-reachable or select that timestamp.",
+                            say!(ui_locale, "Der letzte vollständig wiederherstellbare Zeitpunkt ist {} ({} Schritte). Wähle diesen Zeitpunkt oder nutze --latest-reachable.", "Best reachable intact recovery point: {} ({} step(s)). Use --latest-reachable or select that timestamp.",
                                 best.plan
                                     .covered_until_utc
                                     .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -3145,9 +3197,11 @@ pub(super) async fn wizard_disaster_execute_handler(
     if conn_id.is_empty() || source_db.is_empty() || target_db.is_empty() {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
-            summary:
+            summary: say!(
+                ui_locale,
+                "Bitte Zielserver, Datenbank und Name der Zieldatenbank angeben.",
                 "Target DBMS connection, source database, and target database name are required."
-                    .to_string(),
+            ),
             job_id: None,
             operation_id: op_id.to_string(),
         })
@@ -3161,8 +3215,7 @@ pub(super) async fn wizard_disaster_execute_handler(
     {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
-            summary: format!(
-                "Target DBMS connection '{conn_id}' must be saved and enabled before starting a live disaster restore (#92)."
+            summary: say!(ui_locale, "Die Verbindung '{conn_id}' muss gespeichert und aktiv sein, bevor die Wiederherstellung starten kann (#92).", "Target DBMS connection '{conn_id}' must be saved and enabled before starting a live disaster restore (#92)."
             ),
             job_id: None,
             operation_id: op_id.to_string(),
@@ -3176,8 +3229,7 @@ pub(super) async fn wizard_disaster_execute_handler(
     ) {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
-            summary: format!(
-                "Safety guard: refusing to restore over system database '{target_db}'."
+            summary: say!(ui_locale, "Zum Schutz des Servers wird die Systemdatenbank '{target_db}' nicht überschrieben.", "Safety guard: refusing to restore over system database '{target_db}'."
             ),
             job_id: None,
             operation_id: op_id.to_string(),
@@ -3190,8 +3242,7 @@ pub(super) async fn wizard_disaster_execute_handler(
     if (allow_overwrite || target_db.eq_ignore_ascii_case(&source_db)) && !confirm_overwrite {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
-            summary: format!(
-                "Safety guard: restoring into '{target_db}' with overwrite or matching source name requires explicit overwrite confirmation."
+            summary: say!(ui_locale, "Bitte bestätige zuerst ausdrücklich, dass '{target_db}' überschrieben werden darf.", "Safety guard: restoring into '{target_db}' with overwrite or matching source name requires explicit overwrite confirmation."
             ),
             job_id: None,
             operation_id: op_id.to_string(),
@@ -3225,7 +3276,11 @@ pub(super) async fn wizard_disaster_execute_handler(
         Err(err) => {
             return Json(WizardDisasterExecuteResponse {
                 ok: false,
-                summary: format!("Invalid WORM storage subdirectory '{raw_subdir}': {err}"),
+                summary: say!(
+                    ui_locale,
+                    "Der Unterordner '{raw_subdir}' ist ungültig: {err}",
+                    "Invalid WORM storage subdirectory '{raw_subdir}': {err}"
+                ),
                 job_id: None,
                 operation_id: op_id.to_string(),
             })
@@ -3268,7 +3323,7 @@ pub(super) async fn wizard_disaster_execute_handler(
     {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
-            summary: "Select a WORM storage target (SMB UNC, S3 endpoint/bucket, or local path) in Step 1 before executing live disaster restore.".to_string(),
+            summary: say!(ui_locale, "Bitte zuerst in Schritt 1 angeben, wo die Sicherungen liegen.", "Select a WORM storage target (SMB UNC, S3 endpoint/bucket, or local path) in Step 1 before executing live disaster restore."),
             job_id: None,
             operation_id: op_id.to_string(),
         })
@@ -3277,7 +3332,11 @@ pub(super) async fn wizard_disaster_execute_handler(
     if let Err(err) = exec_cfg.validate_smb_transport_policy() {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
-            summary: format!("Storage transport security policy blocked disaster restore: {err}"),
+            summary: say!(
+                ui_locale,
+                "Die Verbindung zum Speicher ist nicht sicher genug eingestellt: {err}",
+                "Storage transport security policy blocked disaster restore: {err}"
+            ),
             job_id: None,
             operation_id: op_id.to_string(),
         })
@@ -3292,7 +3351,7 @@ pub(super) async fn wizard_disaster_execute_handler(
         (Some(_), None) | (None, Some(_)) => {
             return Json(WizardDisasterExecuteResponse {
                 ok: false,
-                summary: "Provide both one-time S3 Access Key and Secret Key together before starting live disaster restore against an S3 endpoint.".to_string(),
+                summary: say!(ui_locale, "Für die Wiederherstellung von S3 werden Access Key und Secret Key zusammen gebraucht.", "Provide both one-time S3 Access Key and Secret Key together before starting live disaster restore against an S3 endpoint."),
                 job_id: None,
                 operation_id: op_id.to_string(),
             })
@@ -3311,7 +3370,7 @@ pub(super) async fn wizard_disaster_execute_handler(
     {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
-            summary: "S3 target differs from saved configuration — enter one-time S3 Access & Secret Keys or save storage settings first before starting live disaster restore (#92).".to_string(),
+            summary: say!(ui_locale, "Das S3-Ziel ist noch nicht gespeichert. Gib Access Key und Secret Key einmalig ein oder speichere das Ziel zuerst (#92).", "S3 target differs from saved configuration — enter one-time S3 Access & Secret Keys or save storage settings first before starting live disaster restore (#92)."),
             job_id: None,
             operation_id: op_id.to_string(),
         })
@@ -3325,7 +3384,7 @@ pub(super) async fn wizard_disaster_execute_handler(
     {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
-            summary: "SMB target differs from saved configuration — enter a one-time SMB password or save storage settings first before starting live disaster restore (#92).".to_string(),
+            summary: say!(ui_locale, "Das NAS-Ziel ist noch nicht gespeichert. Gib das SMB-Passwort einmalig ein oder speichere das Ziel zuerst (#92).", "SMB target differs from saved configuration — enter a one-time SMB password or save storage settings first before starting live disaster restore (#92)."),
             job_id: None,
             operation_id: op_id.to_string(),
         })
@@ -3373,8 +3432,7 @@ pub(super) async fn wizard_disaster_execute_handler(
     );
     Json(WizardDisasterExecuteResponse {
         ok: true,
-        summary: format!(
-            "Live Disaster Recovery started in background for '{source_db}' -> '{target_db}' (job {job_id})."
+        summary: say!(ui_locale, "Die Wiederherstellung von '{source_db}' nach '{target_db}' läuft im Hintergrund (Job {job_id}).", "Live Disaster Recovery started in background for '{source_db}' -> '{target_db}' (job {job_id})."
         ),
         job_id: Some(job_id.to_string()),
         operation_id: job_id.to_string(),

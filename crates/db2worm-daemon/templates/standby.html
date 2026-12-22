@@ -51,10 +51,10 @@
             {% if !t.source_job_id.is_empty() %}<div class="small muted">Job: {{ t.source_job_id }}</div>{% endif %}
           </td>
           <td class="cell-nowrap">
-            <span class="badge badge-info">{{ t.restore_mode }}</span>
+            <span class="badge badge-info" data-tip="{{ t.restore_mode }}">{% if t.restore_mode == "standby" %}{% if is_de %}Lesbare Kopie{% else %}Readable copy{% endif %}{% else if t.restore_mode == "no_recovery" %}{% if is_de %}Wartende Kopie{% else %}Waiting copy{% endif %}{% else %}{% if is_de %}Eigenständige Kopie{% else %}Independent copy{% endif %}{% endif %}</span>
             <div class="small muted" style="margin-top:4px;">
               {% if t.run_after_backup %}{% if is_de %}Nach Backup{% else %}After backup{% endif %}{% endif %}
-              {% if t.poll_interval_minutes > 0 %} · Poll /{{ t.poll_interval_minutes }}m{% endif %}
+              {% if t.poll_interval_minutes > 0 %} · {% if is_de %}alle {{ t.poll_interval_minutes }} Min.{% else %}every {{ t.poll_interval_minutes }} min{% endif %}{% endif %}
             </div>
             <div class="small muted">CHECKDB: {{ t.checkdb_hour_label }}</div>
           </td>
@@ -273,13 +273,13 @@
       const data = await window.db2wormParseJsonResponse(resp);
       if (!data.ok || !data.plan) {
         box.className = 'inline-result show err';
-        box.textContent = data.error || 'Preview failed';
+        box.textContent = data.error || ({% if is_de %}'Die Vorschau ist fehlgeschlagen.'{% else %}'Preview failed'{% endif %});
         pre.classList.add('hidden');
         if (preHead) preHead.classList.add('hidden');
         return;
       }
       box.className = 'inline-result show ok';
-      box.textContent = data.plan.task_name + ': ' + data.plan.source_database + ' → ' + data.plan.target_database + ' (' + data.plan.step_count + ' step(s), covered until ' + data.plan.covered_until_utc + ', op=' + data.operation_id + ')';
+      box.textContent = data.plan.task_name + ': ' + data.plan.source_database + ' → ' + data.plan.target_database + ' (' + data.plan.step_count + {% if is_de %}' Schritte, vollständig bis '{% else %}' step(s), covered until '{% endif %} + window.db2wormFormatTime(data.plan.covered_until_utc) + ', op=' + data.operation_id + ')';
       pre.textContent = data.plan.script_preview;
       pre.classList.remove('hidden');
       if (preHead) preHead.classList.remove('hidden');

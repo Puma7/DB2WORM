@@ -161,13 +161,17 @@
       </table>
     </div>
 
-    <div class="card-header" style="margin-top:20px;">
-      <h3>{% if is_de %}Wiederherstellungsskript-Vorschau (_RestoreTest){% else %}Restore Script Preview (_RestoreTest){% endif %}</h3>
+    <div class="btn-row" style="margin-top:16px;">
+      <a class="btn" id="restore-guided" href="/setup?wizard=disaster&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Jetzt wiederherstellen →{% else %}Restore Now →{% endif %}</a>
+      <span class="small muted">{% if is_de %}Ein Assistent führt dich durch die Schritte und schreibt zuerst in eine neue Datenbank.{% else %}A wizard guides you and restores into a new database first.{% endif %}</span>
+    </div>
+    <details class="advanced">
+      <summary>{% if is_de %}Erweitert: Skript zum Selbstausführen{% else %}Advanced: script to run yourself{% endif %}</summary>
       <button type="button" class="btn btn-secondary btn-sm" onclick="copyRestoreScript(this)" data-tip="{% if is_de %}Generiertes Skript in die Zwischenablage kopieren{% else %}Copy generated restore script to clipboard{% endif %}">
         {% if is_de %}Skript kopieren{% else %}Copy Script{% endif %}
       </button>
-    </div>
-    <pre id="restore-script-preview">{{ sql_preview }}</pre>
+      <pre id="restore-script-preview">{{ sql_preview }}</pre>
+    </details>
   </div>
   {% endif %}
 </div>
@@ -176,9 +180,9 @@
 <div class="card" id="section-chains">
   <div class="card-header">
     <div>
-      <h2>{% if is_de %}Backup-Ketten &amp; WORM-Sperrfrist-Übersicht{% else %}Backup Chains &amp; WORM Lock Expiry Overview{% endif %}</h2>
+      <h2>{% if is_de %}Alle Sicherungen und ihr Löschschutz{% else %}All Backups and Their Deletion Lock{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Zeigt jede FULL-Generation mit zugehörigen DIFF/LOG-Dateien, Speicheranteil, LSN-Lückenprüfung und per-Objekt-WORM-Sperrfrist (Alt-Backups ohne gespeicherte Frist sind mit <code>~</code> als Richtlinien-Schätzung für {{ worm_lock_days }} Tage markiert).{% else %}Shows every FULL generation with its DIFF/LOG chain, storage share, LSN continuity status, and per-object WORM lock expiry (legacy backups without a recorded lock deadline are marked with <code>~</code> using the current {{ worm_lock_days }}-day policy estimate).{% endif %}
+        {% if is_de %}Jede Vollsicherung mit den Zwischenständen, die darauf aufbauen, und dem Tag, bis zu dem sie niemand löschen kann. Mit <code>~</code> ist der Tag aus der aktuellen Sperre von {{ worm_lock_days }} Tagen geschätzt.{% else %}Every full backup with the later backups that build on it, and the day until which nobody can delete it. A <code>~</code> marks days estimated from the current {{ worm_lock_days }}-day lock.{% endif %}
       </div>
     </div>
     <span class="badge badge-info">{{ chain_generations.len() }} {% if is_de %}Ketten{% else %}chains{% endif %}</span>
@@ -188,18 +192,18 @@
       <caption class="sr-only">{% if is_de %}Übersicht der FULL-Backup-Generationen mit DIFF/LOG-Anzahl, Speicheranteil, WORM-Sperrfrist und Kettenstatus{% else %}Overview of FULL backup generations with DIFF/LOG counts, storage share, WORM lock expiry, and chain integrity{% endif %}</caption>
       <thead>
         <tr>
-          <th scope="col">{% if is_de %}FULL-Anker{% else %}FULL Anchor{% endif %}</th>
+          <th scope="col">{% if is_de %}Vollsicherung{% else %}Full Backup{% endif %}</th>
           <th scope="col">{% if is_de %}Kette{% else %}Chain{% endif %}</th>
           <th scope="col">{% if is_de %}Abgedeckt bis{% else %}Covered Until{% endif %}</th>
           <th scope="col">{% if is_de %}Größe &amp; Anteil{% else %}Size &amp; Share{% endif %}</th>
-          <th scope="col">{% if is_de %}WORM-Sperre bis{% else %}WORM Lock Until{% endif %}</th>
+          <th scope="col">{% if is_de %}Löschschutz bis{% else %}Locked Until{% endif %}</th>
           <th scope="col">Status</th>
         </tr>
       </thead>
       <tbody>
         {% for g in chain_generations %}
         <tr>
-          <td class="cell-nowrap">
+          <td class="cell-wrap">
             <strong>{{ g.full_created_utc }}</strong>
             {% if !g.source_id.is_empty() %}<div class="small muted"><code>{{ g.source_id }}</code></div>{% endif %}
             {% if g.is_copy_only %}<div><span class="badge badge-info">COPY_ONLY</span></div>{% endif %}

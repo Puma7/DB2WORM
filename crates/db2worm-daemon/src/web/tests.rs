@@ -2246,7 +2246,7 @@ async fn metrics_recovery_sheet_and_restore_chains_enforce_auth_and_redact_secre
     assert_eq!(restore_resp.status(), StatusCode::OK);
     let restore_html = restore_resp.text().await.unwrap();
     assert!(restore_html.contains("section-chains"));
-    assert!(restore_html.contains("WORM Lock Expiry"));
+    assert!(restore_html.contains("All Backups and Their Deletion Lock"));
     assert!(restore_html.contains("/export/recovery-sheet.html"));
 
     handle.abort();

@@ -2448,7 +2448,7 @@ mod tests {
             .await
             .unwrap();
         assert!(bad_stop.contains("nicht lesbar"));
-        assert!(bad_stop.contains("Zeitpunkt-Wiederherstellung"));
+        assert!(bad_stop.contains("Wiederherstellen"));
 
         let missing_db_restore = client
             .get(format!("{base}/restore?db=nonexistent"))
@@ -2687,7 +2687,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(probe.contains("WORM Probe Result:"));
+        assert!(probe.contains("Ergebnis der Löschschutz-Prüfung:"));
 
         // POST /actions/test-upload sends a verified test file into _worm_probes without any DB & never persists the one-time password!
         let test_upload = client
@@ -2739,7 +2739,7 @@ mod tests {
                 .text()
                 .await
                 .unwrap();
-            assert!(probe_with_pw.contains("WORM probe failed:"));
+            assert!(probe_with_pw.contains("Die Löschschutz-Prüfung ist fehlgeschlagen:"));
             assert!(!probe_with_pw.contains("SMB password missing"));
             assert!(!probe_with_pw.contains(secret));
 
@@ -2756,7 +2756,7 @@ mod tests {
                 .text()
                 .await
                 .unwrap();
-            assert!(upload_err.contains("WORM test file upload failed"));
+            assert!(upload_err.contains("Die Testdatei konnte nicht hochgeladen werden"));
             assert!(!upload_err.contains("SMB password missing"));
             assert!(!upload_err.contains(secret));
 
@@ -2789,8 +2789,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(backup_now.contains("/jobs/"));
-        assert!(backup_now.contains("No enabled databases or backup jobs configured"));
+        assert!(backup_now.contains("Es gibt nichts zu sichern"));
 
         let restore_test = client
             .post(format!("{base}/actions/restore-test"))
@@ -2801,7 +2800,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(restore_test.contains("/jobs/"));
+        assert!(restore_test.contains("Es gibt nichts zu testen"));
 
         // Unknown job ID returns 404
         let missing_job = client
@@ -2842,7 +2841,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(cutover_no_dbs.contains("Cutover blocked"));
+        assert!(cutover_no_dbs.contains("Umstellung nicht möglich"));
         assert_eq!(
             DaemonConfig::load(&dir.path().join("db2worm.toml"))
                 .unwrap()
@@ -2866,7 +2865,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(add_bad_pg.contains("Rejected database target"));
+        assert!(add_bad_pg.contains("Datenbank nicht gespeichert"));
 
         let add_ok = client
             .post(format!("{base}/settings/databases/add"))
@@ -2884,7 +2883,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(add_ok.contains("Saved database target"));
+        assert!(add_ok.contains("gespeichert (op="));
         assert!(add_ok.contains("eazybusiness"));
         assert!(add_ok.contains(r"127.0.0.1\WAWI"));
 
@@ -2897,7 +2896,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(removed.contains("Removed database target"));
+        assert!(removed.contains("entfernt (op="));
 
         // Default GET /restore auto-selects first DB with backups and renders dropdown + interactive timeline!
         let auto_restore = client
@@ -4822,9 +4821,9 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(setup_de.contains("Backup-Server einrichten"));
-        assert!(setup_de.contains("Permanenten Hotspare-Server einrichten"));
-        assert!(setup_de.contains("Einmalige Disaster-Recovery-Wiederherstellung"));
+        assert!(setup_de.contains("Datenbanken sichern"));
+        assert!(setup_de.contains("Ersatzserver einrichten"));
+        assert!(setup_de.contains("Daten nach einem Ausfall zurückholen"));
         assert!(setup_de.contains("Benutzerzuordnung"));
         assert!(setup_de.contains("Serverrollen auf <code>public</code> belassen"));
 
