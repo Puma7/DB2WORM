@@ -406,8 +406,12 @@ pub fn cleanup_stale_staging_dirs(data_dir: &Path, extra_staging_roots: &[PathBu
     for transient in ["restore_tests", "benchmark_tmp"] {
         if let Ok(rd) = std::fs::read_dir(data_dir.join(transient)) {
             for entry in rd.flatten() {
+                let in_use = entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(benchmark::UPLOAD_BENCHMARK_TMP_PREFIX.as_str());
                 let p = entry.path();
-                if p.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
+                if !in_use && p.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
                     removed += 1;
                 }
             }

@@ -809,7 +809,8 @@ const MAX_SIZE_FACTOR_WITHOUT_SPEED: f64 = 1.25;
 
 /// Adds the upload time to `recommendation` and names the profile with the shortest total time.
 ///
-/// Among equally fast profiles the smallest archive wins, then the order of measurement. Returns
+/// Profiles that would hit the time limit of the archiver are never named. Among equally fast
+/// profiles the smallest archive wins, then the order of measurement. Returns
 /// `None` when the recommended profile is among the fastest, so nobody gives up encryption for a
 /// minute.
 #[must_use]
@@ -821,12 +822,11 @@ pub fn add_time_estimates(
     let recommended = results.iter().find(|r| {
         !r.is_beta && r.format == recommendation.format && r.level == recommendation.level
     })?;
-    let smallest_gb = results
-        .iter()
+    let in_time = || results.iter().filter(|r| !r.exceeds_timeout_budget);
+    let smallest_gb = in_time()
         .map(|r| r.projected_archive_gb)
         .fold(f64::INFINITY, f64::min);
-    let candidates: Vec<&BenchmarkProfileResult> = results
-        .iter()
+    let candidates: Vec<&BenchmarkProfileResult> = in_time()
         .filter(|r| {
             speed.is_some() || r.projected_archive_gb <= smallest_gb * MAX_SIZE_FACTOR_WITHOUT_SPEED
         })
@@ -1934,6 +1934,18 @@ mod tests {
         let mut rec = select_recommendation(&close, 138);
         assert_eq!(add_time_estimates(&close, &mut rec, Some(&nas)), None);
         assert_eq!(add_time_estimates(&[], &mut rec, Some(&nas)), None);
+
+        // On a very slow link the smallest archive would win, but its packing hits the time limit.
+        let slow = vec![
+            row(ArchiveFormat::SevenZip, 1, 0.281, 57.6),
+            row(ArchiveFormat::SevenZip, 5, 0.1, 10.0),
+        ];
+        assert!(slow[1].exceeds_timeout_budget);
+        let link = speed(0.5, UploadSpeedSource::Backup);
+        assert!(slow[1].total_minutes(Some(&link)) < slow[0].total_minutes(Some(&link)));
+        let mut rec = select_recommendation(&slow, 138);
+        assert_eq!(add_time_estimates(&slow, &mut rec, Some(&link)), None);
+        assert_eq!(add_time_estimates(&slow[1..], &mut rec, Some(&link)), None);
 
         // The stored form is flat, and records without the new fields still load.
         let json = serde_json::to_value(&fastest).unwrap();

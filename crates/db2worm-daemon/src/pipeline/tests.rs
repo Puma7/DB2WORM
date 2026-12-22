@@ -2955,6 +2955,17 @@ async fn upload_benchmark_store_diagnosis_strict_parser_and_text_rendering_work(
         "local test files must be removed"
     );
 
+    // The cleanup at startup removes leftovers, but not the folder of a benchmark that runs now.
+    let running = data_dir.join("benchmark_tmp").join(format!(
+        "{}x",
+        super::benchmark::UPLOAD_BENCHMARK_TMP_PREFIX.as_str()
+    ));
+    let leftover = data_dir.join("benchmark_tmp/upload_earlier_process");
+    std::fs::create_dir_all(&running).unwrap();
+    std::fs::create_dir_all(&leftover).unwrap();
+    assert_eq!(cleanup_stale_staging_dirs(&data_dir, &[]), 1);
+    assert!(running.is_dir() && !leftover.exists());
+
     // Cap at MAX_UPLOAD_BENCHMARK_HISTORY (50)
     for _ in 0..55 {
         UploadBenchmarkStore::append(&data_dir, &report).unwrap();

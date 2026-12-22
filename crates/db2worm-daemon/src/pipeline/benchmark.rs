@@ -43,6 +43,10 @@ pub const MAX_UPLOAD_BENCHMARK_HISTORY: usize = 50;
 static UPLOAD_BENCHMARK_STORE_LOCK: Mutex<()> = Mutex::new(());
 /// Two benchmarks at once would measure each other, so they run one after the other.
 static UPLOAD_BENCHMARK_RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Marks the test folders of this process. The cleanup at startup runs in the background and must
+/// not take a benchmark that has already begun for a leftover of an earlier process.
+pub(super) static UPLOAD_BENCHMARK_TMP_PREFIX: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| format!("upload_{}_", OperationId::new()));
 
 /// Parses an explicit `smb_transport_encryption` value strictly (`required` | `auto_in_tailscale`),
 /// rejecting typos instead of silently falling back.
@@ -824,7 +828,9 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
 
     let tmp_root = cfg.data_dir.join("benchmark_tmp");
     std::fs::create_dir_all(&tmp_root)?;
-    let tmp = tempfile::tempdir_in(&tmp_root)?;
+    let tmp = tempfile::Builder::new()
+        .prefix(UPLOAD_BENCHMARK_TMP_PREFIX.as_str())
+        .tempdir_in(&tmp_root)?;
 
     let root = normalize_rel_path(&cfg.storage.subdir)?;
     let probe_dir = join_rel(&root, "_worm_probes");
