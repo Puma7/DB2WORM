@@ -6,10 +6,22 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- **Status Light on the Overview (`db2worm-daemon`):** The top of the page says whether everything is backed up and until when. If not, it names the most important problem and links to its solution. Old, missing and failed backups, broken chains, full storage and an unreachable watcher all count.
+- **`db2worm` Command for Linux (`packaging/linux`):** `sudo db2worm` opens a menu; `status`, `check`, `web`, `password`, `support`, `sheet`, `logs` and `restart` replace the long `sudo -u db2worm db2wormd … --config …` calls. Every call runs as the service user, so root no longer creates vault files the service cannot read.
+- **Standby Server Page (`db2worm-daemon`):** Mirrors moved from the restore page to `/standby`.
+- **Browser Tests of the Web UI (`tests/ui`):** CI opens every page in Chrome in both languages and at phone width, and walks the status light, wizards, settings, job form and login.
 - **Longer Timeout for Large Databases (`db2worm-core`, `db2worm-daemon`, #140):** `DB2WORM_LONG_COMMAND_TIMEOUT_HOURS` (1–168, default 4) sets the limit for single SQL Server, PostgreSQL and 7-Zip commands. Timeout errors name this setting.
 - **Retired Databases in the Watcher (`db2worm-watch`, #140):** `--retired-dbs` / `DB2WORM_RETIRED_DBS` names decommissioned databases whose locked backups remain on the target. Their archives and restore chains are still verified, but missing new backups no longer raise an alert.
 
+### Changed
+- **Times in the Server's Time Zone (`db2worm-daemon`):** The web UI, alerts and `status` show local time, and typed times are local as well. New installations also schedule in local time (`schedule_time_basis = "local"`), across daylight saving changes. Existing schedules stay in UTC until switched with one click on the Backup Jobs page, without moving today's run times.
+- **LOG Backups No Longer Wait for Long Jobs (`db2worm-daemon`):** LOG backups and emergency restores run beside a FULL, DIFF or restore test. Only the LOG of the database whose FULL is running waits and runs right after it.
+- **Settings in Four Areas (`db2worm-daemon`):** Databases, Storage, Alerts and System, with rare options folded away. The job form shows name, databases and schedule first.
+- **Simpler Wizards and Restore Page (`db2worm-daemon`):** Plain wording, explanations folded away, and one button from a recovery point to the guided restore. "Doctor" is called "System check" in the UI.
+
 ### Fixed
+- **German UI Speaks German (`db2worm-daemon`):** About 130 result and error messages of the web UI follow the chosen language.
+- **Pages Fit on Phones (`db2worm-daemon`):** Long badges and buttons wrap instead of pushing the page sideways.
 - **Broken Pending Uploads No Longer Stop Other Databases (`db2worm-daemon`, #140):** A damaged upload journal only affects its own database, and a new FULL still runs when just the pending segment is broken. The broken segment gets its own alert.
 - **A Lost Connection Keeps the Backup File (`db2worm-daemon`, #140):** When the SQL Server connection breaks during `BACKUP`, the staged file is kept, because the server may have finished the backup and moved the LOG chain.
 - **Failed After-Backup SQL Is a Separate Alert (`db2worm-daemon`, #140):** The stored backup counts as successful and retention runs. The script error is reported on its own.
