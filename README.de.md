@@ -93,7 +93,9 @@ Klicke einen echten Sicherungspunkt an (`FULL`, `DIFF`, `LOG` oder sekundengenau
   <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Zeitstrahl und geprüfte Kette der Wiederherstellung" width="100%" />
 </p>
 
-### 5. Ersatzserver mit nächtlichem `DBCC CHECKDB` (`/standby`)
+### 5. Ersatzserver mit automatischem `DBCC CHECKDB` (`/standby`)
+
+Eingerichtet wird er auf dem zweiten Server (**Assistenten -> Ersatzserver einrichten**), nicht auf dem Hauptserver. Er sieht selbst im Speicher nach (standardmäßig alle 10 Minuten), holt neue Sicherungen mit einem reinen Lesezugang, spielt sie ein und prüft jede neue Vollsicherung. Die beiden Server verbinden sich nie direkt. Liefert der Hauptserver keine Sicherungen mehr, schlägt der Ersatzserver Alarm. Die Seite **Wiederherstellen** ist dafür da, einen Stand einmalig zurückzuholen.
 
 Zeigt für jede Spiegelung, wie aktuell sie ist und ob die letzte Prüfung bestanden wurde. Fällt der Hauptserver aus, liegt die Übernahme (**Notfall-Failover, `WITH RECOVERY`**) hinter einem bewussten zweiten Schritt mit Bestätigung.
 

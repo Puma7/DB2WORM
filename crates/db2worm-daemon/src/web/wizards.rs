@@ -2434,7 +2434,7 @@ pub(super) async fn wizard_apply_hotspare_handler(
     Json(WizardApplyResponse {
         ok: true,
         summary: if dispatched.is_empty() {
-            say!(ui_locale, "Ersatzserver gespeichert (Rolle {}): {sched_note}, laufender Abgleich und nächtliche Prüfung ({verify_label}) sind aktiv.", "Hotspare Server saved (server_role={}) — {sched_note}, continuous sync & nightly {verify_label} active.",
+            say!(ui_locale, "Ersatzserver gespeichert (Rolle {}): {sched_note}, laufender Abgleich und regelmäßige Prüfung ({verify_label}) sind aktiv.", "Hotspare Server saved (server_role={}) — {sched_note}, continuous sync & regular {verify_label} active.",
                 candidate.server.role.as_str()
             )
         } else {

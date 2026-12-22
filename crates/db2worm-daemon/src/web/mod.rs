@@ -1775,6 +1775,8 @@ struct StandbyTemplate {
     current_path: String,
     page_title: String,
     default_worm_subdir: String,
+    /// Values to enter on the second server. Empty unless this is a backup server without mirrors.
+    setup_facts: Vec<(&'static str, String)>,
     restore_tasks: Vec<RestoreTaskView>,
     connections: Vec<DbmsConnectionView>,
     jobs: Vec<JobOptionView>,

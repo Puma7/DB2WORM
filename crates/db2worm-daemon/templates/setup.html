@@ -66,7 +66,7 @@
           <p class="small muted">{% if is_de %}Dieser Server spielt die Sicherungen eines anderen Servers laufend ein und springt im Notfall ein.{% else %}This server keeps replaying the backups of another server and takes over in an emergency.{% endif %}</p>
           <ul class="small muted" style="margin:10px 0 0 18px; padding:0;">
             <li>{% if is_de %}Braucht nur Lesezugriff auf das NAS{% else %}Needs only read access to the NAS{% endif %}</li>
-            <li>{% if is_de %}Prüft die Datenbanken jede Nacht auf Schäden{% else %}Checks the databases for damage every night{% endif %}</li>
+            <li>{% if is_de %}Prüft jede neue Vollsicherung auf Schäden{% else %}Checks every new full backup for damage{% endif %}</li>
             <li>{% if is_de %}Berührt den Hauptserver nicht{% else %}Never touches the main server{% endif %}</li>
           </ul>
         </div>
@@ -1043,7 +1043,7 @@ ELSE
 
     <!-- W2 STEP 3 -->
     <div class="w2-step hidden" data-step="3" style="margin-top:16px;">
-      <h3>3. {% if is_de %}Abgleich, nächtliche Prüfung und Passwort{% else %}Sync, nightly check and password{% endif %}</h3>
+      <h3>3. {% if is_de %}Abgleich, Prüfung und Passwort{% else %}Sync, check and password{% endif %}</h3>
       <div class="field-grid-2" style="margin-top:12px;">
         <div class="field">
           <label class="field-label" for="w2_source_db">{% if is_de %}Zu spiegelnde Datenbank(en){% else %}Source Database(s){% endif %}</label>
@@ -1067,8 +1067,8 @@ ELSE
           <input id="w2_poll_mins" type="number" min="1" max="1440" value="10" />
         </div>
         <div class="field">
-          <label class="field-label" for="w2_checkdb_hour">{% if is_de %}Nächtliches DBCC CHECKDB (Stunde, {{ schedule_clock }}){% else %}Nightly DBCC CHECKDB Hour ({{ schedule_clock }}){% endif %}</label>
-          <input id="w2_checkdb_hour" type="number" min="0" max="23" value="3" />
+          <label class="field-label" for="w2_checkdb_hour">{% if is_de %}Prüfung mit DBCC CHECKDB zur festen Stunde (optional, {{ schedule_clock }}){% else %}DBCC CHECKDB at a fixed hour (optional, {{ schedule_clock }}){% endif %}</label>
+          <input id="w2_checkdb_hour" type="number" min="0" max="23" placeholder="{% if is_de %}Leer = nach jeder neuen Vollsicherung{% else %}Blank = after every new full backup{% endif %}" />
         </div>
       </div>
       <div class="sub-panel">
@@ -1083,13 +1083,13 @@ ELSE
         <summary>{% if is_de %}Modi einfach erklärt (0 % Last auf Server A){% else %}Modes Explained Simply (0% Load on Server A){% endif %}</summary>
         <ol class="guide-steps">
           {% if is_de %}
-          <li><strong><code>WITH STANDBY</code>:</strong> Die Datenbank bleibt schreibgeschützt lesbar (z. B. für schnelle Stichproben) und lässt sich im Notfall per 1-Klick hochstufen.</li>
+          <li><strong><code>WITH STANDBY</code>:</strong> Die Datenbank bleibt schreibgeschützt lesbar (z. B. für schnelle Stichproben) und lässt sich im Notfall per 1-Klick hochstufen. Beide SQL Server brauchen dafür dieselbe Version. Ist dieser hier neuer, wähle <code>WITH NORECOVERY</code>.</li>
           <li><strong><code>WITH NORECOVERY</code>:</strong> Klassischer Warm-Standby ohne Undo-Datei — schnellstes kontinuierliches Log-Replay.</li>
-          <li><strong>Nächtliches <code>*_DB2WORM_Check</code>:</strong> Baut nachts eine komplett getrennte Prüfkopie, führt <code>DBCC CHECKDB (DATA_PURITY)</code> aus und löscht sie sofort wieder — null Einfluss auf deinen Produktivserver A.</li>
+          <li><strong>Prüfung in <code>*_DB2WORM_Check</code>:</strong> Baut nach jeder neuen Vollsicherung (oder zur festen Stunde) eine komplett getrennte Prüfkopie, führt <code>DBCC CHECKDB (DATA_PURITY)</code> aus und löscht sie sofort wieder — null Einfluss auf deinen Produktivserver A.</li>
           {% else %}
-          <li><strong><code>WITH STANDBY</code>:</strong> Keeps the standby readable (e.g. for quick spot checks) with 1-click failover promotion.</li>
+          <li><strong><code>WITH STANDBY</code>:</strong> Keeps the standby readable (e.g. for quick spot checks) with 1-click failover promotion. Both SQL Servers need the same version for this. If this one is newer, choose <code>WITH NORECOVERY</code>.</li>
           <li><strong><code>WITH NORECOVERY</code>:</strong> Classic warm standby without an undo file — fastest continuous log replay.</li>
-          <li><strong>Nightly <code>*_DB2WORM_Check</code>:</strong> Restores an isolated temporary copy nightly, runs <code>DBCC CHECKDB (DATA_PURITY)</code>, and drops it immediately — zero load on production Server A.</li>
+          <li><strong>Check in <code>*_DB2WORM_Check</code>:</strong> Restores an isolated temporary copy after every new full backup (or at the fixed hour), runs <code>DBCC CHECKDB (DATA_PURITY)</code>, and drops it immediately — zero load on production Server A.</li>
           {% endif %}
         </ol>
       </details>
@@ -2799,7 +2799,7 @@ ELSE
         target_database_name: document.getElementById('w2_target_db')?.value || null,
         standby_mode: document.getElementById('w2_standby_mode').value,
         poll_interval_minutes: Number(document.getElementById('w2_poll_mins').value || 10),
-        checkdb_hour_utc: Number(document.getElementById('w2_checkdb_hour').value || 3),
+        checkdb_hour_utc: document.getElementById('w2_checkdb_hour').value === '' ? null : Number(document.getElementById('w2_checkdb_hour').value),
         telegram_chat_id: document.getElementById('w2_tg_chat').value,
         webhook_urls: document.getElementById('w2_webhooks').value,
         start_initial_sync: !!document.getElementById('w2_start_now')?.checked
