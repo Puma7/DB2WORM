@@ -286,6 +286,7 @@ pub(super) fn render_login_html(
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <meta name="color-scheme" content="{theme_str}" />
   <title>DB2WORM — {title}</title>
+  <link rel="icon" href="data:," />
 </head>
 <body style="font-family:system-ui,-apple-system,sans-serif;background:{bg};color:{text};display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:16px;">
   <main style="background:{card_bg};border:1px solid {border};border-radius:12px;padding:28px;max-width:420px;width:100%;box-shadow:0 4px 20px rgba(15,23,42,.12);">

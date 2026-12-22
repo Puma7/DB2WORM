@@ -1578,3 +1578,8 @@ progress.transfer-progress.is-relayed::-moz-progress-bar {
   color: var(--muted);
   font-size: 12px;
 }
+
+/* Long badges and buttons wrap on phones instead of pushing the page sideways. */
+@media (max-width: 680px) {
+  .badge, button, .btn { white-space: normal; }
+}
