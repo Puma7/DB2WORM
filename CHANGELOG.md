@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.28] - 2026-12-22
+
 ### Added
 - **Fastest Profile Beside the Recommendation (`db2worm-daemon`):** The compression benchmark adds the upload time to every suggestion and names two profiles: the best one that can be encrypted, and the one that is done first, including unencrypted LZLab. The upload speed comes from the last large backup or the upload benchmark, if that ran with the same storage and connection settings. The recommendation itself still never picks an unencrypted format.
 
