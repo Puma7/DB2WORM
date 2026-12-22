@@ -8,6 +8,8 @@ use db2worm_archiver::{
     ArchiveProgressHooks, LZLAB_LATEST_REVIEWED_VERSION, LzLabArchiver, LzLabConfig,
     LzLabRecommendOptions,
 };
+#[cfg(unix)]
+use db2worm_archiver::{LzLabError, recommended_auto_threads};
 use db2worm_core::{LzLabCodec, LzLabProfile, sha256_file};
 
 fn vendor_dir() -> PathBuf {
@@ -67,6 +69,7 @@ async fn bundled_program_passes_the_contract_and_its_self_test() {
     assert_eq!(caps.version, LZLAB_LATEST_REVIEWED_VERSION);
     assert_eq!((caps.cli, caps.exit_codes), (4, 2));
     assert!(caps.supports_adaptive() && caps.supports_hybrid() && caps.supports_pack_stream());
+    assert!(caps.supports_plain() && caps.supports_utf16() && caps.reports_pack_receipt());
 }
 
 #[tokio::test]
@@ -82,6 +85,9 @@ async fn lzl_archives_are_packed_repaired_and_unpacked() {
         ("ratio", LzLabProfile::Ratio, LzLabCodec::Zstd),
         ("adaptive", LzLabProfile::Adaptive, LzLabCodec::Zstd),
         ("hybrid", LzLabProfile::Hybrid, LzLabCodec::Zstd),
+        ("plain", LzLabProfile::Plain, LzLabCodec::Zstd),
+        ("utf16", LzLabProfile::Utf16, LzLabCodec::Zstd),
+        ("utf16-fast1", LzLabProfile::Utf16, LzLabCodec::ZstdFast1),
         ("fast1", LzLabProfile::Compact, LzLabCodec::ZstdFast1),
         ("lz4", LzLabProfile::Compact, LzLabCodec::Lz4),
     ] {
@@ -204,4 +210,177 @@ async fn streaming_and_calibration_work() {
         .unwrap();
     assert_eq!(report.source_bytes, size);
     assert!(!report.candidates.is_empty());
+}
+
+/// Runs the real program and records each call. `after_pack` is shell code that runs after a
+/// successful `pack-verified`, with the new files in `$lzl` and `$lzr`.
+#[cfg(unix)]
+fn recording(dir: &Path, after_pack: &str) -> (LzLabConfig, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let log = dir.join("calls.log");
+    let script = dir.join("lzlab-recording");
+    let real = vendor_dir().join("linux-x64/lzlab").canonicalize().unwrap();
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+for arg in "$@"; do
+  case "$arg" in *.lzl*) lzl=$arg ;; *.lzr*) lzr=$arg ;; esac
+done
+if [ "$1" != pack-verified ]; then exec '{real}' "$@"; fi
+out=$('{real}' "$@") || exit $?
+{after_pack}
+echo "$out"
+"#,
+            log = log.display(),
+            real = real.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (LzLabConfig::new(script), log)
+}
+
+/// The recorded calls of `command`, without the options that are file names.
+#[cfg(unix)]
+fn calls(log: &Path, command: &str) -> Vec<String> {
+    std::fs::read_to_string(log)
+        .unwrap()
+        .lines()
+        .filter(|line| line.split(' ').next() == Some(command))
+        .map(str::to_string)
+        .collect()
+}
+
+#[cfg(unix)]
+async fn pack(
+    config: LzLabConfig,
+    source: &Path,
+    dir: &Path,
+) -> Result<db2worm_archiver::LzLabPackOutcome, LzLabError> {
+    LzLabArchiver::new(config)
+        .unwrap()
+        .pack_verified(
+            source,
+            &dir.join("erp.lzl"),
+            &dir.join("erp.lzr"),
+            LzLabProfile::Compact,
+            2,
+            32,
+            &ArchiveProgressHooks::default(),
+        )
+        .await
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_pair_is_verified_once_with_the_automatic_thread_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, _, _) = sample_backup(dir.path());
+    let (config, log) = recording(dir.path(), "");
+    let auto = recommended_auto_threads();
+
+    let packed = pack(config.clone(), &source, dir.path()).await.unwrap();
+    assert_eq!(
+        sha256_file(&packed.archive_path).unwrap(),
+        (packed.archive_sha256.clone(), packed.archive_size_bytes)
+    );
+    let packs = calls(&log, "pack-verified");
+    assert_eq!(packs.len(), 1);
+    assert!(
+        packs[0].starts_with(&format!(
+            "pack-verified --audit-threads {auto} -- compact 2 {auto} "
+        )),
+        "{}",
+        packs[0]
+    );
+    assert!(calls(&log, "audit").is_empty());
+    assert!(calls(&log, "plan").is_empty());
+
+    // A chosen pack count also applies to the verification.
+    std::fs::remove_file(&log).unwrap();
+    pack(config.clone().with_max_threads(6), &source, dir.path())
+        .await
+        .unwrap();
+    assert!(
+        calls(&log, "pack-verified")[0]
+            .starts_with("pack-verified --audit-threads 6 -- compact 2 6 ")
+    );
+
+    // Configured counts are passed on unchanged and do not alter the archive.
+    std::fs::remove_file(&log).unwrap();
+    let explicit = config.with_max_threads(1).with_audit_threads(3);
+    let again = pack(explicit, &source, dir.path()).await.unwrap();
+    assert!(
+        calls(&log, "pack-verified")[0]
+            .starts_with("pack-verified --audit-threads 3 -- compact 2 1 ")
+    );
+    assert_eq!(again.archive_sha256, packed.archive_sha256);
+    assert_eq!(again.sidecar_sha256, packed.sidecar_sha256);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn files_that_change_after_the_verification_fail_the_job() {
+    for (after_pack, expected) in [
+        (
+            r#"printf X | dd of="$lzl" bs=1 seek=100 conv=notrunc 2>/dev/null"#,
+            "changed after",
+        ),
+        (
+            r#"printf X | dd of="$lzr" bs=1 seek=100 conv=notrunc 2>/dev/null"#,
+            "changed after",
+        ),
+        (r#"printf X >> "$lzl""#, "changed after"),
+        (r#"out="${out% sidecar_bytes=*}""#, "sidecar_bytes"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let (source, _, _) = sample_backup(dir.path());
+        let (config, _) = recording(dir.path(), after_pack);
+        let err = pack(config, &source, dir.path()).await.unwrap_err();
+        assert!(matches!(err, LzLabError::VerificationFailed(_)), "{err}");
+        assert!(err.to_string().contains(expected), "{err}");
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .filter(|name| name.contains(".lzl") || name.contains(".lzr"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn automatic_threads_shrink_until_the_memory_limit_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, size, _) = sample_backup(dir.path());
+    let (config, log) = recording(dir.path(), "");
+    let plan = |config: LzLabConfig| async move {
+        LzLabArchiver::new(config)
+            .unwrap()
+            .plan_pack(LzLabProfile::Compact, LzLabCodec::Zstd, 2, size, 32)
+            .await
+    };
+
+    let smallest = plan(config.clone().with_max_threads(1).with_audit_threads(1))
+        .await
+        .unwrap();
+    let limited = config.clone().with_max_memory_mib(smallest.estimated_mib);
+    let fitted = plan(limited.clone()).await.unwrap();
+    assert!(fitted.estimated_mib <= smallest.estimated_mib);
+    pack(limited.clone(), &source, dir.path()).await.unwrap();
+
+    // Configured counts are not lowered, and a limit that nothing fits is an error.
+    std::fs::remove_file(&log).unwrap();
+    let too_many = limited.with_max_threads(16).with_audit_threads(6);
+    assert!(matches!(
+        plan(too_many).await,
+        Err(LzLabError::CommandFailed { code: Some(2), .. })
+    ));
+    assert_eq!(calls(&log, "plan").len(), 1);
+    assert!(matches!(
+        plan(config.with_max_memory_mib(1)).await,
+        Err(LzLabError::CommandFailed { code: Some(2), .. })
+    ));
 }

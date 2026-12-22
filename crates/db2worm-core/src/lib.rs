@@ -155,11 +155,8 @@ pub fn validate_lzlab_job_settings_with_codec(
                 "LZLab Zstandard level must be {LZLAB_MIN_ZSTD_LEVEL}..={LZLAB_MAX_ZSTD_LEVEL} (got {zstd_level})"
             ));
         }
-        if profile == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
-            return Err(
-                "LZLab 'ratio' profile accepts only numeric Zstandard levels (1..=19); use 'compact', 'lean', or 'adaptive' for Zstd Fast 1 and LZ4"
-                    .to_string(),
-            );
+        if let Some(conflict) = profile.codec_conflict(codec) {
+            return Err(conflict.to_string());
         }
         if profile == LzLabProfile::Hybrid
             && (codec != LzLabCodec::Zstd || zstd_level != LZLAB_DEFAULT_ZSTD_LEVEL)
@@ -2116,5 +2113,28 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn lzlab_plain_and_utf16_profiles_roundtrip_and_check_their_codec() {
+        for (profile, name) in [
+            (LzLabProfile::Plain, "plain"),
+            (LzLabProfile::Utf16, "utf16"),
+        ] {
+            assert_eq!(profile.as_str(), name);
+            assert_eq!(LzLabProfile::parse(name), Some(profile));
+            assert_eq!(
+                serde_json::to_string(&profile).unwrap(),
+                format!("\"{name}\"")
+            );
+            assert_eq!(profile.codec_conflict(LzLabCodec::Zstd), None);
+            assert_eq!(profile.codec_conflict(LzLabCodec::ZstdFast1), None);
+        }
+        assert_eq!(LzLabProfile::Plain.codec_conflict(LzLabCodec::Lz4), None);
+        let conflict = LzLabProfile::Utf16.codec_conflict(LzLabCodec::Lz4).unwrap();
+        assert!(conflict.contains("utf16"));
+        for codec in [LzLabCodec::ZstdFast1, LzLabCodec::Lz4] {
+            assert!(LzLabProfile::Ratio.codec_conflict(codec).is_some());
+        }
     }
 }

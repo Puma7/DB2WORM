@@ -174,6 +174,97 @@ pub fn effective_smb_require_encryption(cfg: &DaemonConfig) -> bool {
     )
 }
 
+/// Pause between two updates of the transport badge during an upload.
+const TRANSPORT_BADGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Runs `upload` and keeps the transport badge of the live view up to date while it runs.
+pub(super) async fn with_live_transport_badge<T>(
+    backend: &dyn StorageBackend,
+    progress: Option<&crate::JobProgressHandle>,
+    upload: impl Future<Output = T>,
+) -> T {
+    let Some(progress) = progress else {
+        return upload.await;
+    };
+    // Both futures are polled side by side: the telemetry may wait for a lock that the upload holds
+    // while it reconnects.
+    let refresh_badge = async {
+        loop {
+            if let Some(telemetry) = backend.transport_telemetry().await {
+                progress.set_transport_detail(Some(format_transport_telemetry_badge(&telemetry)));
+            }
+            tokio::time::sleep(TRANSPORT_BADGE_INTERVAL).await;
+        }
+    };
+    tokio::select! {
+        out = upload => out,
+        () = refresh_badge => unreachable!("the badge refresh never ends"),
+    }
+}
+
+/// Pause between two looks at the network path during an upload.
+pub(super) const NETWORK_PATH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs `upload` and calls `observe` every `interval` while it runs. Tailscale often switches from a
+/// relay to a direct link only once data flows, long after the check at the start of the job.
+/// Updates the live view and returns the label of the last path that was seen.
+pub(super) async fn with_live_network_path<T, F, Fut>(
+    progress: Option<&crate::JobProgressHandle>,
+    interval: std::time::Duration,
+    observe: F,
+    upload: impl Future<Output = T>,
+) -> (T, Option<String>)
+where
+    F: Fn() -> Fut,
+    Fut: Future<Output = Option<TailscaleLinkMode>>,
+{
+    let last_label = Mutex::new(None);
+    let watch_path = async {
+        loop {
+            tokio::time::sleep(interval).await;
+            if let Some(mode) = observe().await {
+                let label = mode.summary_label();
+                if let Some(p) = progress {
+                    p.set_network_path(Some(label.clone()), mode.is_relayed());
+                }
+                *last_label.lock().unwrap_or_else(|p| p.into_inner()) = Some(label);
+            }
+        }
+    };
+    let out = tokio::select! {
+        out = upload => out,
+        () = watch_path => unreachable!("the path watch never ends"),
+    };
+    (
+        out,
+        last_label.into_inner().unwrap_or_else(|p| p.into_inner()),
+    )
+}
+
+/// Reads the current Tailscale path to the storage target for display. Never blocks an upload:
+/// problems are ignored here, the gate before the job already checked them.
+pub(super) async fn observe_network_path(cfg: &DaemonConfig) -> Option<TailscaleLinkMode> {
+    if cfg.network_profile != NetworkProfile::TailscaleStrict {
+        return None;
+    }
+    let target_ip = resolve_tailscale_gate_target_ip(cfg, None).ok()?;
+    let ts_cfg = TailscaleConfig {
+        profile: cfg.network_profile,
+        require_direct_link: cfg.tailscale_require_direct,
+        ..Default::default()
+    };
+    let report = run_preflight(&ts_cfg, target_ip).await.ok()?;
+    let mode = report
+        .target_link_mode
+        .clone()
+        .filter(|mode| mode.is_direct() || mode.is_relayed())?;
+    save_observed_tailscale_link_state(
+        &cfg.data_dir,
+        &ObservedTailscaleLinkState::from_preflight(&report, cfg.tailscale_require_direct),
+    );
+    Some(mode)
+}
+
 /// Formats negotiated storage transport telemetry (SMB3 dialect/cipher/chunk/streams/resumes or
 /// S3 multipart) into a concise human-readable badge for live transfer cards and audit logs.
 #[must_use]
@@ -201,6 +292,8 @@ pub fn format_transport_telemetry_badge(
         }
     } else if telemetry.active_streams > 1 {
         parts.push(format!("{} streams", telemetry.active_streams));
+    } else if telemetry.protocol == "smb3" {
+        parts.push("negotiating".to_string());
     }
     if telemetry.resumes_used > 0 {
         parts.push(format!("{} resume(s)", telemetry.resumes_used));

@@ -5,8 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **LZLab Profiles `plain` and `utf16` (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, #153):** Both can be chosen in the job form and are part of the compression benchmark. In one SQL Server test they made archives about 5 % smaller than `compact`, which stays the default. They need LZLab 0.9.0, and a hotspare or restore server needs this DB2WORM version or newer. Update it before the first backup with one of them.
+
 ### Changed
+- **Read-Back and Downloads Use Parallel SMB3 Connections (`db2worm-storage`):** The check that reads an archive back after the upload used one connection, while the upload used `storage.smb_parallel_streams` (default 2). Both now use the same number, and so do downloads for restores and the hotspare. This helps when each connection is limited, not when the line itself is full. If an extra connection cannot be opened, the read continues with the others.
+- **LZLab Archives Are Verified Once Instead of Twice (`db2worm-archiver`, #152):** `lzlab pack-verified` already reads the archive back and checks its content. DB2WORM no longer repeats that check. It compares its own SHA-256 of the `.lzl` and `.lzr` files with the ones LZLab verified, so a file that changes in between now fails the job before the upload. LZLab 0.7.x copies keep the second check.
+- **LZLab Uses the Displayed Thread Count (`db2worm-archiver`, `db2worm-daemon`, #151):** A job on "Auto" packed with 2 threads and verified with 1, whatever the form said. Both now follow the CPU cores (2 to 4). A chosen thread count now applies to the verification as well, in jobs and in the compression benchmark. With `lzlab.max_memory_mib` they shrink until the plan fits. Explicit values stay as they are.
 - **Faster CI and Releases (`.github/workflows`, `.github/scripts/wait_for_ci.py`):** A pull request that only bumps the version runs a short check instead of the full CI. In return, a release is published only after the full CI run of the same commit is green, which was not checked before. The three Windows release binaries build in parallel, the Windows integration test compiles while SQL Server installs, the slow daemon mutation suites use more shards, and the per-binary smoke test runs on Linux only.
+
+### Fixed
+- **Network Path Is Checked During the Upload (`db2worm-daemon`):** The path (direct or DERP relay) was read once when the job started, so the log could still say "DERP Relay" after Tailscale had switched to a direct link. It is now read every 30 seconds during the transfer.
+- **Support Report Replaces the Tailscale Name of the Storage (`db2worm-daemon`):** Connection messages contained the peer's own host name.
+- **Live Upload View (`db2worm-storage`, `db2worm-daemon`, #154):** The SMB3 badge shows the real chunk size and stream count during the transfer and "negotiating" before that. Progress and remaining time cover the archive and its repair data together ("file 1 of 2"), and the view names the read-back check that follows an upload.
 
 ## [1.0.0-rc.26] - 2026-12-22
 

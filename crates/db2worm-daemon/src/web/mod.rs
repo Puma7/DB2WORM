@@ -1940,6 +1940,7 @@ struct SettingsTemplate {
     cfg_lzlab_expected_sha256: String,
     cfg_lzlab_max_memory_mib: String,
     cfg_lzlab_audit_threads: String,
+    lzlab_auto_threads: u8,
     cfg_lzlab_decode_threads: String,
     lzlab_selftest_ok: bool,
     lzlab_selftest_summary: String,

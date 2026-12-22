@@ -206,6 +206,20 @@ pub fn lzlab_profiles_for_caps(
             parity_k: Some(LZLAB_DEFAULT_PARITY_K),
         });
     }
+    for (profile, supported) in [
+        (LzLabProfile::Plain, caps.supports_plain()),
+        (LzLabProfile::Utf16, caps.supports_utf16()),
+    ] {
+        if supported {
+            profiles.push(BenchmarkProfileSpec {
+                format: ArchiveFormat::LzLab,
+                level: 2,
+                lzlab_profile: Some(profile),
+                lzlab_codec: Some(LzLabCodec::Zstd),
+                parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+            });
+        }
+    }
     profiles
 }
 
@@ -374,11 +388,8 @@ pub fn validate_benchmark_request(
             ArchiveFormat::LzLab => {
                 let codec = p.lzlab_codec.unwrap_or_default();
                 let prof = p.lzlab_profile.unwrap_or_default();
-                if prof == LzLabProfile::Ratio && codec != LzLabCodec::Zstd {
-                    return Err(
-                        "LZLab 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
-                            .to_string(),
-                    );
+                if let Some(conflict) = prof.codec_conflict(codec) {
+                    return Err(conflict.to_string());
                 }
                 if prof == LzLabProfile::Hybrid
                     && (codec != LzLabCodec::Zstd
@@ -871,12 +882,9 @@ impl CompressionBenchmarkStore {
         let eff_codec = lzlab_codec.unwrap_or_default();
         let eff_profile = lzlab_profile.unwrap_or_default();
         if format == ArchiveFormat::LzLab
-            && eff_profile == LzLabProfile::Ratio
-            && eff_codec != LzLabCodec::Zstd
+            && let Some(conflict) = eff_profile.codec_conflict(eff_codec)
         {
-            return Err(
-                "LZLab 'ratio' profile accepts only numeric Zstandard levels (1..=19)".to_string(),
-            );
+            return Err(conflict.to_string());
         }
         if format == ArchiveFormat::LzLab
             && eff_profile == LzLabProfile::Hybrid

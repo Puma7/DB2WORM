@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -11,7 +12,8 @@ use db2worm_core::{
 use tracing::{debug, info, warn};
 
 use crate::backend::{
-    ArtifactWormStatus, StorageBackend, TransferProgressCallback, join_rel, normalize_rel_path,
+    ArtifactWormStatus, StorageBackend, TransferPlan, TransferProgress, TransferProgressCallback,
+    join_rel, normalize_rel_path,
 };
 use crate::error::StorageError;
 
@@ -321,6 +323,28 @@ pub async fn upload_backup_atomic_with_progress(
         });
     }
 
+    let sidecar_bytes = manifest.recovery_sidecar.as_ref().map(|sc| sc.size_bytes);
+    let archive_plan = TransferPlan {
+        file_index: 1,
+        file_count: if sidecar_bytes.is_some() { 2 } else { 1 },
+        bytes_before: 0,
+        bytes_all: manifest
+            .archive_size_bytes
+            .saturating_add(sidecar_bytes.unwrap_or(0)),
+        read_back: options.verify_remote_content
+            && options.verify_remote_archive_sha256
+            && !backend.supports_server_side_sha256(),
+    };
+    let archive_progress = with_transfer_plan(on_progress.as_ref(), archive_plan);
+    let sidecar_progress = with_transfer_plan(
+        on_progress.as_ref(),
+        TransferPlan {
+            file_index: 2,
+            bytes_before: manifest.archive_size_bytes,
+            ..archive_plan
+        },
+    );
+
     let allow_pair_reuse = options.allow_idempotent_retry;
     let mut upload_elapsed = Duration::ZERO;
     let mut verify_elapsed = Duration::ZERO;
@@ -335,7 +359,7 @@ pub async fn upload_backup_atomic_with_progress(
         &manifest.archive_sha256,
         options,
         allow_pair_reuse,
-        on_progress.clone(),
+        archive_progress.clone(),
     )
     .await?;
     let archive_sha_verified = archive_upload.sha_verified;
@@ -355,7 +379,7 @@ pub async fn upload_backup_atomic_with_progress(
             &sc.sha256,
             options,
             allow_pair_reuse,
-            on_progress.clone(),
+            sidecar_progress.clone(),
         )
         .await?;
         sidecar_sha_verified = sidecar_upload.sha_verified;
@@ -427,7 +451,8 @@ pub async fn upload_backup_atomic_with_progress(
             archive_sha_verified,
             sidecar_sha_verified,
             options.verify_remote_archive_sha256,
-            on_progress,
+            archive_progress,
+            sidecar_progress,
         )
         .await?;
         verify_elapsed = verify_elapsed.saturating_add(post_verify_started.elapsed());
@@ -459,6 +484,20 @@ pub async fn upload_backup_atomic_with_progress(
         upload_elapsed_ms,
         verify_elapsed_ms,
     })
+}
+
+/// Adds the position inside the backup upload to every progress event.
+fn with_transfer_plan(
+    on_progress: Option<&TransferProgressCallback>,
+    plan: TransferPlan,
+) -> Option<TransferProgressCallback> {
+    let callback = on_progress?.clone();
+    Some(Arc::new(move |event: TransferProgress| {
+        callback(TransferProgress {
+            plan: Some(plan),
+            ..event
+        });
+    }))
 }
 
 fn manifests_match_identity(a: &BackupManifest, b: &BackupManifest) -> bool {
@@ -670,7 +709,8 @@ async fn verify_published_backup(
     archive_already_verified: bool,
     sidecar_already_verified: bool,
     verify_remote_archive_sha256: bool,
-    on_progress: Option<TransferProgressCallback>,
+    archive_progress: Option<TransferProgressCallback>,
+    sidecar_progress: Option<TransferProgressCallback>,
 ) -> Result<(), StorageError> {
     if backend.supports_server_side_sha256() || !verify_remote_archive_sha256 {
         // Either S3 already verified x-amz-checksum-sha256 server-side on PUT/UploadPart, or the
@@ -686,7 +726,7 @@ async fn verify_published_backup(
         }
     } else if !archive_already_verified {
         let (actual_sha, _) = backend
-            .compute_remote_sha256_with_progress(archive_rel, on_progress.clone())
+            .compute_remote_sha256_with_progress(archive_rel, archive_progress)
             .await?;
         if !actual_sha.eq_ignore_ascii_case(&expected.archive_sha256) {
             return Err(StorageError::RemoteChecksumMismatch {
@@ -715,7 +755,7 @@ async fn verify_published_backup(
             }
         } else if !sidecar_already_verified {
             let (actual_sha, _) = backend
-                .compute_remote_sha256_with_progress(sc_rel, on_progress)
+                .compute_remote_sha256_with_progress(sc_rel, sidecar_progress)
                 .await?;
             if !actual_sha.eq_ignore_ascii_case(&sc.sha256) {
                 return Err(StorageError::RemoteChecksumMismatch {
@@ -1153,6 +1193,7 @@ mod protocol_tests {
             false,
             true,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1171,6 +1212,7 @@ mod protocol_tests {
                 false,
                 false,
                 true,
+                None,
                 None,
             )
             .await,
@@ -1741,6 +1783,7 @@ mod protocol_tests {
                 false,
                 true,
                 None,
+                None,
             )
             .await,
             Err(StorageError::RemoteChecksumMismatch { .. })
@@ -1754,6 +1797,7 @@ mod protocol_tests {
             true,
             false,
             true,
+            None,
             None,
         )
         .await
@@ -1769,6 +1813,7 @@ mod protocol_tests {
             false,
             false,
             false,
+            None,
             None,
         )
         .await
@@ -2352,6 +2397,7 @@ mod protocol_tests {
                 false,
                 false,
                 None,
+                None,
             )
             .await
             .is_ok()
@@ -2366,6 +2412,7 @@ mod protocol_tests {
                 true,
                 false,
                 true,
+                None,
                 None,
             )
             .await,
@@ -2415,6 +2462,7 @@ mod protocol_tests {
                 false,
                 false,
                 None,
+                None,
             )
             .await,
             Err(StorageError::NotFound(_))
@@ -2436,6 +2484,7 @@ mod protocol_tests {
                 false,
                 false,
                 None,
+                None,
             )
             .await,
             Err(StorageError::RemoteSizeMismatch { .. })
@@ -2450,6 +2499,7 @@ mod protocol_tests {
                 true,
                 true,
                 false,
+                None,
                 None,
             )
             .await,

@@ -73,7 +73,7 @@ pub struct PipelineExecutionOptions {
     pub lzlab: Option<LzLabArchiver>,
     /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
     pub override_stuck_part_breaker: bool,
-    /// Optional observed network data-plane path label (e.g. `Direct (94.134.156.254:41641)` or
+    /// Optional observed network data-plane path label (e.g. `Direct (203.0.113.25:41641)` or
     /// `DERP Relay (fra)`) recorded into `backup.complete` audit logs for instant diagnostics.
     pub network_path_label: Option<String>,
 }
@@ -510,6 +510,7 @@ pub async fn execute_backup_pipeline_with_options(
             lzlab_profile: opts.lzlab_profile,
             lzlab_codec: opts.lzlab_codec,
             lzlab_zstd_level: opts.lzlab_zstd_level,
+            lzlab_threads: active_lzlab.as_ref().and_then(|lz| lz.config().max_threads),
             recovery_parity_k: opts.recovery_parity_k,
             manifest: None,
             server_free_bytes: disk.available_bytes,
@@ -645,6 +646,7 @@ pub async fn execute_backup_pipeline_with_options(
                 estimated_mib = plan.estimated_mib,
                 extra_disk_bytes = plan.extra_disk_bytes,
                 workers = plan.workers,
+                audit_threads = plan.audit_threads,
                 "LZLab preflight plan verified"
             );
             let lz_required = planned_extra
@@ -1140,9 +1142,6 @@ pub async fn execute_backup_pipeline_with_options(
             return Err(PipelineError::Cancelled);
         }
         p.set_phase("uploading", Some(manifest.archive_file_name.clone()));
-        if let Some(ref pre_tel) = backend.transport_telemetry().await {
-            p.set_transport_detail(Some(format_transport_telemetry_badge(pre_tel)));
-        }
     }
     let upload_opts = UploadOptions {
         subfolder_per_database: opts.subfolder_per_database,
@@ -1156,15 +1155,26 @@ pub async fn execute_backup_pipeline_with_options(
     let upload_started = Instant::now();
     let progress_cb =
         make_transfer_progress_callback(opts.progress.as_ref(), manifest.archive_file_name.clone());
-    let uploaded = upload_backup_atomic_with_progress(
-        backend,
-        &cfg.storage.subdir,
-        &local_archive_path,
-        &manifest,
-        &upload_opts,
-        progress_cb,
+    let (uploaded, live_network_path) = with_live_network_path(
+        opts.progress.as_ref(),
+        NETWORK_PATH_INTERVAL,
+        || observe_network_path(cfg),
+        with_live_transport_badge(
+            backend,
+            opts.progress.as_ref(),
+            upload_backup_atomic_with_progress(
+                backend,
+                &cfg.storage.subdir,
+                &local_archive_path,
+                &manifest,
+                &upload_opts,
+                progress_cb,
+            ),
+        ),
     )
-    .await?;
+    .await;
+    let uploaded = uploaded?;
+    let network_path_label = live_network_path.or_else(|| opts.network_path_label.clone());
     // Propagate server-verified per-object WORM lock status (e.g. S3 Object Lock HEAD
     // `retain-until-date`) immediately so both the optional secondary local copy and the
     // SQLite catalog match the published remote `.manifest.json`.
@@ -1221,7 +1231,7 @@ pub async fn execute_backup_pipeline_with_options(
         verify_elapsed_ms,
         throughput = %upload_throughput,
         verify_throughput = verify_throughput.as_deref().unwrap_or("-"),
-        network_path = opts.network_path_label.as_deref().unwrap_or("-"),
+        network_path = network_path_label.as_deref().unwrap_or("-"),
         remote_verify_mode = cfg.storage.remote_verify_mode.as_str(),
         transport_protocol = telemetry.as_ref().map(|t| t.protocol.as_str()).unwrap_or("generic"),
         smb_dialect = telemetry.as_ref().and_then(|t| t.dialect.as_deref()).unwrap_or("-"),
@@ -1385,8 +1395,7 @@ pub async fn execute_backup_pipeline_with_options(
         } else {
             cfg.storage.remote_verify_mode.as_str().to_string()
         };
-        let path_suffix = opts
-            .network_path_label
+        let path_suffix = network_path_label
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .map(|p| format!(", path={p}"))

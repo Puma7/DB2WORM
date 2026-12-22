@@ -1418,21 +1418,21 @@ mod tests {
     #[test]
     fn parses_tailscale_ping_and_netcheck_and_upgrades_preflight_report() {
         let ping_direct = parse_ping_output(
-            "pong from diskstationskl (100.65.162.80) via DERP(fra) in 18ms\n\
-             pong from diskstationskl (100.65.162.80) via 94.134.156.254:41641 in 15.4ms\n",
+            "pong from backup-nas (100.64.0.10) via DERP(fra) in 18ms\n\
+             pong from backup-nas (100.64.0.10) via 203.0.113.25:41641 in 15.4ms\n",
             "",
         );
         assert_eq!(ping_direct.attempts, 2);
         assert_eq!(
             ping_direct.outcome,
             TailscalePingOutcome::Direct {
-                endpoint: "94.134.156.254:41641".to_string(),
+                endpoint: "203.0.113.25:41641".to_string(),
                 latency_ms: Some(15),
             }
         );
 
         let ping_derp = parse_ping_output(
-            "pong from diskstationskl (100.65.162.80) via DERP(fra) in 17ms\n\
+            "pong from backup-nas (100.64.0.10) via DERP(fra) in 17ms\n\
              direct connection not established\n",
             "",
         );

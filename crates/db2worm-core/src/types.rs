@@ -194,6 +194,10 @@ pub enum LzLabProfile {
     Adaptive,
     /// Per-block adaptive Zstandard level 2 + LZ4 hybrid mode (`0.7.5+`; emits optional LZ4 blocks).
     Hybrid,
+    /// Zstandard without column transforms (`0.9.0+`).
+    Plain,
+    /// Stores UTF-16 strings with one byte per character (`0.9.0+`; archives need block method 10).
+    Utf16,
 }
 
 impl LzLabProfile {
@@ -205,6 +209,8 @@ impl LzLabProfile {
             "ratio" => Some(Self::Ratio),
             "adaptive" => Some(Self::Adaptive),
             "hybrid" => Some(Self::Hybrid),
+            "plain" => Some(Self::Plain),
+            "utf16" => Some(Self::Utf16),
             _ => None,
         }
     }
@@ -222,6 +228,22 @@ impl LzLabProfile {
             Self::Ratio => "ratio",
             Self::Adaptive => "adaptive",
             Self::Hybrid => "hybrid",
+            Self::Plain => "plain",
+            Self::Utf16 => "utf16",
+        }
+    }
+
+    /// Why this profile cannot be combined with `codec`, or `None` when it can.
+    #[must_use]
+    pub const fn codec_conflict(self, codec: LzLabCodec) -> Option<&'static str> {
+        match (self, codec) {
+            (Self::Ratio, LzLabCodec::ZstdFast1 | LzLabCodec::Lz4) => Some(
+                "LZLab 'ratio' profile accepts only numeric Zstandard levels (1..=19); choose 'compact' for Zstd Fast 1 and LZ4",
+            ),
+            (Self::Utf16, LzLabCodec::Lz4) => {
+                Some("LZLab 'utf16' profile requires a Zstandard codec; choose 'compact' for LZ4")
+            }
+            _ => None,
         }
     }
 }

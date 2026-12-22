@@ -156,6 +156,8 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       discovering: 'Datenbanken ermitteln',
       sql_backup: 'SQL-Backup läuft',
       compressing: 'Kompression (7-Zip / LZLab)',
+      hashing_source: 'Prüfsumme des Backups berechnen (SHA-256)',
+      compressing_and_verifying: 'Komprimieren und Prüfen (LZLab)',
       protecting: 'LZLab Paritätsschutz (.lzf / .lzr)',
       repairing: 'LZLab Paritäts-Reparatur',
       verifying: 'Archivprüfung (7z t / LZLab audit / SHA-256)',
@@ -180,6 +182,8 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       discovering: 'Discovering Databases',
       sql_backup: 'Database Backup',
       compressing: 'Compressing (7-Zip / LZLab)',
+      hashing_source: 'Hashing the Backup (SHA-256)',
+      compressing_and_verifying: 'Compressing and Verifying (LZLab)',
       protecting: 'LZLab Parity Protection (.lzf / .lzr)',
       repairing: 'LZLab Parity Repair',
       verifying: 'Verifying (7z t / LZLab audit / SHA-256)',
@@ -201,6 +205,20 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
     const key = String(phase || '').toLowerCase();
     return (isDe ? mapDe[key] : mapEn[key]) || (phase || '—');
   }
+  // " · file 1 of 2 · then read-back check (12 GiB)" for a backup upload, else "".
+  function formatTransferPlan(tr) {
+    let txt = '';
+    if (Number(tr.file_count) > 1) {
+      txt += isDe
+        ? ' · Datei ' + tr.file_index + ' von ' + tr.file_count
+        : ' · file ' + tr.file_index + ' of ' + tr.file_count;
+    }
+    if (tr.read_back_bytes) {
+      txt += (isDe ? ' · danach Kontrolle durch Zurücklesen (' : ' · then read-back check (') + formatBytesHuman(tr.read_back_bytes) + ')';
+    }
+    return txt;
+  }
+  window.db2wormFormatTransferPlan = formatTransferPlan;
   async function parseJsonResponse(resp) {
     const text = await resp.text();
     if (!resp.ok) {

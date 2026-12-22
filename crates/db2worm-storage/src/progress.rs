@@ -41,6 +41,7 @@ impl ProgressThrottle {
                 direction: self.direction,
                 bytes_done: 0,
                 total_bytes: self.total_bytes,
+                plan: None,
             });
             self.last_emitted_at = Some(Instant::now());
         }
@@ -61,6 +62,7 @@ impl ProgressThrottle {
                 direction: self.direction,
                 bytes_done,
                 total_bytes: self.total_bytes.max(bytes_done),
+                plan: None,
             });
             self.last_emitted_bytes = bytes_done;
             self.last_emitted_at = Some(now);
@@ -77,6 +79,7 @@ impl ProgressThrottle {
                 direction: self.direction,
                 bytes_done: final_bytes,
                 total_bytes: total,
+                plan: None,
             });
             self.last_emitted_bytes = final_bytes;
             self.last_emitted_at = Some(Instant::now());
