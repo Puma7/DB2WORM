@@ -756,6 +756,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
 
+    <div class="alert alert-warn hidden" id="worm-lock-weakened-row" style="margin-top:12px;">
+      <label class="check-row">
+        <input id="confirm_worm_lock_weakened" type="checkbox" name="confirm_worm_lock_weakened" value="true" />
+        <span>{% if is_de %}<strong>Schwächere Sperre bestätigen:</strong> Neue Backups sind schlechter geschützt. Schon gesperrte behalten ihre Sperre. DB2WORM schickt dazu eine Warnung.{% else %}<strong>Confirm the weaker lock:</strong> New backups are less protected. Backups that are already locked keep their lock. DB2WORM sends an alert about this.{% endif %}</span>
+      </label>
+    </div>
+
     <div class="alert {% if worm_lock_warn_current %}alert-warn{% else %}alert-ok{% endif %}" id="settings-worm-lock-estimate" style="margin-top:12px; display:block;">
       <strong>{% if is_de %}WORM-Sperrspeicher-Prognose ({{ cfg_mode }}){% else %}WORM Locked-Space Estimate ({{ cfg_mode }}){% endif %}:</strong>
       <div class="small" style="margin-top:4px;">{{ worm_lock_summary_current }}</div>
@@ -3345,6 +3352,28 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   updateLiveSchedulePreview();
+
+  // Asks for a confirmation as soon as the form would weaken the WORM lock. The server checks again.
+  (function () {
+    const days = document.getElementById('worm_lock_days');
+    const lockMode = document.getElementById('s3_object_lock_mode');
+    const row = document.getElementById('worm-lock-weakened-row');
+    const box = document.getElementById('confirm_worm_lock_weakened');
+    if (!days || !row || !box) return;
+    const wasGovernance = !!lockMode?.querySelector('option[value="governance"]')?.defaultSelected;
+    function update() {
+      const isS3 = document.getElementById('storage_type_input')?.value === 's3';
+      const weaker = (days.value !== '' && Number(days.value) < Number(days.defaultValue))
+        || (isS3 && !wasGovernance && lockMode?.value === 'governance');
+      row.classList.toggle('hidden', !weaker);
+      box.required = weaker;
+      if (!weaker) box.checked = false;
+    }
+    for (const el of [days, lockMode]) {
+      el?.addEventListener('input', update);
+    }
+    update();
+  })();
   toggleEncryptControls();
 
   function refreshVaultKeysTable(keys) {
