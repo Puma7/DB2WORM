@@ -749,6 +749,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <span><strong>{% if is_de %}Bestätigt: &ge;50 % des freien NAS-Kontingents werden WORM-gesperrt — jetzt aktivieren{% else %}Confirmed: &ge;50% of free NAS quota will be WORM-locked — activate now{% endif %}</strong></span>
         </label>
       </div>
+      <div id="w1-worm-weakened-wrap" class="alert alert-warn hidden" style="margin-top:12px;">
+        <label class="check-row">
+          <input id="w1_confirm_worm_weakened" type="checkbox" />
+          <span>{% if is_de %}<strong>Schwächere WORM-Sperre bestätigen:</strong> Neue Backups sind schlechter geschützt. Schon gesperrte behalten ihre Sperre.{% else %}<strong>Confirm the weaker WORM lock:</strong> New backups are less protected. Backups that are already locked keep their lock.{% endif %}</span>
+        </label>
+      </div>
       <div id="w1-apply-res" class="inline-result" role="status" aria-live="polite"></div>
     </div>
 
@@ -2744,9 +2750,13 @@ ELSE
         quota_gb: Number(document.getElementById('w1_quota_gb')?.value || 0) || null,
         estimated_db_size_gb: Number(document.getElementById('w1_est_db_gb')?.value || 0) || null,
         confirm_worm_locked_space: !!document.getElementById('w1_confirm_worm_space')?.checked,
+        confirm_worm_lock_weakened: !!document.getElementById('w1_confirm_worm_weakened')?.checked,
         start_first_backup: !!document.getElementById('w1_start_now')?.checked
       });
       showBox('w1-apply-res', !!d.ok, d.summary || 'Done', ['server_role=' + d.server_role, 'op=' + d.operation_id]);
+      if (d.worm_lock_confirm_required) {
+        document.getElementById('w1-worm-weakened-wrap')?.classList.remove('hidden');
+      }
       if (d.worm_confirm_required) {
         const confirmWrap = document.getElementById('w1-worm-confirm-wrap');
         if (confirmWrap) confirmWrap.classList.remove('hidden');

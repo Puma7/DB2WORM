@@ -358,6 +358,23 @@ pub(super) async fn save_settings_handler(
         candidate.notify.dead_man_switch_url = clean_opt(form.dead_man_switch_url);
     }
 
+    if let Some(weakening) = WormLockWeakening::detect(&state, &current, &candidate)
+        && form.confirm_worm_lock_weakened.as_deref() != Some("true")
+    {
+        let msg = weakening.confirm_required_error(ui_locale, op_id);
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "settings.worm_lock_confirm_required",
+                "E_WORM_LOCK_CONFIRM",
+                weakening.describe(Locale::En),
+            ));
+        }
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
+    }
+
     let worm_tightened = candidate.storage.worm_lock_days > current.storage.worm_lock_days
         || candidate.storage.quota_gb < current.storage.quota_gb;
     let confirm_worm = form
@@ -388,6 +405,7 @@ pub(super) async fn save_settings_handler(
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             state.replace_config(candidate.clone());
+            announce_worm_lock_weakening(&state, &current, &candidate, op_id);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -1088,6 +1106,7 @@ pub(super) async fn config_rollback_handler(
                     " The snapshot used a different operating mode; the current mode was kept."
                 }
             };
+            announce_worm_lock_weakening(&state, &current, &outcome.restored_config, op_id);
             state.replace_config(outcome.restored_config);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());

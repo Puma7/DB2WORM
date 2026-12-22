@@ -1421,6 +1421,7 @@ pub(super) struct WizardBackupApplyRequest {
     pub(super) quota_gb: Option<u64>,
     pub(super) estimated_db_size_gb: Option<u64>,
     pub(super) confirm_worm_locked_space: Option<bool>,
+    pub(super) confirm_worm_lock_weakened: Option<bool>,
     pub(super) start_first_backup: Option<bool>,
 }
 
@@ -2021,6 +2022,21 @@ pub(super) async fn wizard_apply_backup_handler(
         }
     }
 
+    if let Some(weakening) = WormLockWeakening::detect(&state, &current, &candidate)
+        && !req.confirm_worm_lock_weakened.unwrap_or(false)
+    {
+        return Json(serde_json::json!({
+            "ok": false,
+            "summary": weakening.confirm_required_error(ui_locale, op_id),
+            "operation_id": op_id.to_string(),
+            "job_ids": [],
+            "server_role": candidate.server.role.as_str(),
+            "mode": format!("{:?}", candidate.mode),
+            "worm_lock_confirm_required": true,
+        }))
+        .into_response();
+    }
+
     if !req.confirm_worm_locked_space.unwrap_or(false) {
         let proj = {
             let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -2058,6 +2074,7 @@ pub(super) async fn wizard_apply_backup_handler(
     }
 
     state.replace_config(candidate.clone());
+    announce_worm_lock_weakening(&state, &current, &candidate, op_id);
     let mut dispatched_jobs = Vec::new();
     if req.start_first_backup.unwrap_or(false) {
         let act = match candidate.mode {
