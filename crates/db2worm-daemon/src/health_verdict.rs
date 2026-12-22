@@ -631,6 +631,7 @@ fn judge_standby(
 ) -> Option<DateTime<Utc>> {
     let mut reach: Option<DateTime<Utc>> = None;
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
+        let found_before = found.list.len();
         for db in facts.standby.entries_for_task(&task.id) {
             if db.promoted_at_utc.is_some() {
                 continue;
@@ -660,6 +661,25 @@ fn judge_standby(
                     "/standby",
                 );
             }
+        }
+        // A run that fails before its first database (network, storage) leaves only an alert.
+        let scope = format!("standby:{}:sync", task.id.trim());
+        let alert_open = facts
+            .alerts
+            .scoped
+            .keys()
+            .any(|key| key.eq_ignore_ascii_case(&scope));
+        if alert_open && found.list.len() == found_before {
+            let name = &task.name;
+            found.add(
+                HealthLevel::Problem,
+                (
+                    format!("Die Übertragung „{name}“ auf den Ersatzserver ist fehlgeschlagen."),
+                    format!("The copy '{name}' to the standby server failed."),
+                ),
+                SHOW_CAUSE,
+                "/standby",
+            );
         }
     }
     reach
@@ -704,7 +724,7 @@ fn judge_incidents(
             continue;
         }
         // Scopes are `job:<id>:<action>` or a bare action of the plain schedule. Mirrored databases
-        // (`standby:…`) are judged by their own state.
+        // (`standby:…`) are judged in `judge_standby`.
         let (job, action) = match scope.strip_prefix("job:") {
             Some(rest) => {
                 let (id, action) = rest.rsplit_once(':').unwrap_or((rest, ""));
@@ -1240,9 +1260,15 @@ mod tests {
             fx.judge(&cfg).headline,
             "Ersatzserver ist auf dem Stand von gestern, 22:05 Uhr"
         );
+        // The run failed before it reached a database, so only the alert knows.
+        fx = fx.alert("standby:mirror:sync");
+        assert!(fx.judge(&cfg).headline.contains("ist fehlgeschlagen"));
         db.last_error = Some("offline".to_string());
         fx.standby.upsert(db.clone());
-        assert!(fx.judge(&cfg).headline.contains("nicht mehr"));
+        let verdict = fx.judge(&cfg);
+        assert!(verdict.headline.contains("nicht mehr"));
+        assert_eq!(verdict.findings.len(), 1, "one cause, one line");
+        fx.alerts.scoped.clear();
         db.last_checkdb_passed = Some(false);
         fx.standby.upsert(db.clone());
         assert!(fx.judge(&cfg).headline.contains("Integritätsprüfung"));

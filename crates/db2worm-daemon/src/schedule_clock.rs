@@ -218,8 +218,8 @@ fn scheduled_full(mode: OperatingMode) -> ScheduledAction {
 /// schedules and `first_full_start_utc` are real moments and stay as they are.
 ///
 /// # Errors
-/// Returns the name of a job whose days of the month cannot move, because not every month has the
-/// new day. `cfg` is unusable then.
+/// Returns the name of a job whose FULL days cannot be kept: not every month has the new day, or
+/// only some of its runs on a day move across midnight. `cfg` is unusable then.
 pub fn switch_schedules_to_local_time(
     cfg: &mut DaemonConfig,
     now_utc: DateTime<Utc>,
@@ -249,6 +249,7 @@ pub fn switch_schedules_to_local_time(
 
     for job in &mut cfg.jobs {
         let s = &mut job.schedule;
+        let before = s.clone();
         let next_full = next_job_run(s, mode, scheduled_full(mode), ScheduleClock::Utc, now_utc);
         let day = shift_time(offset, &mut s.full_hour_utc, &mut s.full_minute_utc);
         for weekday in &mut s.run_weekdays {
@@ -273,6 +274,9 @@ pub fn switch_schedules_to_local_time(
         if let Some(next) = next_full {
             keep_run_days(s, mode, clock, now_utc, next + Duration::minutes(offset));
         }
+        if !same_fulls(&before, s, mode, clock, now_utc, Duration::minutes(offset)) {
+            return Err(job.name.clone());
+        }
     }
 
     for task in &mut cfg.restore_tasks {
@@ -281,6 +285,39 @@ pub fn switch_schedules_to_local_time(
         }
     }
     Ok(())
+}
+
+/// Whether `after` starts the same FULLs on the wall clock as `before` on the UTC clock. The
+/// offset stays fixed here, so a clock change in the next weeks does not count as a difference.
+fn same_fulls(
+    before: &JobScheduleConfig,
+    after: &JobScheduleConfig,
+    mode: OperatingMode,
+    clock: ScheduleClock,
+    now_utc: DateTime<Utc>,
+    offset: Duration,
+) -> bool {
+    let next = |s: &JobScheduleConfig, t| next_job_action_after(s, mode, scheduled_full(mode), t);
+    let mut on_wall = after.clone();
+    on_wall.first_full_start_utc = after.first_full_start_utc.map(|t| {
+        if t > now_utc {
+            t + offset
+        } else {
+            clock.to_wall(t)
+        }
+    });
+    // Two months cover every combination of weekdays and days of the month that people use.
+    let end = now_utc + Duration::days(62);
+    let mut at = now_utc;
+    while at < end {
+        let due = next(before, at);
+        if next(&on_wall, at + offset) != due.map(|t| t + offset) {
+            return false;
+        }
+        let Some(due) = due else { break };
+        at = due;
+    }
+    true
 }
 
 /// A FULL every few days counts its days from a fixed date. When its time moved across midnight,
@@ -541,6 +578,35 @@ mod tests {
             } else {
                 assert_eq!(switched, Err("Monthly".to_string()));
             }
+        }
+    }
+
+    #[test]
+    fn several_runs_a_day_on_chosen_days_only_switch_when_all_can_stay() {
+        let now = utc("2026-07-12T00:00:00Z");
+        for (interval, hour, weekdays, works) in [
+            (12, 23, vec![7], false),
+            (12, 8, vec![7], true),
+            (12, 23, vec![], true),
+            (24, 23, vec![7], true),
+        ] {
+            let mut cfg = DaemonConfig::default();
+            cfg.server.timezone = "Europe/Berlin".to_string();
+            cfg.jobs.push(crate::jobs::BackupJobConfig {
+                name: "Sunday".to_string(),
+                schedule: JobScheduleConfig {
+                    full_interval_hours: interval,
+                    run_weekdays: weekdays.clone(),
+                    ..full_at(hour, 0)
+                },
+                ..Default::default()
+            });
+            let switched = switch_schedules_to_local_time(&mut cfg, now);
+            assert_eq!(
+                switched.is_ok(),
+                works,
+                "{interval} h, {hour}:00, {weekdays:?}"
+            );
         }
     }
 

@@ -5832,8 +5832,8 @@ pub(super) async fn switch_to_local_time_handler(
     if let Err(job) = switch_schedules_to_local_time(&mut candidate, Utc::now()) {
         let msg = say!(
             ui_locale,
-            "Nicht umgestellt: Der Job „{job}“ läuft an festen Monatstagen. In Ortszeit fiele die Startzeit auf den Nachbartag, und den hat nicht jeder Monat. Wähle bei diesem Job eine andere Uhrzeit oder einen Tag von 2 bis 27 und stelle dann erneut um (op={op_id}).",
-            "Not switched: the job '{job}' runs on fixed days of the month. In local time its start would fall on the neighbouring day, which not every month has. Choose another time or a day from 2 to 27 for this job, then switch again (op={op_id})."
+            "Nicht umgestellt: Der Job „{job}“ läuft an festen Tagen. In Ortszeit fielen Vollsicherungen auf den Nachbartag, und die Tage ließen sich nicht genau beibehalten. Wähle bei diesem Job eine andere Startzeit oder andere Tage und stelle dann erneut um (op={op_id}).",
+            "Not switched: the job '{job}' runs on fixed days. In local time some full backups would fall on the neighbouring day, and the days could not be kept exactly. Choose another start time or other days for this job, then switch again (op={op_id})."
         );
         return render_settings_page_async(
             current,
