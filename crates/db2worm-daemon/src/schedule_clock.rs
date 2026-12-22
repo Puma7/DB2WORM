@@ -107,6 +107,10 @@ pub fn next_job_run(
     }
     let mut on_wall = sched.clone();
     on_wall.first_full_start_utc = sched.first_full_start_utc.map(|t| clock.to_wall(t));
+    // In the repeated autumn hour the wall clock alone could pass the first start too early.
+    let after_utc = sched.first_full_start_utc.map_or(after_utc, |first| {
+        after_utc.max(first - Duration::nanoseconds(1))
+    });
     clock.next_after(after_utc, |wall| {
         next_job_action_after(&on_wall, mode, target, wall)
     })
@@ -212,9 +216,16 @@ fn scheduled_full(mode: OperatingMode) -> ScheduledAction {
 ///
 /// Later clock changes then move the runs with the local time, which is what `Local` means. LOG
 /// schedules and `first_full_start_utc` are real moments and stay as they are.
-pub fn switch_schedules_to_local_time(cfg: &mut DaemonConfig, now_utc: DateTime<Utc>) {
+///
+/// # Errors
+/// Returns the name of a job whose days of the month cannot move, because not every month has the
+/// new day. `cfg` is unusable then.
+pub fn switch_schedules_to_local_time(
+    cfg: &mut DaemonConfig,
+    now_utc: DateTime<Utc>,
+) -> Result<(), String> {
     if cfg.server.schedule_time_basis == ScheduleTimeBasis::Local {
-        return;
+        return Ok(());
     }
     cfg.server.schedule_time_basis = ScheduleTimeBasis::Local;
     let mode = cfg.mode;
@@ -244,7 +255,8 @@ pub fn switch_schedules_to_local_time(cfg: &mut DaemonConfig, now_utc: DateTime<
             *weekday = shift_weekday(*weekday, day);
         }
         for day_of_month in &mut s.days_of_month {
-            *day_of_month = shift_day_of_month(*day_of_month, day);
+            *day_of_month =
+                shift_day_of_month(*day_of_month, day).ok_or_else(|| job.name.clone())?;
         }
         shift_diff_window(
             offset,
@@ -268,6 +280,7 @@ pub fn switch_schedules_to_local_time(cfg: &mut DaemonConfig, now_utc: DateTime<
             shift_time(offset, hour, &mut 0);
         }
     }
+    Ok(())
 }
 
 /// A FULL every few days counts its days from a fixed date. When its time moved across midnight,
@@ -321,12 +334,13 @@ fn shift_weekday(weekday: u32, days: i64) -> u32 {
     u32::try_from(moved).unwrap_or(weekday)
 }
 
-/// The day before the 1st has no fixed number, so the 1st stays; the day after the 31st is the 1st.
-fn shift_day_of_month(day: u32, days: i64) -> u32 {
-    match i64::from(day) + days {
-        32 => 1,
-        moved => u32::try_from(moved.max(1)).unwrap_or(day),
+/// `None` at the end of a month, where the neighbouring day has no fixed number.
+fn shift_day_of_month(day: u32, days: i64) -> Option<u32> {
+    if days == 0 {
+        return Some(day);
     }
+    let moved = u32::try_from(i64::from(day) + days).ok()?;
+    ((1..=28).contains(&day) && (1..=28).contains(&moved)).then_some(moved)
 }
 
 #[cfg(test)]
@@ -488,6 +502,49 @@ mod tests {
     }
 
     #[test]
+    fn a_first_start_in_the_second_pass_of_the_repeated_hour_is_not_early() {
+        let mut sched = full_at(2, 30);
+        sched.first_full_start_utc = Some(utc("2026-10-25T01:30:00Z"));
+        assert_eq!(
+            next_full(&sched, "2026-10-24T12:00:00Z"),
+            utc("2026-10-26T01:30:00Z")
+        );
+        sched.first_full_start_utc = Some(utc("2026-10-25T00:30:00Z"));
+        assert_eq!(
+            next_full(&sched, "2026-10-24T12:00:00Z"),
+            utc("2026-10-25T00:30:00Z")
+        );
+    }
+
+    #[test]
+    fn days_at_the_end_of_a_month_cannot_move_to_the_next_day() {
+        let now = utc("2026-04-29T12:00:00Z");
+        for (day, hour, works) in [(30, 23, false), (30, 20, true), (15, 23, true)] {
+            let mut cfg = DaemonConfig::default();
+            cfg.server.timezone = "Europe/Berlin".to_string();
+            cfg.jobs.push(crate::jobs::BackupJobConfig {
+                name: "Monthly".to_string(),
+                schedule: JobScheduleConfig {
+                    full_interval_hours: 720,
+                    days_of_month: vec![day],
+                    ..full_at(hour, 0)
+                },
+                ..Default::default()
+            });
+            let next = |cfg: &DaemonConfig| {
+                next_job_run(&cfg.jobs[0].schedule, PROD, FULL, cfg.schedule_clock(), now)
+            };
+            let before = next(&cfg);
+            let switched = switch_schedules_to_local_time(&mut cfg, now);
+            if works {
+                assert_eq!((switched, next(&cfg)), (Ok(()), before));
+            } else {
+                assert_eq!(switched, Err("Monthly".to_string()));
+            }
+        }
+    }
+
+    #[test]
     fn switching_to_local_time_keeps_the_next_runs() {
         for (zone, now) in [
             ("Europe/Berlin", "2026-07-08T12:00:00Z"),
@@ -524,11 +581,11 @@ mod tests {
             };
             let before = runs(&cfg);
             assert!(before.iter().all(|(job, _)| job.is_some()));
-            switch_schedules_to_local_time(&mut cfg, now);
+            switch_schedules_to_local_time(&mut cfg, now).unwrap();
             assert_eq!(cfg.schedule_clock(), ScheduleClock::Local(cfg.time_zone()));
             assert_eq!(runs(&cfg), before, "{zone}");
             let switched = cfg.clone();
-            switch_schedules_to_local_time(&mut cfg, now);
+            switch_schedules_to_local_time(&mut cfg, now).unwrap();
             assert_eq!(
                 cfg.to_pretty_toml().unwrap(),
                 switched.to_pretty_toml().unwrap()
@@ -578,7 +635,7 @@ mod tests {
                 };
                 let before = runs(&cfg);
                 let running = first.is_none_or(|t| utc(t) <= now);
-                switch_schedules_to_local_time(&mut cfg, now);
+                switch_schedules_to_local_time(&mut cfg, now).unwrap();
                 assert_eq!(runs(&cfg), before, "{interval} h, {weekdays:?}, {first:?}");
                 let start = cfg.jobs[0].schedule.first_full_start_utc;
                 assert_eq!(start.is_none_or(|t| t <= now), running);
@@ -595,12 +652,9 @@ mod tests {
         assert_eq!((hour, minute), (23, 30));
         assert_eq!([shift_weekday(7, 1), shift_weekday(1, -1)], [1, 7]);
         assert_eq!(
-            [
-                shift_day_of_month(31, 1),
-                shift_day_of_month(1, -1),
-                shift_day_of_month(15, -1)
-            ],
-            [1, 1, 14]
+            [(31, 0), (27, 1), (28, 1), (1, -1), (2, -1), (29, -1)]
+                .map(|(day, days)| shift_day_of_month(day, days)),
+            [Some(31), Some(28), None, None, Some(1), None]
         );
         let (mut start, mut end, mut minute) = (5, 21, 45);
         shift_diff_window(330, &mut start, &mut end, &mut minute);

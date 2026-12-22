@@ -16,6 +16,7 @@ STUBS = {
     "systemctl": 'echo "systemctl $*" >> "$CALLS"\n[[ "$1" != "${FAIL_SYSTEMCTL:-}" ]]\n',
     "journalctl": 'echo "journalctl $*" >> "$CALLS"\n',
     "db2wormd": 'echo "db2wormd $*" >> "$CALLS"\necho "secret=${DB2WORM_7Z_PASSWORD:-}" >> "$CALLS"\n'
+    'echo "custom=${ERP_PASS_1:-}/${OTHER_PASS:-}" >> "$CALLS"\n'
     'if [[ "$1 $2" == "auth status" ]]; then\n'
     '  if [[ -n "${DB2WORM_ADMIN_TOKEN:-}" ]]; then s=env; else s=vault; fi\n'
     '  printf \'{\\n  "source": "%s"\\n}\\n\' "$s"\nelse\n  echo "output of $1"\nfi\n'
@@ -107,6 +108,13 @@ class LinuxCommandTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"secret={expected}", calls)
         self.assertFalse(marker.exists())
+
+    def test_custom_password_names_come_from_the_config(self):
+        self.config.write_text('[[connections]]\npassword_env = "ERP_PASS_1"\n')
+        self.env_file.write_text("ERP_PASS_1=geheim\nOTHER_PASS=x\nPATH=/nowhere\n")
+        result, calls = self.run_command("status")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("custom=geheim/", calls)
 
     def test_password_needs_a_yes_and_restarts_only_after_success(self):
         for answer in ("", "n\n", "\n"):

@@ -5829,7 +5829,23 @@ pub(super) async fn switch_to_local_time_handler(
     let current = state.config_snapshot();
     let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
     let mut candidate = current.clone();
-    switch_schedules_to_local_time(&mut candidate, Utc::now());
+    if let Err(job) = switch_schedules_to_local_time(&mut candidate, Utc::now()) {
+        let msg = say!(
+            ui_locale,
+            "Nicht umgestellt: Der Job „{job}“ läuft an festen Monatstagen. In Ortszeit fiele die Startzeit auf den Nachbartag, und den hat nicht jeder Monat. Wähle bei diesem Job eine andere Uhrzeit oder einen Tag von 2 bis 27 und stelle dann erneut um (op={op_id}).",
+            "Not switched: the job '{job}' runs on fixed days of the month. In local time its start would fall on the neighbouring day, which not every month has. Choose another time or a day from 2 to 27 for this job, then switch again (op={op_id})."
+        );
+        return render_settings_page_async(
+            current,
+            Arc::clone(&state),
+            ui_locale,
+            ui_theme,
+            msg,
+            true,
+        )
+        .await
+        .into_response();
+    }
     let zone = candidate.schedule_zone_name();
     let (shown, msg, failed) = match save_config_async(candidate.clone(), state.config_path.clone())
         .await

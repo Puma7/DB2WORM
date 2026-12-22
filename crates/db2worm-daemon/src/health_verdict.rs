@@ -312,6 +312,7 @@ fn judge_databases(
 ) -> Option<DateTime<Utc>> {
     let mut reach: Option<DateTime<Utc>> = None;
     let mut without_backup = Vec::new();
+    let mut unrecoverable = Vec::new();
     // Databases with an overdue FULL or LOG, with the oldest backup of each group.
     let mut late_full = LateGroup::default();
     let mut late_log = LateGroup::default();
@@ -322,9 +323,12 @@ fn judge_databases(
             without_backup.push(db.name);
             continue;
         };
-        if let Some(until) = db.summary.and_then(|s| s.recoverable_until_utc) {
-            reach = Some(reach.map_or(until, |r| r.min(until)));
-        }
+        // There are backups, but none of them forms a chain that can be restored.
+        let Some(until) = db.summary.and_then(|s| s.recoverable_until_utc) else {
+            unrecoverable.push(db.name);
+            continue;
+        };
+        reach = Some(reach.map_or(until, |r| r.min(until)));
 
         let full_grace = Duration::hours(FULL_GRACE_HOURS);
         if (db.next_full)(last_full).is_some_and(|due| due + full_grace < now_utc) {
@@ -358,8 +362,21 @@ fn judge_databases(
             (idle, "/backup-jobs")
         }
     };
-    let all_covered = without_backup.is_empty();
-    if !all_covered {
+    let all_covered = without_backup.is_empty() && unrecoverable.is_empty();
+    if !unrecoverable.is_empty() {
+        let (action, path) = link(("Vollsicherung starten", "Run a full backup"));
+        let (names_de, names_en) = name_list(&unrecoverable);
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("Aus den Sicherungen von {names_de} lässt sich nichts wiederherstellen, weil sie nicht zusammenpassen.{running_de}"),
+                format!("The backups of {names_en} do not fit together, so nothing can be restored from them.{running_en}"),
+            ),
+            action,
+            path,
+        );
+    }
+    if !without_backup.is_empty() {
         let (action, path) = link(("Jetzt sichern", "Back up now"));
         let (names_de, names_en) = name_list(&without_backup);
         found.add(
@@ -1018,6 +1035,21 @@ mod tests {
         let empty = Fixture::default().judge(&config(&[]));
         assert_eq!(empty.level, HealthLevel::Warning);
         assert!(empty.headline.contains("„Nachts“"));
+    }
+
+    #[test]
+    fn backups_that_cannot_be_restored_turn_the_light_red() {
+        let mut fx = Fixture::healthy(&["shop", "crm"]);
+        fx.summaries[1].recoverable_until_utc = None;
+        let verdict = fx.judge(&config(&["shop", "crm"]));
+        assert_eq!(verdict.level, HealthLevel::Problem);
+        assert!(
+            verdict
+                .headline
+                .contains("„crm“ lässt sich nichts wiederherstellen")
+        );
+        // No promise for all databases.
+        assert!(verdict.detail.is_empty(), "{}", verdict.detail);
     }
 
     #[test]
