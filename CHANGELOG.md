@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- **Faster CI and Releases (`.github/workflows`, `.github/scripts/wait_for_ci.py`):** A pull request that only bumps the version runs a short check instead of the full CI. In return, a release is published only after the full CI run of the same commit is green, which was not checked before. The three Windows release binaries build in parallel, the Windows integration test compiles while SQL Server installs, the slow daemon mutation suites use more shards, and the per-binary smoke test runs on Linux only.
+
 ## [1.0.0-rc.26] - 2026-12-22
 
 ### Added

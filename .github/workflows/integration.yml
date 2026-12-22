@@ -1352,13 +1352,6 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Install SQL Server 2019 on Windows runner
-        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
-        with:
-          sqlserver-version: "2019"
-          sa-password: ${{ env.DB2WORM_MSSQL_PASSWORD }}
-          wait-for-ready: "true"
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
@@ -1368,14 +1361,32 @@ jobs:
           shared-key: workspace-debug
           save-if: false
 
-      - name: Build Windows binaries & package real WiX v4 MSI
+      # Compiles while SQL Server installs; both take about four minutes.
+      - name: Build Windows binaries
+        id: build-binaries
+        background: true
+        shell: pwsh
+        run: |
+          foreach ($pkg in @("db2worm-daemon", "db2worm-restore", "db2worm-watch")) {
+            cargo build --locked -p $pkg
+            if ($LASTEXITCODE -ne 0) { throw "cargo build -p $pkg failed" }
+          }
+
+      - name: Install SQL Server 2019 on Windows runner
+        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
+        with:
+          sqlserver-version: "2019"
+          sa-password: ${{ env.DB2WORM_MSSQL_PASSWORD }}
+          wait-for-ready: "true"
+
+      - name: Wait for the binaries
+        wait: build-binaries
+
+      # Not in the background: Windows Installer runs only one msiexec at a time, and SQL Server setup uses it.
+      - name: Package real WiX v4 MSI
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          cargo build --locked -p db2worm-daemon
-          cargo build --locked -p db2worm-restore
-          cargo build --locked -p db2worm-watch
-
           New-Item -ItemType Directory -Force -Path dist-win, tmp-7z | Out-Null
           Invoke-WebRequest -Uri $env:SEVENZIP_WIN_URL -OutFile tmp-7z\7z-x64.msi
           $actual = (Get-FileHash -Algorithm SHA256 tmp-7z\7z-x64.msi).Hash.ToLowerInvariant()
