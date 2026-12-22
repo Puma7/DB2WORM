@@ -337,7 +337,7 @@
             {% if is_de %}Erster FULL-Start (optional){% else %}First Full Backup Start (optional){% endif %}
             <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Vor diesem Zeitpunkt startet der Job nicht (Zeitzone {{ time_zone }}).{% else %}The job does not start before this time (time zone {{ time_zone }}).{% endif %}">?</span>
           </label>
-          <input id="first_full_start_iso" type="datetime-local" step="any" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" />
+          <input id="first_full_start_iso" type="{% if crate::local_time::is_picker_value(editing.first_full_start_iso.as_str()) %}datetime-local{% else %}text{% endif %}" step="any" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" />
         </div>
         <div class="field">
           <label class="field-label" for="diff_start_hour_utc">{% if is_de %}DIFF frühestens (Stunde, {{ schedule_clock }}){% else %}DIFF not before (hour, {{ schedule_clock }}){% endif %}</label>

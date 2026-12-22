@@ -339,7 +339,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "shop_pg",
-                    "postgresql:127.0.0.1:5432:-:shop_pg",
+                    "postgres:127.0.0.1:5432:-:shop_pg",
                     now - Duration::hours(3),
                     PgGlobalsStatus::Included,
                 )?;
@@ -604,7 +604,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     None,
                     "shop_pg",
-                    "postgresql:lost-pg-01:5432:-:shop_pg",
+                    "postgres:lost-pg-01:5432:-:shop_pg",
                     now - Duration::hours(2),
                     PgGlobalsStatus::Included,
                 )?;
@@ -635,7 +635,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "shop_pg",
-                    "postgresql:127.0.0.1:5432:-:shop_pg",
+                    "postgres:127.0.0.1:5432:-:shop_pg",
                     now - Duration::hours(1),
                     PgGlobalsStatus::Included,
                 )?;
@@ -763,7 +763,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "shop_pg",
-                    "postgresql:203.0.113.30:5432:-:shop_pg",
+                    "postgres:203.0.113.30:5432:-:shop_pg",
                     now - Duration::hours(1),
                     PgGlobalsStatus::Included,
                 )?;
@@ -1037,7 +1037,7 @@ impl LabSandbox {
                     &cfg.storage.subdir,
                     Some(&catalog),
                     "pg_cluster",
-                    "postgresql:127.0.0.1:5432:-:pg_cluster",
+                    "postgres:127.0.0.1:5432:-:pg_cluster",
                     now,
                 )?;
                 seed_lab_config_history(&data_dir, &cfg_path, &cfg)?;
@@ -1220,7 +1220,7 @@ impl LabSandbox {
                 &db_name,
                 latest_row
                     .and_then(|r| r.manifest.source_id.as_deref())
-                    .unwrap_or("postgresql:127.0.0.1:5432:-:shop_pg"),
+                    .unwrap_or("postgres:127.0.0.1:5432:-:shop_pg"),
                 ts,
                 PgGlobalsStatus::Included,
             )?

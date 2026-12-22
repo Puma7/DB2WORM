@@ -10,10 +10,11 @@ use db2worm_notify::{AlertState, Notifier};
 use db2worm_storage::NasVendorProfile;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{DaemonConfig, OperatingMode};
+use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
 use crate::jobs::{DatabaseSelectionMode, ServerRole};
 use crate::local_time::DisplayClock;
 use crate::pipeline::ObservedTailscaleLinkState;
+use crate::producers::build_source_id;
 use crate::schedule_clock::{next_job_run, next_run};
 use crate::scheduler::ScheduledAction;
 use crate::standby::StandbyStateStore;
@@ -496,13 +497,22 @@ fn covered_databases<'a>(
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
-    let find = |engine: DatabaseEngine, name: &str| {
-        // The newest timeline counts when several servers had a database of this name.
+    // Another server may back up a database of the same name. Only old backups have no source.
+    let from_source = |s: &DatabaseSummary, target: &DatabaseTargetConfig| {
+        s.engine == target.engine
+            && s.source_id.as_deref().is_none_or(|source| {
+                source
+                    .trim()
+                    .eq_ignore_ascii_case(&build_source_id(target, &s.database_name))
+            })
+    };
+    let find = |target: &DatabaseTargetConfig| {
         facts
             .summaries
             .iter()
             .filter(|s| {
-                s.engine == engine && db2worm_core::db_names_match(engine, &s.database_name, name)
+                db2worm_core::db_names_match(target.engine, &s.database_name, &target.name)
+                    && from_source(s, target)
             })
             .max_by_key(|s| s.latest_full_utc)
     };
@@ -534,13 +544,14 @@ fn covered_databases<'a>(
             DatabaseSelectionMode::Selected => {
                 for name in job.selected_databases.iter().map(|n| n.trim()) {
                     if !name.is_empty() {
-                        cover(name, find(conn.engine, name));
+                        cover(name, find(&conn.to_database_target(name, &job.options)));
                     }
                 }
             }
             DatabaseSelectionMode::AllNonSystem => {
-                let of_engine = || facts.summaries.iter().filter(|s| s.engine == conn.engine);
-                let Some(newest) = of_engine().filter_map(|s| s.latest_full_utc).max() else {
+                let server = conn.to_database_target("", &job.options);
+                let of_server = || facts.summaries.iter().filter(|s| from_source(s, &server));
+                let Some(newest) = of_server().filter_map(|s| s.latest_full_utc).max() else {
                     cover(&job.name, None);
                     continue;
                 };
@@ -550,7 +561,7 @@ fn covered_databases<'a>(
                     next_job_run(sched, mode, full, schedule_clock, last)
                         .is_some_and(|due| due + Duration::hours(24) < newest)
                 };
-                for s in of_engine() {
+                for s in of_server() {
                     match s.latest_full_utc {
                         Some(last) if left_out(last) => found.add(
                             HealthLevel::Hint,
@@ -581,7 +592,7 @@ fn covered_databases<'a>(
         for db in cfg.databases.iter().filter(|d| d.enabled) {
             out.push(Covered {
                 name: db.name.clone(),
-                summary: find(db.engine, &db.name),
+                summary: find(db),
                 next_full: Box::new(move |after| {
                     next_run(sched, mode, full, schedule_clock, after)
                 }),
@@ -1007,6 +1018,20 @@ mod tests {
         let empty = Fixture::default().judge(&config(&[]));
         assert_eq!(empty.level, HealthLevel::Warning);
         assert!(empty.headline.contains("„Nachts“"));
+    }
+
+    #[test]
+    fn a_backup_from_another_server_does_not_count() {
+        let mut other = Fixture::healthy(&["shop"]);
+        other.summaries[0].source_id = Some("mssql:10.0.0.9:default:-:shop".to_string());
+        let mut own = Fixture::healthy(&["shop"]);
+        own.summaries[0].source_id = Some("MSSQL:127.0.0.1:default:-:SHOP".to_string());
+        for selected in [&["shop"][..], &[]] {
+            let verdict = other.judge(&config(selected));
+            assert_eq!(verdict.level, HealthLevel::Warning, "{verdict:?}");
+            assert!(verdict.headline.contains("Noch keine Sicherung"));
+            assert_eq!(own.judge(&config(selected)).level, HealthLevel::Ok);
+        }
     }
 
     #[test]

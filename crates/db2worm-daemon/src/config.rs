@@ -1089,6 +1089,53 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn an_unused_server_schedules_in_its_own_time_zone() {
+        let zoned = || {
+            let mut cfg = DaemonConfig::default();
+            cfg.server.timezone = "Europe/Berlin".to_string();
+            cfg
+        };
+        let mut unused = zoned();
+        assert_eq!(unused.time_zone(), Tz::Europe__Berlin);
+        assert!(unused.is_unused());
+        assert_eq!(unused.schedule_zone_name(), "UTC");
+        unused.use_local_schedules_if_unused();
+        assert_eq!(unused.schedule_zone_name(), "Europe/Berlin");
+
+        // Any existing job, database or mirror keeps the schedules as they are.
+        let mut with_job = zoned();
+        with_job.jobs.push(BackupJobConfig::default());
+        let mut with_mirror = zoned();
+        with_mirror
+            .restore_tasks
+            .push(RestoreMirrorTaskConfig::default());
+        let mut with_database = zoned();
+        with_database.databases.push(DatabaseTargetConfig {
+            name: "shop".to_string(),
+            engine: DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: None,
+            instance_name: None,
+            username: None,
+            password_env: None,
+            windows_auth: true,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            pg_backup_mode: Default::default(),
+            sql_compress: true,
+            enabled: true,
+        });
+        for mut used in [with_job, with_mirror, with_database] {
+            assert!(!used.is_unused());
+            used.use_local_schedules_if_unused();
+            assert_eq!(used.schedule_zone_name(), "UTC");
+        }
+    }
+
     fn valid_smtp() -> SmtpConfig {
         SmtpConfig {
             host: "mail.example.com".to_string(),

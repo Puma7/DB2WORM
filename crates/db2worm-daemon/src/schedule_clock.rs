@@ -190,12 +190,8 @@ fn due_runs(
         Some(prev) if catch_up => prev.max(now_utc - Duration::hours(24)),
         _ => this_minute_only,
     };
-    let full = match mode {
-        OperatingMode::Test => ScheduledAction::FullCopyOnly,
-        OperatingMode::Production => ScheduledAction::FullRegular,
-    };
     [
-        full,
+        scheduled_full(mode),
         ScheduledAction::Diff,
         ScheduledAction::Log,
         ScheduledAction::RestoreTest,
@@ -203,6 +199,13 @@ fn due_runs(
     .into_iter()
     .filter(|&action| next(action, after).is_some_and(|due| due <= now_utc))
     .collect()
+}
+
+fn scheduled_full(mode: OperatingMode) -> ScheduledAction {
+    match mode {
+        OperatingMode::Test => ScheduledAction::FullCopyOnly,
+        OperatingMode::Production => ScheduledAction::FullRegular,
+    }
 }
 
 /// Moves all schedules from UTC to the server's wall clock without changing when they run now.
@@ -214,7 +217,9 @@ pub fn switch_schedules_to_local_time(cfg: &mut DaemonConfig, now_utc: DateTime<
         return;
     }
     cfg.server.schedule_time_basis = ScheduleTimeBasis::Local;
-    let offset = (cfg.schedule_clock().to_wall(now_utc) - now_utc).num_minutes();
+    let mode = cfg.mode;
+    let clock = cfg.schedule_clock();
+    let offset = (clock.to_wall(now_utc) - now_utc).num_minutes();
 
     let s = &mut cfg.schedule;
     shift_time(offset, &mut s.full_hour_utc, &mut s.full_minute_utc);
@@ -233,6 +238,7 @@ pub fn switch_schedules_to_local_time(cfg: &mut DaemonConfig, now_utc: DateTime<
 
     for job in &mut cfg.jobs {
         let s = &mut job.schedule;
+        let next_full = next_job_run(s, mode, scheduled_full(mode), ScheduleClock::Utc, now_utc);
         let day = shift_time(offset, &mut s.full_hour_utc, &mut s.full_minute_utc);
         for weekday in &mut s.run_weekdays {
             *weekday = shift_weekday(*weekday, day);
@@ -252,12 +258,45 @@ pub fn switch_schedules_to_local_time(cfg: &mut DaemonConfig, now_utc: DateTime<
             &mut s.restore_test_minute_utc,
         );
         s.restore_test_weekday = shift_weekday(s.restore_test_weekday, day);
+        if let Some(next) = next_full {
+            keep_run_days(s, mode, clock, now_utc, next + Duration::minutes(offset));
+        }
     }
 
     for task in &mut cfg.restore_tasks {
         if let Some(hour) = &mut task.checkdb_hour_utc {
             shift_time(offset, hour, &mut 0);
         }
+    }
+}
+
+/// A FULL every few days counts its days from a fixed date. When its time moved across midnight,
+/// this starts the count at a run day again, so that the next FULL stays on `next_wall`.
+fn keep_run_days(
+    sched: &mut JobScheduleConfig,
+    mode: OperatingMode,
+    clock: ScheduleClock,
+    now_utc: DateTime<Utc>,
+    next_wall: DateTime<Utc>,
+) {
+    let stays = |s: &JobScheduleConfig| {
+        next_job_run(s, mode, scheduled_full(mode), clock, now_utc).map(|t| clock.to_wall(t))
+            == Some(next_wall)
+    };
+    if sched.full_interval_hours <= 24 || stays(sched) {
+        return;
+    }
+    // A job that already runs must not pause until its next FULL, so it counts from the last one.
+    let not_started = sched.first_full_start_utc.is_some_and(|t| t > now_utc);
+    let days = if not_started {
+        0
+    } else {
+        i64::from(sched.full_interval_hours.div_ceil(24))
+    };
+    let mut moved = sched.clone();
+    moved.first_full_start_utc = Some(clock.from_wall(next_wall - Duration::days(days)));
+    if stays(&moved) {
+        *sched = moved;
     }
 }
 
@@ -494,6 +533,56 @@ mod tests {
                 cfg.to_pretty_toml().unwrap(),
                 switched.to_pretty_toml().unwrap()
             );
+        }
+    }
+
+    #[test]
+    fn switching_keeps_the_run_days_of_schedules_over_several_days() {
+        let now = utc("2026-07-08T12:00:00Z");
+        for mode in [OperatingMode::Test, PROD] {
+            for (interval, weekdays, first) in [
+                (48, vec![], None),
+                (72, vec![], None),
+                (336, vec![7], None),
+                (336, vec![3], Some("2026-07-01T10:00:00Z")),
+                (48, vec![], Some("2026-07-01T10:00:00Z")),
+                (48, vec![], Some("2026-07-20T10:00:00Z")),
+            ] {
+                let mut cfg = DaemonConfig {
+                    mode,
+                    ..DaemonConfig::default()
+                };
+                cfg.server.timezone = "Europe/Berlin".to_string();
+                cfg.jobs.push(crate::jobs::BackupJobConfig {
+                    schedule: JobScheduleConfig {
+                        full_interval_hours: interval,
+                        run_weekdays: weekdays.clone(),
+                        first_full_start_utc: first.map(utc),
+                        ..full_at(23, 0)
+                    },
+                    ..Default::default()
+                });
+                let runs = |cfg: &DaemonConfig| {
+                    let mut after = now;
+                    [(); 4].map(|()| {
+                        after = next_job_run(
+                            &cfg.jobs[0].schedule,
+                            mode,
+                            scheduled_full(mode),
+                            cfg.schedule_clock(),
+                            after,
+                        )
+                        .unwrap();
+                        after
+                    })
+                };
+                let before = runs(&cfg);
+                let running = first.is_none_or(|t| utc(t) <= now);
+                switch_schedules_to_local_time(&mut cfg, now);
+                assert_eq!(runs(&cfg), before, "{interval} h, {weekdays:?}, {first:?}");
+                let start = cfg.jobs[0].schedule.first_full_start_utc;
+                assert_eq!(start.is_none_or(|t| t <= now), running);
+            }
         }
     }
 

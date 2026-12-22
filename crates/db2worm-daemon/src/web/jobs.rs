@@ -654,7 +654,7 @@ pub(super) fn build_job_editor_view(job: &BackupJobConfig, clock: &DisplayClock)
         first_full_start_iso: job
             .schedule
             .first_full_start_utc
-            .map(|t| clock.picker_value(t))
+            .map(|t| clock.input_value(t))
             .unwrap_or_default(),
         run_missed_backups: job.schedule.run_missed_backups,
         restore_test_enabled: job.schedule.restore_test_enabled,

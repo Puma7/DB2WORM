@@ -674,6 +674,23 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
             fenced.promoted_at_utc = Some(promoted_ts);
             prev_state = Some(fenced);
         }
+        // An emergency restore into the same database runs in its own lane.
+        let target_lock = {
+            let target = target_conn.to_database_target(&target_db, &Default::default());
+            crate::lanes::database_lock(
+                data_dir,
+                &crate::producers::build_source_id(&target, &target_db),
+            )
+        };
+        let _target_guard = tokio::select! {
+            biased;
+            () = crate::executor::wait_for_operator_cancel(progress) => {
+                summary.cancelled = true;
+                summary.alert_decision = "cancelled".to_string();
+                break;
+            }
+            guard = target_lock.lock_owned() => guard,
+        };
         // When target SQL Server uses a shared `sql_server_staging_dir`, stage extracted files inside
         // `<data_dir>/staging/_standby_*` so the remote mount exposes them to SQL Server (#114).
         let work_dir = if target_conn.sql_server_staging_dir.is_some() {

@@ -16,7 +16,10 @@ STUBS = {
     "systemctl": 'echo "systemctl $*" >> "$CALLS"\n[[ "$1" != "${FAIL_SYSTEMCTL:-}" ]]\n',
     "journalctl": 'echo "journalctl $*" >> "$CALLS"\n',
     "db2wormd": 'echo "db2wormd $*" >> "$CALLS"\necho "secret=${DB2WORM_7Z_PASSWORD:-}" >> "$CALLS"\n'
-    'echo "output of $1"\n[[ "$1" != "${FAIL_DAEMON:-}" ]]\n',
+    'if [[ "$1 $2" == "auth status" ]]; then\n'
+    '  if [[ -n "${DB2WORM_ADMIN_TOKEN:-}" ]]; then s=env; else s=vault; fi\n'
+    '  printf \'{\\n  "source": "%s"\\n}\\n\' "$s"\nelse\n  echo "output of $1"\nfi\n'
+    '[[ -z "${FAIL_DAEMON:-}" || "$1 $2" != "${FAIL_DAEMON}"* ]]\n',
 }
 
 
@@ -108,13 +111,20 @@ class LinuxCommandTests(unittest.TestCase):
     def test_password_needs_a_yes_and_restarts_only_after_success(self):
         for answer in ("", "n\n", "\n"):
             _, calls = self.run_command("password", stdin=answer)
-            self.assertEqual(calls, [])
+            self.assertFalse([c for c in calls if "auth set" in c or "restart" in c])
         _, calls = self.run_command("password", stdin="y\n")
         self.assertIn(f"db2wormd auth set --config {self.config} --generate", calls)
         self.assertEqual(calls[-1], "systemctl restart db2worm.service")
-        result, calls = self.run_command("password", stdin="y\n", FAIL_DAEMON="auth")
+        result, calls = self.run_command("password", stdin="y\n", FAIL_DAEMON="auth set")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("systemctl restart db2worm.service", calls)
+
+    def test_password_from_the_secrets_file_is_not_replaced_in_vain(self):
+        self.env_file.write_text("DB2WORM_ADMIN_TOKEN=a-token-from-the-env-file\n")
+        result, calls = self.run_command("password", stdin="y\n")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(str(self.env_file), result.stderr)
+        self.assertFalse([c for c in calls if "auth set" in c or "restart" in c])
 
     def test_support_bundle_belongs_to_the_caller_and_never_overwrites(self):
         result, calls = self.run_command("support", "bundle.json", SUDO_USER="alice")

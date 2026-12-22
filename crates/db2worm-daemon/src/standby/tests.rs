@@ -7855,7 +7855,20 @@ async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
         publish(BackupKind::Full, 0, 100, 200, None).await,
         publish(BackupKind::Log, 10, 200, 300, None).await,
     ];
-    assert_eq!(sync().await, ("full_reseed".to_string(), 2));
+
+    // An emergency restore into the same database keeps the sync waiting.
+    let target = conn.to_database_target("erp", &Default::default());
+    let restoring = crate::lanes::database_lock(
+        &data_dir,
+        &crate::producers::build_source_id(&target, "erp"),
+    )
+    .lock_owned()
+    .await;
+    let mut first_sync = Box::pin(sync());
+    let wait = std::time::Duration::from_millis(300);
+    assert!(tokio::time::timeout(wait, &mut first_sync).await.is_err());
+    drop(restoring);
+    assert_eq!(first_sync.await, ("full_reseed".to_string(), 2));
 
     // A new FULL without a later LOG: the mirror waits instead of being rebuilt.
     manifests.push(publish(BackupKind::Full, 20, 300, 350, None).await);

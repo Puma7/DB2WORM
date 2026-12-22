@@ -109,6 +109,18 @@ impl DisplayClock {
         }
     }
 
+    /// Value for an input that must keep `utc`: the picker format, or the exact text where the
+    /// picker cannot hold the time. [`is_picker_value`] tells which `type` the input needs.
+    #[must_use]
+    pub fn input_value(&self, utc: DateTime<Utc>) -> String {
+        let value = self.picker_value(utc);
+        if self.parse(&value) == Ok(utc) {
+            value
+        } else {
+            self.text_value(utc)
+        }
+    }
+
     /// Exact text that [`Self::parse`] reads back as the same moment.
     #[must_use]
     pub fn text_value(&self, utc: DateTime<Utc>) -> String {
@@ -171,6 +183,14 @@ impl DisplayClock {
             ),
         }
     }
+}
+
+/// Whether `<input type="datetime-local">` accepts `value`.
+#[must_use]
+pub fn is_picker_value(value: &str) -> bool {
+    value.is_empty()
+        || (value.len() <= "2026-12-20T14:30:00.250".len()
+            && NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").is_ok())
 }
 
 #[cfg(test)]
@@ -248,6 +268,22 @@ mod tests {
         ] {
             assert_eq!(clock.picker_value(utc(raw)), value);
         }
+    }
+
+    #[test]
+    fn input_values_never_lose_a_time() {
+        let clock = DisplayClock::new(Tz::Europe__Berlin, Locale::En);
+        for (raw, picker) in [
+            ("2026-12-20T13:30:00Z", true),
+            ("2026-10-25T00:30:00Z", false),
+            ("2026-10-25T01:30:00Z", false),
+            ("2026-12-20T13:30:00.123456Z", false),
+        ] {
+            let value = clock.input_value(utc(raw));
+            assert_eq!(clock.parse(&value), Ok(utc(raw)));
+            assert_eq!(is_picker_value(&value), picker, "{value}");
+        }
+        assert!(is_picker_value(""));
     }
 
     #[test]

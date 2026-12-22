@@ -3827,7 +3827,7 @@ fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
     )
 }
 
-async fn wait_for_operator_cancel(progress: Option<&crate::JobProgressHandle>) {
+pub(crate) async fn wait_for_operator_cancel(progress: Option<&crate::JobProgressHandle>) {
     match progress {
         Some(p) => p.wait_cancelled().await,
         None => std::future::pending().await,

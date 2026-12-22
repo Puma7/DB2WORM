@@ -113,6 +113,13 @@ cmd_restart() {
 }
 
 cmd_password() {
+  local source
+  source="$(run_daemon auth status --config "${CONFIG}" --json)" || return 1
+  if [[ "${source}" == *'"source": "env"'* ]]; then
+    say "Das Passwort steht als DB2WORM_ADMIN_TOKEN in ${ENV_FILE} und hat Vorrang. Ändere es dort (sudo nano ${ENV_FILE}) oder lösche die Zeile und rufe diesen Befehl noch einmal auf. Danach: sudo db2worm restart" \
+      "The password is set as DB2WORM_ADMIN_TOKEN in ${ENV_FILE}, which takes precedence. Change it there (sudo nano ${ENV_FILE}), or delete the line and run this command again. Then: sudo db2worm restart" >&2
+    return 1
+  fi
   if ! confirm "Neues Passwort für die Weboberfläche erzeugen? Das alte gilt danach nicht mehr, und der Dienst startet neu." \
     "Create a new web password? The old one stops working and the service restarts."; then
     say "Abgebrochen, nichts geändert." "Cancelled, nothing changed."
