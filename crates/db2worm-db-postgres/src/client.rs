@@ -934,6 +934,18 @@ async fn drop_database_force(
     run_admin(format!("DROP DATABASE IF EXISTS {quoted_ident};")).await
 }
 
+/// Drops the database of an interrupted restore check, if it carries DB2WORM's restore-test marker.
+pub async fn drop_postgres_check_database(cfg: &PgConfig, check_db: &str) -> Result<(), PgError> {
+    cfg.validate()?;
+    validate_pg_database_name(check_db)?;
+    if query_postgres_db_ownership(cfg, check_db).await? != PgTargetDbOwnership::ManagedRestoreTest
+    {
+        return Ok(());
+    }
+    let quoted = format!("\"{}\"", check_db.replace('"', "\"\""));
+    drop_database_force(cfg, check_db, &quoted).await
+}
+
 fn parse_pg_major_version(version_line: &str) -> Option<u32> {
     let tail = version_line
         .split_once("(PostgreSQL)")

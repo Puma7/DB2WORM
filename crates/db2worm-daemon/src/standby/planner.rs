@@ -363,6 +363,11 @@ pub(super) fn follow_seeded_chain(
     waiting_for_log.then_some(followed)
 }
 
+/// Next step for a mirror behind the failover fence.
+pub(super) const MIRROR_AGAIN_HINT: &str = "Next step: if this server should become the standby again, press Mirror Again on the Standby Server page.";
+
+pub(super) const ABSENT_TARGET_REASON: &str = "The database from the earlier failover still exists on the target server and may hold production data; refusing to overwrite it. Next step: back it up if you still need it, then drop it there; the next sync builds a new mirror.";
+
 /// Computes the minimal MS SQL restore action (`UpToDate`, `TransitionToStandby`, `ApplyIncremental`,
 /// `FullReseed`, or `RefusedPromotedOrOnline` when failover protection trips, #113).
 #[must_use]
@@ -377,10 +382,15 @@ pub fn plan_incremental_standby_sync(
     {
         return StandbySyncDecision::RefusedPromotedOrOnline {
             reason: format!(
-                "Standby database '{}' was promoted to production at {} (failover fence active); refusing automatic overwrite.",
+                "Standby database '{}' was promoted to production at {} (failover fence active); refusing automatic overwrite. {MIRROR_AGAIN_HINT}",
                 prev.target_database,
                 promoted_at.to_rfc3339()
             ),
+        };
+    }
+    if prev_state.is_some_and(|p| p.requires_absent_target) && db_state != TargetDbState::NotFound {
+        return StandbySyncDecision::RefusedPromotedOrOnline {
+            reason: ABSENT_TARGET_REASON.to_string(),
         };
     }
 
@@ -501,13 +511,17 @@ pub(super) fn newer_backup_expected_by(manifests: &[BackupManifest]) -> Option<D
     times.sort_unstable();
     let newest = *times.last()?;
     let gaps: Vec<_> = times.windows(2).map(|w| (w[1], w[1] - w[0])).collect();
+    // A few backups made by hand on the first day say nothing about the rhythm.
+    let least = if newest - times[0] < chrono::Duration::days(7) {
+        chrono::Duration::hours(24)
+    } else {
+        chrono::Duration::zero()
+    };
     let longest = gaps
         .iter()
         .filter(|(end, _)| newest - *end < chrono::Duration::days(7))
         .map(|(_, gap)| *gap)
-        .max()
-        // A single backup says nothing about the rhythm, so assume one per day.
-        .unwrap_or(chrono::Duration::hours(24));
+        .fold(least, chrono::Duration::max);
     Some(newest + (longest * 3 / 2).max(chrono::Duration::hours(MIN_SILENCE_HOURS)))
 }
 

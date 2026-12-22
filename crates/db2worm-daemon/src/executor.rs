@@ -3378,7 +3378,15 @@ pub async fn execute_standby_mirror_task_with_progress(
         .await;
     }
 
-    match check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id).await {
+    // A failover does not wait until an outage is over.
+    let gate = crate::standby::unless_failover_waits(
+        &cfg.data_dir,
+        crate::standby::OUTAGE_GRACE,
+        check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id),
+    )
+    .await
+    .unwrap_or(Err(PipelineError::Cancelled));
+    match gate {
         Ok(_) => {}
         Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
@@ -3421,15 +3429,20 @@ pub async fn execute_standby_mirror_task_with_progress(
     let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, pw_env_key)
         .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
 
-    let backend = match open_configured_storage_with_outage_retry(
-        cfg,
-        smb_pw.as_ref(),
-        None,
-        progress.as_ref(),
-        op_id,
+    let opened = crate::standby::unless_failover_waits(
+        &cfg.data_dir,
+        crate::standby::OUTAGE_GRACE,
+        open_configured_storage_with_outage_retry(
+            cfg,
+            smb_pw.as_ref(),
+            None,
+            progress.as_ref(),
+            op_id,
+        ),
     )
     .await
-    {
+    .unwrap_or(Err(PipelineError::Cancelled));
+    let backend = match opened {
         Ok(b) => b,
         Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
@@ -3534,6 +3547,13 @@ pub async fn promote_standby_mirror_task(
         };
     };
 
+    // A sync that runs now stops its check and all work on other databases.
+    let _request = crate::standby::PromotionRequest::announce(
+        op_id,
+        &cfg.data_dir,
+        &task.id,
+        target_db_override,
+    );
     let _standby_guard = crate::standby::STANDBY_LOCK.lock().await;
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
     let summary = promote_standby_task_with_executor(

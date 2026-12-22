@@ -1411,6 +1411,7 @@ mod tests {
                 pg_write_protected: false,
                 newer_backup_expected_by_utc: None,
                 seed_failure: None,
+                requires_absent_target: false,
             },
         );
         sb.save(&data_dir).unwrap();
@@ -1570,6 +1571,7 @@ mod tests {
             pg_write_protected: false,
             newer_backup_expected_by_utc: None,
             seed_failure: None,
+            requires_absent_target: false,
         });
         sb.save(&test_mode_cfg.data_dir).unwrap();
         let sb_rep =

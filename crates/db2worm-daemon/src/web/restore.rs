@@ -1159,6 +1159,13 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                 last_checkdb_badge_class,
                 last_checkdb_label,
                 last_error,
+                promoted_databases: entries
+                    .iter()
+                    .filter(|e| e.promoted_at_utc.is_some())
+                    .map(|e| e.target_database.clone())
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect(),
                 can_promote: can_promote && conn.is_some(),
                 is_mssql,
             }
@@ -1742,16 +1749,132 @@ pub(super) async fn promote_restore_task_handler(
 
     let msg = match ui_locale {
         Locale::De => format!(
-            "Notfall-Failover für '{}' im Hintergrund gestartet (op={promo_op_id}). Nur eine laufende Hotspare-Synchronisation hält ihn auf; sie lässt sich unter Backup-Jobs abbrechen. Status unter /jobs/{promo_op_id} oder Verlauf.",
+            "Notfall-Failover für '{}' im Hintergrund gestartet (op={promo_op_id}). Eine laufende Prüfung bricht er ab. Nur eine laufende Übertragung derselben Datenbank hält ihn auf; sie lässt sich unter Backup-Jobs abbrechen. Status unter /jobs/{promo_op_id} oder Verlauf.",
             id
         ),
         Locale::En => format!(
-            "Emergency Failover for '{}' started in background (op={promo_op_id}). Only a running hotspare sync can delay it; cancel that sync under Backup Jobs if needed. Track progress at /jobs/{promo_op_id} or History.",
+            "Emergency Failover for '{}' started in background (op={promo_op_id}). It stops a running check. Only a running sync of the same database can delay it; cancel that sync under Backup Jobs if needed. Track progress at /jobs/{promo_op_id} or History.",
             id
         ),
     };
     let flash_id = state.push_flash(msg, false);
     build_prg_redirect("/standby", ui_locale, ui_theme, &flash_id, None)
+}
+
+/// Lifts the failover fence, so that this server follows the main server again. The next sync builds
+/// a new mirror, but only when the promoted database no longer exists on the target server.
+pub(super) async fn mirror_again_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
+    let target_db = extract_urlencoded_field(&body, "target_db")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let is_confirmed = extract_urlencoded_field(&body, "confirm_mirror_again")
+        .is_some_and(|v| v == "true" || v == "on" || v == "1");
+    let cfg = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+
+    let outcome = async {
+        if !is_confirmed {
+            return Err(say!(
+                ui_locale,
+                "Nichts geändert: Bitte bestätige zuerst das Kästchen (op={op_id}).",
+                "Nothing changed: check the confirmation box first (op={op_id})."
+            ));
+        }
+        let _cfg_guard = state.config_write_lock.lock().await;
+        let mut candidate = state.config_snapshot();
+        let Some(task) = candidate
+            .restore_tasks
+            .iter_mut()
+            .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
+        else {
+            return Err(say!(
+                ui_locale,
+                "Den Eintrag '{id}' gibt es nicht mehr (op={op_id}).",
+                "Standby restore task '{id}' not found (op={op_id})."
+            ));
+        };
+        let was_enabled = std::mem::replace(&mut task.enabled, true);
+        let name = task.name.clone();
+        let task_id = task.id.clone();
+        // A running sync writes its own copy of the state at the end and would undo the change.
+        let Ok(_standby_guard) = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::standby::STANDBY_LOCK.lock(),
+        )
+        .await
+        else {
+            return Err(say!(
+                ui_locale,
+                "Gerade läuft eine Übertragung oder Übernahme. Versuche es danach noch einmal (op={op_id}).",
+                "A sync or failover is running. Try again when it has finished (op={op_id})."
+            ));
+        };
+        let released =
+            StandbyStateStore::mirror_again(&candidate.data_dir, &task_id, target_db.as_deref())
+                .map_err(|err| {
+                    say!(
+                        ui_locale,
+                        "Der Stand der Spiegelung konnte nicht geändert werden: {err} (op={op_id})",
+                        "Could not change the state of the mirror: {err} (op={op_id})"
+                    )
+                })?;
+        if released.is_empty() {
+            return Err(say!(
+                ui_locale,
+                "Für '{name}' gibt es keine übernommene Datenbank (op={op_id}).",
+                "'{name}' has no promoted database (op={op_id})."
+            ));
+        }
+        let databases = released.join(", ");
+        if let Ok(cat) = state.catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::success(
+                op_id,
+                "restore_tasks.mirror_again",
+                format!("Lifted the failover fence of standby task '{task_id}' for: {databases}"),
+            ));
+        }
+        if !was_enabled {
+            save_config_async(candidate.clone(), state.config_path.clone())
+                .await
+                .map_err(|err| {
+                    say!(
+                        ui_locale,
+                        "{databases} wird wieder gespiegelt, sobald du '{name}' aktivierst. Das automatische Aktivieren ist fehlgeschlagen: {err} (op={op_id})",
+                        "{databases} is mirrored again once you resume '{name}'. Resuming it automatically failed: {err} (op={op_id})"
+                    )
+                })?;
+            state.replace_config(candidate);
+        }
+        Ok(say!(
+            ui_locale,
+            "{databases} wird wieder gespiegelt (op={op_id}). Sichere die bisherige Datenbank auf dem Zielserver, falls du sie noch brauchst, und lösche sie dort. DB2WORM überschreibt sie nicht. Danach baut die nächste Übertragung eine neue Kopie auf.",
+            "{databases} is mirrored again (op={op_id}). Back up the previous database on the target server if you still need it, then drop it there. DB2WORM does not overwrite it. After that, the next sync builds a new copy."
+        ))
+    }
+    .await;
+    match outcome {
+        Ok(msg) => {
+            let flash_id = state.push_flash(msg, false);
+            build_prg_redirect("/standby", ui_locale, ui_theme, &flash_id, None)
+        }
+        Err(msg) => {
+            let cfg = state.config_snapshot();
+            render_standby_page(Arc::clone(&state), cfg, ui_locale, ui_theme, msg, true)
+                .await
+                .into_response()
+        }
+    }
 }
 
 pub(super) async fn preview_restore_task_handler(

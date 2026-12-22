@@ -15,11 +15,12 @@ use db2worm_db_mssql::{
 };
 use db2worm_db_postgres::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, DEFAULT_POSTGRES_PORT, PgConfig, PgDatabaseInfo,
-    PgHotspareStatus, PgRestorePurpose, PgTargetDbOwnership, dump_database_and_verify,
-    dump_globals_with_fallback, extract_pg_backup_manifest_wal_range_from_file,
-    query_postgres_cluster_size_bytes, query_postgres_db_ownership, query_postgres_hotspare,
-    query_postgres_system_identifier, query_postgres_wal_segment_size, release_postgres_hotspare,
-    restore_database_and_verify, run_basebackup_and_verify,
+    PgHotspareStatus, PgRestorePurpose, PgTargetDbOwnership, drop_postgres_check_database,
+    dump_database_and_verify, dump_globals_with_fallback,
+    extract_pg_backup_manifest_wal_range_from_file, query_postgres_cluster_size_bytes,
+    query_postgres_db_ownership, query_postgres_hotspare, query_postgres_system_identifier,
+    query_postgres_wal_segment_size, release_postgres_hotspare, restore_database_and_verify,
+    run_basebackup_and_verify,
 };
 use tracing::{info, warn};
 
@@ -1456,6 +1457,12 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
 
     async fn release_postgres_hotspare(&self, db_name: &str) -> Result<(), String> {
         release_postgres_hotspare(&self.build_pg_config()?, db_name)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn drop_postgres_check_database(&self, db_name: &str) -> Result<(), String> {
+        drop_postgres_check_database(&self.build_pg_config()?, db_name)
             .await
             .map_err(|e| e.to_string())
     }

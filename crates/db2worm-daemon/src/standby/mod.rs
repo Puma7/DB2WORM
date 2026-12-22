@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -207,6 +208,7 @@ mod disaster;
 mod executor;
 mod host_health;
 mod planner;
+mod promotion;
 mod state;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -238,6 +240,7 @@ pub use self::planner::{
     standby_task_is_due, validate_mssql_restore_volume_space,
     validate_mssql_restore_volume_space_with_existing,
 };
+pub(crate) use self::promotion::{OUTAGE_GRACE, PromotionRequest, unless_failover_waits};
 pub use self::state::{
     OWNED_RESTORE_TEST_DBS_FILE, RestoreTestOwnershipStore, STANDBY_STATE_FILE, SeedFailure,
     StandbyDbState, StandbyStateStore,
@@ -252,11 +255,14 @@ use self::executor::{
 };
 #[cfg(test)]
 use self::executor::{
-    execute_single_mssql_standby_db, execute_single_postgres_standby_db,
+    begin_mssql_reseed, execute_single_mssql_standby_db, execute_single_postgres_standby_db,
     resolve_mssql_relocate_dirs, step_recovery_for_mode,
 };
 use self::planner::{
-    check_mssql_target_volume_space, check_volume_space_before_download, follow_seeded_chain,
-    has_active_checkdb_failure, newer_backup_expected_by, opt_eq_ignore_ascii_case,
-    seed_retry_not_before,
+    ABSENT_TARGET_REASON, MIRROR_AGAIN_HINT, check_mssql_target_volume_space,
+    check_volume_space_before_download, follow_seeded_chain, has_active_checkdb_failure,
+    newer_backup_expected_by, opt_eq_ignore_ascii_case, seed_retry_not_before,
+};
+use self::promotion::{
+    drop_interrupted_check, is_waiting_elsewhere, unless_failover_waits_elsewhere,
 };

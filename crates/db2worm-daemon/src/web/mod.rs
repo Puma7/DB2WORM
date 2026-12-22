@@ -1331,6 +1331,8 @@ struct RestoreTaskView {
     last_checkdb_badge_class: String,
     last_checkdb_label: String,
     last_error: String,
+    /// Databases behind the failover fence. They are not mirrored until "Mirror again".
+    promoted_databases: Vec<String>,
     can_promote: bool,
     is_mssql: bool,
 }
@@ -2056,6 +2058,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/restore/tasks/run", post(run_restore_task_handler))
         .route("/restore/tasks/verify", post(verify_restore_task_handler))
         .route("/restore/tasks/promote", post(promote_restore_task_handler))
+        .route("/restore/tasks/mirror-again", post(mirror_again_handler))
         .route(
             "/api/restore/tasks/preview",
             post(preview_restore_task_handler),

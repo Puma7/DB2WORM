@@ -4285,6 +4285,7 @@ mod tests {
             pg_write_protected: false,
             newer_backup_expected_by_utc: None,
             seed_failure: None,
+            requires_absent_target: false,
         });
         sb.save(&data_dir).unwrap();
 
@@ -4399,6 +4400,57 @@ mod tests {
         assert_eq!(resume_resp.status(), reqwest::StatusCode::SEE_OTHER);
         let resumed_cfg = DaemonConfig::load(&cfg_path).unwrap();
         assert!(resumed_cfg.restore_tasks[0].enabled);
+
+        // After a failover the page offers the way back. It needs a confirmation and lifts the fence.
+        let mut sb = StandbyStateStore::load(&data_dir);
+        let mut promoted = sb.get(&task_id, "eazybusiness").unwrap().clone();
+        promoted.promoted_at_utc = Some(Utc::now());
+        sb.upsert(promoted);
+        let mirror_again = async |extra: &str| {
+            client
+                .post(format!("{base}/restore/tasks/mirror-again?lang=en"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(format!("csrf_token={csrf}&id={task_id}{extra}"))
+                .send()
+                .await
+                .unwrap()
+        };
+        let none = mirror_again("&confirm_mirror_again=true").await;
+        assert!(none.text().await.unwrap().contains("no promoted database"));
+        sb.save(&data_dir).unwrap();
+        no_redir_client
+            .post(format!("{base}/restore/tasks/toggle"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(!DaemonConfig::load(&cfg_path).unwrap().restore_tasks[0].enabled);
+        let page = client.get(format!("{base}/standby?lang=en")).send().await;
+        let page = page.unwrap().text().await.unwrap();
+        assert!(page.contains("Main server is back: mirror again"));
+        assert!(page.contains("<option value=\"eazybusiness\">"));
+        let unconfirmed = mirror_again("&target_db=eazybusiness").await;
+        assert!(
+            unconfirmed
+                .text()
+                .await
+                .unwrap()
+                .contains("Nothing changed")
+        );
+        assert!(
+            StandbyStateStore::load(&data_dir)
+                .get(&task_id, "eazybusiness")
+                .unwrap()
+                .promoted_at_utc
+                .is_some()
+        );
+        let done = mirror_again("&target_db=eazybusiness&confirm_mirror_again=true").await;
+        assert_eq!(done.status(), reqwest::StatusCode::SEE_OTHER);
+        let released = StandbyStateStore::load(&data_dir);
+        let released = released.get(&task_id, "eazybusiness").unwrap();
+        assert!(released.promoted_at_utc.is_none() && released.requires_absent_target);
+        assert!(DaemonConfig::load(&cfg_path).unwrap().restore_tasks[0].enabled);
 
         // 7) DBMS Connection Edit (`editing_id`) updates existing connection cleanly (#126)
         let edit_conn_resp = client
@@ -7168,6 +7220,7 @@ mod tests {
                 pg_write_protected: false,
                 newer_backup_expected_by_utc: None,
                 seed_failure: None,
+                requires_absent_target: false,
             },
         );
         sb.save(&cfg.data_dir).unwrap();
