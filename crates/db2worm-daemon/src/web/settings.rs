@@ -5533,6 +5533,7 @@ pub(super) fn render_settings_page(
             .audit_threads
             .map(|t| t.to_string())
             .unwrap_or_default(),
+        lzlab_auto_threads: db2worm_archiver::recommended_auto_threads(),
         cfg_lzlab_decode_threads: cfg
             .lzlab
             .decode_threads

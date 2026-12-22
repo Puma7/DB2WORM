@@ -513,6 +513,18 @@ pub async fn run_doctor_with_options(
                             j.name, report.capabilities.version
                         ));
                     }
+                    if (j.compression.lzlab_profile == db2worm_core::LzLabProfile::Plain
+                        && !report.capabilities.supports_plain())
+                        || (j.compression.lzlab_profile == db2worm_core::LzLabProfile::Utf16
+                            && !report.capabilities.supports_utf16())
+                    {
+                        fatal_errors.push(format!(
+                            "job '{}' requests '{}' profile, which needs LZLab 0.9.0+ (found v{})",
+                            j.name,
+                            j.compression.lzlab_profile.as_str(),
+                            report.capabilities.version
+                        ));
+                    }
                 }
                 if let Some(req_audit) = cfg.lzlab.audit_threads
                     && req_audit > report.capabilities.effective_max_audit_threads()
@@ -2843,6 +2855,7 @@ mod tests {
             lzlab_profile: db2worm_core::LzLabProfile::Compact,
             lzlab_codec: db2worm_core::LzLabCodec::Zstd,
             lzlab_zstd_level: db2worm_core::LZLAB_DEFAULT_ZSTD_LEVEL,
+            lzlab_threads: None,
             recovery_parity_k: None,
             manifest: None,
             server_free_bytes: 10 * GIB,

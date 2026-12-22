@@ -1331,6 +1331,7 @@ async fn pending_log_finalizes_cleanly_when_local_files_removed_after_remote_pub
         lzlab_profile: LzLabProfile::Compact,
         lzlab_codec: LzLabCodec::Zstd,
         lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
+        lzlab_threads: None,
         recovery_parity_k: None,
         manifest: Some(manifest),
         server_free_bytes: 100 * 1024 * 1024,
@@ -1579,6 +1580,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             lzlab_profile: LzLabProfile::Compact,
             lzlab_codec: LzLabCodec::Zstd,
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
+            lzlab_threads: None,
             recovery_parity_k: None,
             manifest: None,
             server_free_bytes: 1024,
@@ -3158,6 +3160,7 @@ async fn pending_upload_replay_freezes_worm_lock_at_actual_upload_time() {
         lzlab_profile: db2worm_core::LzLabProfile::Compact,
         lzlab_codec: db2worm_core::LzLabCodec::Zstd,
         lzlab_zstd_level: 2,
+        lzlab_threads: None,
         recovery_parity_k: None,
         manifest: None,
         server_free_bytes: 1_000_000,
@@ -3810,18 +3813,18 @@ fn observed_tailscale_link_state_roundtrips_and_handles_missing_or_corrupt() {
 
     let state = ObservedTailscaleLinkState {
         checked_at_utc: Utc::now(),
-        target_ip: "100.65.162.80".to_string(),
-        target_peer_hostname: Some("DiskstationSKL".to_string()),
-        link_mode_label: "Direct (94.134.156.254:41641)".to_string(),
+        target_ip: "100.64.0.10".to_string(),
+        target_peer_hostname: Some("backup-nas".to_string()),
+        link_mode_label: "Direct (203.0.113.25:41641)".to_string(),
         is_direct: true,
         is_relayed: false,
         derp_region: None,
-        direct_endpoint: Some("94.134.156.254:41641".to_string()),
+        direct_endpoint: Some("203.0.113.25:41641".to_string()),
         require_direct_link: true,
     };
     save_observed_tailscale_link_state(dir.path(), &state);
     let loaded = load_observed_tailscale_link_state(dir.path()).expect("state loaded");
-    assert_eq!(loaded.target_ip, "100.65.162.80");
+    assert_eq!(loaded.target_ip, "100.64.0.10");
     assert!(loaded.is_direct);
     assert!(!loaded.is_relayed);
     assert!(loaded.require_direct_link);
@@ -3830,10 +3833,10 @@ fn observed_tailscale_link_state_roundtrips_and_handles_missing_or_corrupt() {
     let mut matching_cfg = DaemonConfig {
         data_dir: dir.path().to_path_buf(),
         network_profile: NetworkProfile::TailscaleStrict,
-        tailscale_target_ip: Some("100.65.162.80".to_string()),
+        tailscale_target_ip: Some("100.64.0.10".to_string()),
         ..Default::default()
     };
-    matching_cfg.storage.smb_unc = Some(r"\\100.65.162.80\sqlbackup".to_string());
+    matching_cfg.storage.smb_unc = Some(r"\\100.64.0.10\sqlbackup".to_string());
     assert!(load_observed_tailscale_link_state_for_config(&matching_cfg).is_some());
 
     let mut other_ip_cfg = matching_cfg.clone();
@@ -3847,4 +3850,144 @@ fn observed_tailscale_link_state_roundtrips_and_handles_missing_or_corrupt() {
 
     std::fs::write(dir.path().join(TAILSCALE_LINK_STATE_FILE), b"{not-json").unwrap();
     assert!(load_observed_tailscale_link_state(dir.path()).is_none());
+}
+
+/// Reports two streams once the first chunk was written, like the SMB3 backend.
+struct TelemetryBackend {
+    inner: LocalStorageBackend,
+    streams: std::sync::atomic::AtomicU8,
+}
+
+#[async_trait]
+impl StorageBackend for TelemetryBackend {
+    async fn ensure_dir(&self, d: &str) -> Result<(), StorageError> {
+        self.inner.ensure_dir(d).await
+    }
+    async fn list_dir(&self, d: &str) -> Result<Vec<db2worm_storage::RemoteEntry>, StorageError> {
+        self.inner.list_dir(d).await
+    }
+    async fn write_file_from_local(&self, l: &Path, r: &str) -> Result<u64, StorageError> {
+        self.inner.write_file_from_local(l, r).await
+    }
+    async fn write_bytes(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+        self.inner.write_bytes(r, d).await
+    }
+    async fn read_bytes(&self, r: &str) -> Result<Vec<u8>, StorageError> {
+        self.inner.read_bytes(r).await
+    }
+    async fn compute_remote_sha256(&self, r: &str) -> Result<(String, u64), StorageError> {
+        self.inner.compute_remote_sha256(r).await
+    }
+    async fn file_size(&self, r: &str) -> Result<Option<u64>, StorageError> {
+        self.inner.file_size(r).await
+    }
+    async fn rename_no_replace(&self, f: &str, t: &str) -> Result<(), StorageError> {
+        self.inner.rename_no_replace(f, t).await
+    }
+    async fn overwrite_existing(&self, r: &str, d: &[u8]) -> Result<(), StorageError> {
+        self.inner.overwrite_existing(r, d).await
+    }
+    async fn delete_file(&self, r: &str) -> Result<(), StorageError> {
+        self.inner.delete_file(r).await
+    }
+    async fn transport_telemetry(&self) -> Option<db2worm_storage::StorageTransferTelemetry> {
+        let active_streams = self.streams.load(Ordering::SeqCst);
+        Some(db2worm_storage::StorageTransferTelemetry {
+            protocol: "smb3".to_string(),
+            dialect: Some("SMB 3.1.1".to_string()),
+            encryption_cipher: None,
+            large_mtu: Some(true),
+            effective_chunk_bytes: usize::from(active_streams) * 512 * 1024,
+            active_streams,
+            resumes_used: 0,
+        })
+    }
+}
+
+#[tokio::test]
+async fn transport_badge_follows_a_running_upload() {
+    let dir = tempdir().unwrap();
+    let backend = TelemetryBackend {
+        inner: LocalStorageBackend::new(dir.path()).unwrap(),
+        streams: std::sync::atomic::AtomicU8::new(0),
+    };
+    let coord = crate::JobCoordinator::new();
+    let op = OperationId::new();
+    coord.record_job_entry(
+        op,
+        crate::BackgroundJobStatus::new_queued(
+            op,
+            crate::ScheduledAction::FullRegular,
+            None,
+            None,
+            true,
+        ),
+    );
+    let progress = coord.make_progress_handle(op, crate::JobCancelHandle::new());
+    let badge = || {
+        coord
+            .job_status_with_live_stats(&op.to_string())
+            .unwrap()
+            .transport_detail
+            .unwrap()
+    };
+    let upload = async {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        assert_eq!(badge(), "SMB 3.1.1 · negotiating");
+        backend.streams.store(2, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert_eq!(badge(), "SMB 3.1.1 · 1024 KiB × 2 stream(s)");
+        7
+    };
+    assert_eq!(
+        with_live_transport_badge(&backend, Some(&progress), upload).await,
+        7
+    );
+    assert_eq!(
+        with_live_transport_badge(&backend, None, async { 8 }).await,
+        8
+    );
+}
+
+#[tokio::test]
+async fn network_path_follows_the_link_during_an_upload() {
+    let coord = crate::JobCoordinator::new();
+    let op = OperationId::new();
+    coord.record_job_entry(
+        op,
+        crate::BackgroundJobStatus::new_queued(
+            op,
+            crate::ScheduledAction::FullRegular,
+            None,
+            None,
+            true,
+        ),
+    );
+    let progress = coord.make_progress_handle(op, crate::JobCancelHandle::new());
+    progress.set_network_path(Some("DERP Relay (fra)".to_string()), true);
+    let status = || coord.job_status_with_live_stats(&op.to_string()).unwrap();
+    let direct = AtomicBool::new(false);
+    let observe = || async {
+        direct
+            .load(Ordering::SeqCst)
+            .then(|| TailscaleLinkMode::Direct {
+                endpoint: "203.0.113.25:41641".to_string(),
+            })
+    };
+    let upload = async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(status().network_relayed);
+        direct.store(true, Ordering::SeqCst);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(!status().network_relayed);
+        7
+    };
+    let interval = std::time::Duration::from_millis(50);
+    let (out, label) = with_live_network_path(Some(&progress), interval, observe, upload).await;
+    assert_eq!(out, 7);
+    assert_eq!(label.as_deref(), Some("Direct (203.0.113.25:41641)"));
+
+    // Without an observation the caller keeps the path of the check before the job.
+    let (_, label) = with_live_network_path(None, interval, || async { None }, async {}).await;
+    assert_eq!(label, None);
 }

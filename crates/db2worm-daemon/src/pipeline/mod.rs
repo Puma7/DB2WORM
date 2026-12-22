@@ -40,7 +40,7 @@ use db2worm_storage::{
     TransferDirection, TransferProgressCallback, UploadOptions, extract_host_from_endpoint,
     join_rel, normalize_rel_path, upload_backup_atomic_with_progress,
 };
-use db2worm_tailscale::{PreflightReport, TailscaleConfig, run_preflight};
+use db2worm_tailscale::{PreflightReport, TailscaleConfig, TailscaleLinkMode, run_preflight};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -705,3 +705,6 @@ use self::backup::{ConditionalStagingGuard, resolve_pg_wal_job_context};
 #[cfg(test)]
 use self::replay::pending_uploads_dir;
 use self::replay::{make_transfer_progress_callback, pending_record_path, save_pending_record};
+use self::storage::{
+    NETWORK_PATH_INTERVAL, observe_network_path, with_live_network_path, with_live_transport_badge,
+};

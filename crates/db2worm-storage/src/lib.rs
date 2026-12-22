@@ -10,7 +10,7 @@ pub mod smb3;
 
 pub use backend::{
     ArtifactWormStatus, RemoteEntry, StorageBackend, StorageTransferTelemetry, TransferDirection,
-    TransferProgress, TransferProgressCallback, join_rel, normalize_rel_path,
+    TransferPlan, TransferProgress, TransferProgressCallback, join_rel, normalize_rel_path,
 };
 pub use error::StorageError;
 pub use local::LocalStorageBackend;
@@ -2475,6 +2475,7 @@ mod tests {
                     direction: TransferDirection::Upload,
                     bytes_done: src_len,
                     total_bytes: src_len,
+                    plan: None,
                 }
             );
             assert_eq!(
@@ -2483,6 +2484,7 @@ mod tests {
                     direction: TransferDirection::VerifyRead,
                     bytes_done: src_len,
                     total_bytes: src_len,
+                    plan: None,
                 }
             );
             assert_eq!(
@@ -2491,6 +2493,7 @@ mod tests {
                     direction: TransferDirection::Download,
                     bytes_done: src_len,
                     total_bytes: src_len,
+                    plan: None,
                 }
             );
         }
@@ -2566,6 +2569,77 @@ mod tests {
                     |e| e.direction == TransferDirection::VerifyRead && e.bytes_done == src_len
                 )
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_events_carry_the_position_inside_the_backup() {
+        let dir = tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path().join("nas")).unwrap();
+        let archive = dir.path().join("orders.7z");
+        let sidecar = dir.path().join("orders.7z.lzf");
+        std::fs::write(&archive, vec![7u8; 5000]).unwrap();
+        std::fs::write(&sidecar, vec![9u8; 300]).unwrap();
+        let mut manifest = sample_manifest(&archive, "orders.7z");
+        manifest.schema_version = db2worm_core::MANIFEST_SCHEMA_VERSION_V2;
+        manifest.archive_codec = Some(db2worm_core::ArchiveCodec::SevenZip);
+        manifest.recovery_sidecar = Some(db2worm_core::RecoverySidecarMetadata {
+            file_name: "orders.7z.lzf".to_string(),
+            size_bytes: 300,
+            sha256: sha256_file(&sidecar).unwrap().0,
+            format: db2worm_core::RecoverySidecarFormat::Lzrf01,
+            parity_k: 32,
+            tool_version: "0.9.0".to_string(),
+            tool_sha256: None,
+            status: db2worm_core::RecoveryProtectionStatus::Verified,
+        });
+
+        for read_back in [true, false] {
+            let events: Arc<std::sync::Mutex<Vec<TransferProgress>>> = Arc::default();
+            let sink = Arc::clone(&events);
+            upload_backup_atomic_with_progress(
+                &backend,
+                if read_back { "slow" } else { "fast" },
+                &archive,
+                &manifest,
+                &UploadOptions {
+                    local_recovery_sidecar_path: Some(sidecar.clone()),
+                    verify_remote_archive_sha256: read_back,
+                    ..Default::default()
+                },
+                Some(Arc::new(move |ev| sink.lock().unwrap().push(ev))),
+            )
+            .await
+            .unwrap();
+
+            let finished: Vec<_> = events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|ev| ev.bytes_done == ev.total_bytes)
+                .map(|ev| (ev.direction, ev.total_bytes, ev.plan.unwrap()))
+                .collect();
+            let first = TransferPlan {
+                file_index: 1,
+                file_count: 2,
+                bytes_before: 0,
+                bytes_all: 5300,
+                read_back,
+            };
+            let second = TransferPlan {
+                file_index: 2,
+                bytes_before: 5000,
+                ..first
+            };
+            let mut expected = vec![(TransferDirection::Upload, 5000, first)];
+            if read_back {
+                expected.push((TransferDirection::VerifyRead, 5000, first));
+            }
+            expected.push((TransferDirection::Upload, 300, second));
+            if read_back {
+                expected.push((TransferDirection::VerifyRead, 300, second));
+            }
+            assert_eq!(finished, expected);
         }
     }
 }

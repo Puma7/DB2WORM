@@ -37,8 +37,26 @@ pub struct StorageTransferTelemetry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TransferProgress {
     pub direction: TransferDirection,
+    /// Bytes of the current file.
     pub bytes_done: u64,
+    /// Size of the current file.
     pub total_bytes: u64,
+    /// Position of the file inside a backup upload; `None` for single transfers.
+    pub plan: Option<TransferPlan>,
+}
+
+/// Where the current file stands in a backup upload (archive, then optional repair data).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferPlan {
+    /// 1-based number of the current file.
+    pub file_index: u8,
+    pub file_count: u8,
+    /// Size of the files before the current one.
+    pub bytes_before: u64,
+    /// Size of all files together.
+    pub bytes_all: u64,
+    /// The file is read back completely after its upload to compare the SHA-256.
+    pub read_back: bool,
 }
 
 /// Thread-safe callback receiving live storage transfer progress snapshots.
@@ -152,6 +170,7 @@ pub trait StorageBackend: Send + Sync {
                 direction: TransferDirection::Upload,
                 bytes_done: written,
                 total_bytes: written,
+                plan: None,
             });
         }
         Ok(written)
@@ -236,6 +255,7 @@ pub trait StorageBackend: Send + Sync {
                 direction: TransferDirection::Download,
                 bytes_done: written,
                 total_bytes: written,
+                plan: None,
             });
         }
         Ok(written)
@@ -262,6 +282,7 @@ pub trait StorageBackend: Send + Sync {
                 direction: TransferDirection::VerifyRead,
                 bytes_done: len,
                 total_bytes: len,
+                plan: None,
             });
         }
         Ok((sha, len))

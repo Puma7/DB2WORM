@@ -388,19 +388,19 @@ pub(super) async fn benchmark_choose_handler(
             None => {
                 return Json(serde_json::json!({
                     "ok": false,
-                    "error": format!("Unsupported LZLab profile '{raw}' (expected compact, lean, ratio, adaptive, or hybrid)")
+                    "error": format!("Unsupported LZLab profile '{raw}' (expected compact, lean, ratio, adaptive, hybrid, plain, or utf16)")
                 }))
                 .into_response();
             }
         },
     };
     if format == ArchiveFormat::LzLab
-        && lzlab_profile == Some(LzLabProfile::Ratio)
-        && eff_lzlab_codec != LzLabCodec::Zstd
+        && let Some(conflict) =
+            lzlab_profile.and_then(|profile| profile.codec_conflict(eff_lzlab_codec))
     {
         return Json(serde_json::json!({
             "ok": false,
-            "error": "LZLab 'ratio' profile accepts only numeric Zstandard levels (1..=19)"
+            "error": conflict
         }))
         .into_response();
     }

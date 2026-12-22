@@ -2585,11 +2585,11 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
     let mut cfg = DaemonConfig {
         data_dir: data_dir.clone(),
         network_profile: NetworkProfile::TailscaleStrict,
-        tailscale_target_ip: Some("100.65.162.80".to_string()),
+        tailscale_target_ip: Some("100.64.0.10".to_string()),
         ..Default::default()
     };
     cfg.storage.vendor_profile = NasVendorProfile::SynologyWriteOnce;
-    cfg.storage.smb_unc = Some(r"\\100.65.162.80\sqlbackup".to_string());
+    cfg.storage.smb_unc = Some(r"\\100.64.0.10\sqlbackup".to_string());
     cfg.storage.smb_username = Some("sqlbackup".to_string());
     cfg.storage.smb_parallel_streams = 4;
     cfg.storage.smb_adaptive_large_mtu = true;
@@ -2605,8 +2605,8 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         &data_dir,
         &crate::pipeline::ObservedTailscaleLinkState {
             checked_at_utc: Utc::now(),
-            target_ip: "100.65.162.80".to_string(),
-            target_peer_hostname: Some("DiskstationSKL".to_string()),
+            target_ip: "100.64.0.10".to_string(),
+            target_peer_hostname: Some("backup-nas".to_string()),
             link_mode_label: "DERP Relay (fra)".to_string(),
             is_direct: false,
             is_relayed: true,
@@ -2778,7 +2778,7 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
             ("full_minute_utc", "5"),
             ("log_interval_minutes", "10"),
             ("network_profile", "tailscale_strict"),
-            ("tailscale_target_ip", "100.65.162.80"),
+            ("tailscale_target_ip", "100.64.0.10"),
             ("tailscale_require_direct_present", "1"),
             ("tailscale_require_direct", "true"),
         ])
@@ -2809,13 +2809,13 @@ async fn tailscale_direct_guard_banners_diagnose_and_one_click_upload_apply_work
         &data_dir,
         &crate::pipeline::ObservedTailscaleLinkState {
             checked_at_utc: Utc::now(),
-            target_ip: "100.65.162.80".to_string(),
-            target_peer_hostname: Some("DiskstationSKL".to_string()),
-            link_mode_label: "Direct (94.134.156.254:41641)".to_string(),
+            target_ip: "100.64.0.10".to_string(),
+            target_peer_hostname: Some("backup-nas".to_string()),
+            link_mode_label: "Direct (203.0.113.25:41641)".to_string(),
             is_direct: true,
             is_relayed: false,
             derp_region: None,
-            direct_endpoint: Some("94.134.156.254:41641".to_string()),
+            direct_endpoint: Some("203.0.113.25:41641".to_string()),
             require_direct_link: true,
         },
     );

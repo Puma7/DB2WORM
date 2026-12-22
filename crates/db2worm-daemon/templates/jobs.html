@@ -550,13 +550,15 @@
         <div class="field {% if editing.archive_format != "lz_lab" %}hidden{% endif %}" id="field-lzlab-profile">
           <label class="field-label" for="lzlab_profile">
             {% if is_de %}LZLab Profil{% else %}LZLab Profile{% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Compact = empfohlener Standard; Lean = ca. 14 % weniger Spitzen-RAM beim Packen; Adaptive = Zstd 2 mit erweitertem HashLog für große SQL-Daten; Hybrid = wählt pro Block adaptiv Zstd 2 oder LZ4 (nur Zstd Level 2); Ratio = kleinste Größe (nur Zstd 1–19).{% else %}Compact = recommended balanced default; Lean = ~14% lower peak RAM while packing; Adaptive = Zstd 2 with extra HashLog(17) for structured SQL cores; Hybrid = per-block Zstd 2 + LZ4 adaptive mode (Zstd level 2 only); Ratio = smallest archive size (Zstd 1–19 only).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Compact = empfohlener Standard; Lean = ca. 14 % weniger Spitzen-RAM beim Packen; Adaptive = Zstd 2 mit erweitertem HashLog für große SQL-Daten; Hybrid = wählt pro Block adaptiv Zstd 2 oder LZ4 (nur Zstd Level 2); Ratio = kleinste Größe (nur Zstd 1–19); Plain und UTF-16 waren bei einem SQL-Server-Test rund 5 % kleiner als Compact. Plain- und UTF-16-Backups lassen sich nur mit dieser oder einer neueren DB2WORM-Version wiederherstellen: zuerst den Hotspare-Server aktualisieren.{% else %}Compact = recommended balanced default; Lean = ~14% lower peak RAM while packing; Adaptive = Zstd 2 with extra HashLog(17) for structured SQL cores; Hybrid = per-block Zstd 2 + LZ4 adaptive mode (Zstd level 2 only); Ratio = smallest archive size (Zstd 1–19 only); Plain and UTF-16 were about 5% smaller than Compact in one SQL Server test. UTF-16 and Plain backups can only be restored with this or a newer DB2WORM version: update the hotspare server first.{% endif %}">?</span>
           </label>
           <select id="lzlab_profile" name="lzlab_profile" onchange="syncCompressionFormatUi()">
             <option value="compact"{% if editing.lzlab_profile == "compact" %} selected{% endif %}>Compact ({% if is_de %}Empfohlen · Ausgewogen{% else %}Recommended · Balanced{% endif %})</option>
             <option value="lean"{% if editing.lzlab_profile == "lean" %} selected{% endif %}>Lean (~14% {% if is_de %}weniger RAM{% else %}less RAM{% endif %})</option>
             <option value="adaptive"{% if editing.lzlab_profile == "adaptive" %} selected{% endif %}>Adaptive (SQL HashLog17)</option>
             <option value="hybrid"{% if editing.lzlab_profile == "hybrid" %} selected{% endif %}>Hybrid (Zstd 2 + LZ4)</option>
+            <option value="plain"{% if editing.lzlab_profile == "plain" %} selected{% endif %}>Plain ({% if is_de %}oft kleiner{% else %}often smaller{% endif %})</option>
+            <option value="utf16"{% if editing.lzlab_profile == "utf16" %} selected{% endif %}>UTF-16 ({% if is_de %}Empfohlen für SQL Server · nur Zstd{% else %}Recommended for SQL Server · Zstd only{% endif %})</option>
             <option value="ratio"{% if editing.lzlab_profile == "ratio" %} selected{% endif %}>Ratio ({% if is_de %}Kleinste Archivgröße · nur Zstd{% else %}Smallest size · Zstd only{% endif %})</option>
           </select>
         </div>
@@ -782,7 +784,7 @@
     <label class="check-row" style="margin:0;">
       <input type="checkbox" id="bench_include_lzlab" checked />
       <span>
-        {% if is_de %}LZLab-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean / Adaptive / Hybrid){% else %}Include LZLab profiles (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean / Adaptive / Hybrid){% endif %}
+        {% if is_de %}LZLab-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean / Adaptive / Hybrid / Plain / UTF-16){% else %}Include LZLab profiles (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean / Adaptive / Hybrid / Plain / UTF-16){% endif %}
       </span>
     </label>
     <button type="button" class="btn btn-sm" id="btn-run-bench" onclick="runCompressionBenchmark()">
@@ -1037,8 +1039,10 @@
       const nonZstd = codecVal !== 'zstd';
       Array.from(profSel.options).forEach(function (o) {
         if (o.value === 'ratio' || o.value === 'hybrid') o.disabled = nonZstd;
+        if (o.value === 'utf16') o.disabled = codecVal === 'lz4';
       });
       if (nonZstd && (profSel.value === 'ratio' || profSel.value === 'hybrid')) profSel.value = 'compact';
+      if (codecVal === 'lz4' && profSel.value === 'utf16') profSel.value = 'compact';
     }
     const isHybrid = isLzLab && profSel && profSel.value === 'hybrid';
     if (zstdLvlEl) {
@@ -1885,6 +1889,7 @@
         if (!tr.stalled && tr.eta_secs !== undefined && tr.eta_secs !== null) {
           txt += ' · ETA ' + formatDurationSecs(tr.eta_secs);
         }
+        if (typeof window.db2wormFormatTransferPlan === 'function') txt += window.db2wormFormatTransferPlan(tr);
         const spanTxt = document.createElement('span');
         spanTxt.textContent = txt;
         metaRow.appendChild(spanTxt);

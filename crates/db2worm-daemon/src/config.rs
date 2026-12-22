@@ -182,7 +182,7 @@ pub struct StorageTargetConfig {
     /// deadlock-free warmup probe (falls back to `64 KiB` on low-credit NAS servers).
     #[serde(default = "default_true")]
     pub smb_adaptive_large_mtu: bool,
-    /// Number of parallel SMB3 TCP streams (`1..=4`, default `2`) used for uploads `>= 8 MiB`.
+    /// Number of parallel SMB3 TCP streams (`1..=4`, default `2`) used for transfers `>= 8 MiB`.
     #[serde(default = "default_smb_parallel_streams")]
     pub smb_parallel_streams: u8,
     #[serde(default)]
@@ -362,7 +362,7 @@ pub struct LzLabDaemonConfig {
     pub expected_sha256: Option<String>,
     /// Optional `--max-memory <MiB>` preflight RAM ceiling passed to `lzlab` (protects RAM-tight DB hosts).
     pub max_memory_mib: Option<u64>,
-    /// Optional `--audit-threads <1..=6>` concurrency cap for LZLab verification passes (`1..=2` on `0.7.2`–`0.7.3`, `1..=6` since `0.7.4`).
+    /// Unset picks a count from the CPU cores. Optional `--audit-threads <1..=6>` concurrency cap for LZLab verification passes (`1..=2` on `0.7.2`–`0.7.3`, `1..=6` since `0.7.4`).
     pub audit_threads: Option<u8>,
     /// Optional `--decode-threads <1..=8>` parallel decode worker cap for `unpack-verified` (`0.7.5+`).
     pub decode_threads: Option<u8>,
@@ -450,9 +450,7 @@ fn resolve_lzlab_archiver_with_discovery(
     };
     let mut lcfg = db2worm_archiver::LzLabConfig::new(path);
     lcfg.low_priority = low_priority;
-    if let Some(t) = threads_override {
-        lcfg.max_threads = Some(t);
-    }
+    lcfg.max_threads = threads_override;
     if let Some(pin) = lz
         .expected_sha256
         .as_deref()
@@ -489,6 +487,8 @@ pub async fn ensure_lzlab_self_tested(
     let cache_path = data_dir.join(LZLAB_SELFTEST_CACHE_FILE);
     if cache_path.is_file()
         && let Ok(raw) = std::fs::read_to_string(&cache_path)
+        // Receipts from before 1.0.0-rc.27 lack this capability, so the program is asked once more.
+        && raw.contains("\"utf16\"")
         && let Ok(cached) = serde_json::from_str::<db2worm_archiver::LzLabSelfTestReport>(&raw)
         && cached.binary_sha256.eq_ignore_ascii_case(&actual_sha)
         && cached.capabilities.validate_contract().is_ok()
@@ -1835,6 +1835,9 @@ trust_server_certificate = true\n"
             .unwrap()
             .unwrap();
         assert_eq!(arch.config().max_threads, Some(3));
+        // Without explicit values the archiver picks the counts itself.
+        assert_eq!(resolved_restore.config().max_threads, None);
+        assert_eq!(resolved_restore.config().audit_threads, None);
         assert_eq!(arch.config().max_memory_mib, Some(512));
         assert_eq!(arch.config().audit_threads, Some(2));
         assert_eq!(arch.config().decode_threads, Some(4));
@@ -1851,6 +1854,21 @@ trust_server_certificate = true\n"
             .await
             .unwrap();
         assert_eq!(second.binary_sha256, bin_sha);
+
+        // A receipt from an older DB2WORM does not know every capability and is replaced.
+        let cache = dir.path().join(LZLAB_SELFTEST_CACHE_FILE);
+        let old = std::fs::read_to_string(&cache)
+            .unwrap()
+            .replace("\"utf16\"", "\"unknown\"");
+        std::fs::write(&cache, old).unwrap();
+        ensure_lzlab_self_tested(dir.path(), &resolved_restore)
+            .await
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&cache)
+                .unwrap()
+                .contains("\"utf16\"")
+        );
 
         // Stale cache SHA-256 must invalidate and re-run self-test
         let mut stale = first;

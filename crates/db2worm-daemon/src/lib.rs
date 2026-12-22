@@ -204,6 +204,15 @@ const TRANSFER_RATE_WINDOW_SECS: i64 = 15;
 pub struct TransferProgressSnapshot {
     /// `"upload"` or `"verify_read"`.
     pub direction: String,
+    /// 1-based number of the current file of a backup upload (archive, then repair data).
+    /// `bytes_done` and `total_bytes` count all `file_count` files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_index: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_count: Option<u8>,
+    /// Size of the current file when it will be read back completely after its upload.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_back_bytes: Option<u64>,
     pub bytes_done: u64,
     pub total_bytes: u64,
     pub percent: f64,
@@ -225,6 +234,9 @@ pub struct TransferProgressSnapshot {
     pub network_path: Option<String>,
     /// True when Tailscale traffic is routed through a DERP relay.
     pub network_relayed: bool,
+    /// The current file is transferred, even if more files of the backup follow.
+    #[serde(skip)]
+    file_done: bool,
     /// Internal rolling `(timestamp, bytes)` samples; never serialized.
     #[serde(skip)]
     samples: VecDeque<(DateTime<Utc>, u64)>,
@@ -251,6 +263,9 @@ impl TransferProgressSnapshot {
         };
         Self {
             direction: direction.to_string(),
+            file_index: None,
+            file_count: None,
+            read_back_bytes: None,
             bytes_done,
             total_bytes: eff_total,
             percent,
@@ -262,6 +277,7 @@ impl TransferProgressSnapshot {
             stall_secs: 0,
             network_path,
             network_relayed,
+            file_done: false,
             samples,
             started_at_utc: now,
         }
@@ -313,7 +329,8 @@ impl TransferProgressSnapshot {
         let elapsed = (now - self.last_progress_utc).num_seconds().max(0) as u64;
         self.stall_secs = elapsed;
         let incomplete = self.total_bytes == 0 || self.bytes_done < self.total_bytes;
-        self.stalled = is_active && incomplete && elapsed >= TRANSFER_STALL_THRESHOLD_SECS;
+        self.stalled =
+            is_active && incomplete && !self.file_done && elapsed >= TRANSFER_STALL_THRESHOLD_SECS;
         if self.stalled {
             self.eta_secs = None;
         }
@@ -780,6 +797,31 @@ impl JobProgressHandle {
         if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
             entry.transport_detail = detail;
             entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    /// Records a storage progress event. Within a backup upload the bytes count over all its files.
+    pub fn record_transfer(&self, event: db2worm_storage::TransferProgress) {
+        let Some(plan) = event.plan else {
+            self.update_transfer_progress(event.direction, event.bytes_done, event.total_bytes);
+            return;
+        };
+        self.update_transfer_progress(
+            event.direction,
+            plan.bytes_before.saturating_add(event.bytes_done),
+            plan.bytes_all,
+        );
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(tr) = g
+            .get_mut(&self.op_id.to_string())
+            .and_then(|entry| entry.transfer.as_mut())
+        {
+            tr.file_done = event.bytes_done >= event.total_bytes;
+            tr.file_index = Some(plan.file_index);
+            tr.file_count = Some(plan.file_count);
+            tr.read_back_bytes = (plan.read_back
+                && event.direction == db2worm_storage::TransferDirection::Upload)
+                .then_some(event.total_bytes);
         }
     }
 
@@ -3260,5 +3302,70 @@ mod watermark_tests {
         progress.clear_transfer_progress();
         let st3 = coord.job_status_with_live_stats(&op.to_string()).unwrap();
         assert!(st3.transfer.is_none());
+    }
+
+    #[test]
+    fn a_backup_upload_counts_all_files_and_names_the_read_back() {
+        use db2worm_storage::{TransferDirection, TransferPlan, TransferProgress};
+        let coord = JobCoordinator::new();
+        let op = OperationId::new();
+        coord.record_job_entry(
+            op,
+            BackgroundJobStatus::new_queued(op, ScheduledAction::FullRegular, None, None, true),
+        );
+        let progress = coord.make_progress_handle(op, JobCancelHandle::new());
+        let transfer = || {
+            coord
+                .job_status_with_live_stats(&op.to_string())
+                .unwrap()
+                .transfer
+                .unwrap()
+        };
+        let first = TransferPlan {
+            file_index: 1,
+            file_count: 2,
+            bytes_before: 0,
+            bytes_all: 1000,
+            read_back: true,
+        };
+        let event = |direction, bytes_done, total_bytes, plan| TransferProgress {
+            direction,
+            bytes_done,
+            total_bytes,
+            plan,
+        };
+
+        progress.record_transfer(event(TransferDirection::Upload, 450, 900, Some(first)));
+        let tr = transfer();
+        assert_eq!((tr.bytes_done, tr.total_bytes), (450, 1000));
+        assert_eq!((tr.file_index, tr.file_count), (Some(1), Some(2)));
+        assert_eq!(tr.read_back_bytes, Some(900));
+        assert!(!tr.file_done);
+
+        // A NAS that takes long to finish a completely sent file is not a stalled transfer.
+        progress.record_transfer(event(TransferDirection::Upload, 900, 900, Some(first)));
+        let mut tr = transfer();
+        tr.refresh_stall(Utc::now() + chrono::Duration::seconds(600), true);
+        assert!(!tr.stalled);
+
+        progress.record_transfer(event(TransferDirection::VerifyRead, 900, 900, Some(first)));
+        assert_eq!(transfer().read_back_bytes, None);
+
+        let second = TransferPlan {
+            file_index: 2,
+            bytes_before: 900,
+            ..first
+        };
+        progress.record_transfer(event(TransferDirection::Upload, 50, 100, Some(second)));
+        let tr = transfer();
+        assert_eq!((tr.bytes_done, tr.total_bytes), (950, 1000));
+        assert_eq!(tr.file_index, Some(2));
+        assert_eq!(tr.read_back_bytes, Some(100));
+
+        // Transfers outside a backup upload have no position.
+        progress.record_transfer(event(TransferDirection::Download, 5, 10, None));
+        let tr = transfer();
+        assert_eq!((tr.bytes_done, tr.total_bytes), (5, 10));
+        assert_eq!((tr.file_index, tr.read_back_bytes), (None, None));
     }
 }
