@@ -3345,3 +3345,66 @@ fn a_chosen_time_zone_is_checked_and_starts_new_servers_in_local_time() {
     cfg.server.timezone = "Pacific/Auckland".to_string();
     assert_eq!(time_zone_options(&cfg)[0], "Pacific/Auckland");
 }
+
+#[test]
+fn a_page_from_before_the_cutover_does_not_end_production() {
+    use ModeChoice::*;
+    const T: OperatingMode = OperatingMode::Test;
+    const P: OperatingMode = OperatingMode::Production;
+    for (current, shown, sent, confirmed, expected) in [
+        (P, Some("test"), "test", false, Keep),
+        (P, Some("test"), "test", true, Keep),
+        (P, None, "test", true, Keep),
+        (P, Some("production"), "production", false, Keep),
+        (P, Some("production"), "test", false, UnconfirmedLeave),
+        (P, Some("production"), "test", true, LeaveProduction),
+        (T, Some("test"), "test", false, Keep),
+        (T, Some("production"), "production", false, Keep),
+        (T, Some("test"), "production", false, EnterProduction),
+        (T, None, "production", false, EnterProduction),
+    ] {
+        assert_eq!(
+            choose_mode(current, shown, sent, confirmed),
+            expected,
+            "{current:?} {shown:?} {sent} {confirmed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn saving_the_settings_leaves_production_only_when_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let save = |shown: Option<&'static str>, confirm: bool| {
+        let state = Arc::clone(&state);
+        async move {
+            let mut form = serde_json::json!({
+                "csrf_token": state.csrf_token, "locale": "en", "theme": "light",
+                "mode": "test", "quota_gb": "4096", "retention_days": "35",
+                "worm_lock_days": "30", "full_hour_utc": "1", "full_minute_utc": "5",
+                "log_interval_minutes": "10", "subdir": "DB2WORM",
+                "local_path": state.config_snapshot().storage.local_path,
+                "storage_type": "local", "mode_shown": shown,
+            });
+            if confirm {
+                form["confirm_leave_production"] = "true".into();
+            }
+            let resp = save_settings_handler(
+                State(Arc::clone(&state)),
+                csrf_headers(&state),
+                Query(UiParams::default()),
+                Form(serde_json::from_value(form).unwrap()),
+            )
+            .await;
+            let body = body_text(resp).await;
+            (state.config_snapshot().mode, body)
+        }
+    };
+    let (mode, body) = save(Some("test"), false).await;
+    assert_eq!(mode, OperatingMode::Production);
+    assert!(!body.contains("Not saved"), "the other settings are saved");
+    let (mode, body) = save(Some("production"), false).await;
+    assert_eq!(mode, OperatingMode::Production);
+    assert!(body.contains("In test mode DB2WORM no longer makes DIFF and LOG backups"));
+    assert_eq!(save(Some("production"), true).await.0, OperatingMode::Test);
+}

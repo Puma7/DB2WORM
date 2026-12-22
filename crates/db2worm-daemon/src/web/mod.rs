@@ -929,6 +929,9 @@ pub struct SettingsForm {
     pub locale: String,
     pub theme: String,
     pub mode: String,
+    /// Mode that the page showed when it was loaded.
+    pub mode_shown: Option<String>,
+    pub confirm_leave_production: Option<String>,
     pub quota_gb: String,
     pub retention_days: String,
     pub worm_lock_days: String,

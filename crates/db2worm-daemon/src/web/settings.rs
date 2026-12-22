@@ -26,6 +26,53 @@ pub(super) async fn settings_handler(
     render_settings_page_async(cfg, Arc::clone(&state), locale, theme, flash_msg, flash_err).await
 }
 
+/// What the mode field of a submitted page means for the current mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModeChoice {
+    Keep,
+    EnterProduction,
+    LeaveProduction,
+    /// The page left out the confirmation that the DIFF and LOG backups stop.
+    UnconfirmedLeave,
+}
+
+/// Compares the submitted mode with the one that the page showed when it was loaded. A page from
+/// before the cutover still says "test", which must not silently end production.
+pub(super) fn choose_mode(
+    current: OperatingMode,
+    shown: Option<&str>,
+    sent: &str,
+    is_confirmed: bool,
+) -> ModeChoice {
+    let parse = |raw: &str| {
+        if raw.trim().eq_ignore_ascii_case("production") {
+            OperatingMode::Production
+        } else {
+            OperatingMode::Test
+        }
+    };
+    let shown = shown.map(str::trim).filter(|s| !s.is_empty()).map(parse);
+    let sent = parse(sent);
+    if sent == current || shown == Some(sent) {
+        return ModeChoice::Keep;
+    }
+    match (current, shown) {
+        (OperatingMode::Test, _) => ModeChoice::EnterProduction,
+        // Without the mode of the page nobody knows whether this was a decision.
+        (OperatingMode::Production, None) => ModeChoice::Keep,
+        (OperatingMode::Production, Some(_)) if is_confirmed => ModeChoice::LeaveProduction,
+        (OperatingMode::Production, Some(_)) => ModeChoice::UnconfirmedLeave,
+    }
+}
+
+pub(super) fn leave_production_message(locale: Locale, op_id: OperationId) -> String {
+    say!(
+        locale,
+        "Nicht gespeichert: Im Testbetrieb macht DB2WORM keine Zwischenstände und Protokolle mehr. Bitte bestätige den Wechsel mit dem Häkchen unter dem Betriebsmodus (op={op_id}).",
+        "Not saved: In test mode DB2WORM no longer makes DIFF and LOG backups. Please confirm the switch with the checkbox below the operating mode (op={op_id})."
+    )
+}
+
 pub(super) async fn save_settings_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -45,14 +92,26 @@ pub(super) async fn save_settings_handler(
     if let Some(ch) = form.update_channel.as_deref() {
         candidate.updates.channel = UpdateChannel::parse_or_default(ch);
     }
-    candidate.mode = if form.mode.eq_ignore_ascii_case("production") {
-        OperatingMode::Production
-    } else {
-        OperatingMode::Test
-    };
+    let mode_choice = choose_mode(
+        current.mode,
+        form.mode_shown.as_deref(),
+        &form.mode,
+        form.confirm_leave_production.is_some(),
+    );
+    if let ModeChoice::Keep = mode_choice {
+        candidate.mode = current.mode;
+    }
+    if let ModeChoice::LeaveProduction = mode_choice {
+        candidate.mode = OperatingMode::Test;
+    }
+    if let ModeChoice::UnconfirmedLeave = mode_choice {
+        let msg = leave_production_message(ui_locale, op_id);
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
+    }
 
     // Never allow bypassing the guided 3-step cutover from Test directly to Production (#7)!
-    if current.mode == OperatingMode::Test && candidate.mode == OperatingMode::Production {
+    if let ModeChoice::EnterProduction = mode_choice {
         let msg = say!(
             ui_locale,
             "Nicht gespeichert: Der Wechsel vom Test- in den Produktivbetrieb läuft über „Vom Testbetrieb zum Produktivbetrieb“ unter Datenbanken. Dort prüft DB2WORM zuerst eine Vollsicherung und das erste Protokoll (op={op_id}).",
