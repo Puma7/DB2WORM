@@ -2839,6 +2839,7 @@ fn seed_restore_test(
             checkdb_passed: passed,
             passed,
             summary,
+            source_id: None,
         })
         .map_err(|e| format!("record restore test: {e}"))?;
     Ok(())

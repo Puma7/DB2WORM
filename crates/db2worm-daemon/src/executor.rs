@@ -1004,6 +1004,7 @@ pub async fn execute_scheduled_action_with_job_options(
         None
     };
 
+    let mut missed_copies = Vec::new();
     for (db_idx, db) in applicable_dbs.iter().enumerate() {
         if job_opts
             .progress
@@ -1154,7 +1155,6 @@ pub async fn execute_scheduled_action_with_job_options(
                 // pending regular FULL hits `CircuitBreakerTripped`, record an alert/audit error for
                 // the pending FULL while STILL proceeding with the scheduled LOG backup so SQL Server's
                 // `.ldf` transaction log can truncate and never fills the production disk!
-                let mut missed_copies = Vec::new();
                 if is_storage_offline {
                     // Pending backups stay queued until the storage is back.
                 } else if kind == BackupKind::Log {
@@ -1171,9 +1171,9 @@ pub async fn execute_scheduled_action_with_job_options(
                         job_opts.progress.as_ref(),
                         job_opts.override_stuck_part_breaker,
                         PendingReplayKindFilter::LogOnly,
+                        &mut missed_copies,
                     )
                     .await
-                    .map(|replay| missed_copies.extend(replay.local_copy_errors))
                     {
                         let code = pipeline_error_code(&err);
                         error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending LOG upload segment");
@@ -1204,9 +1204,9 @@ pub async fn execute_scheduled_action_with_job_options(
                             job_opts.progress.as_ref(),
                             job_opts.override_stuck_part_breaker,
                             PendingReplayKindFilter::NonLogOnly,
+                            &mut missed_copies,
                         )
                         .await
-                        .map(|replay| missed_copies.extend(replay.local_copy_errors))
                     {
                         let code = pipeline_error_code(&err);
                         if matches!(
@@ -1263,9 +1263,9 @@ pub async fn execute_scheduled_action_with_job_options(
                     Some(&disk_guard),
                     job_opts.progress.as_ref(),
                     job_opts.override_stuck_part_breaker,
+                    &mut missed_copies,
                 )
                 .await
-                .map(|replay| missed_copies.extend(replay.local_copy_errors))
                 {
                     let code = pipeline_error_code(&err);
                     error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending upload segment");
@@ -1288,14 +1288,6 @@ pub async fn execute_scheduled_action_with_job_options(
                         problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
                         continue;
                     }
-                }
-                // A later copy that works would hide that this one is missing.
-                if let Some(detail) = missed_copies.into_iter().next() {
-                    failed_dbs.push((
-                        format!("{}:local_copy", db.name),
-                        format!("A backup that waited for its upload is stored now, but its second copy failed: {detail}. {COPY_GAP}"),
-                    ));
-                    problem_keys.push(ProblemKey::new(&db.name, "local_copy", "E_LOCAL_COPY"));
                 }
 
                 // One regular FULL waiting for its upload is enough: further ones during the same
@@ -1519,6 +1511,18 @@ pub async fn execute_scheduled_action_with_job_options(
     if let Some(ref p) = job_opts.progress {
         p.set_protected_phase(None);
         p.set_current_db(None, succeeded_dbs.len(), total_dbs);
+    }
+    // Reported even if the new backups got their copies: those would hide the gap.
+    for (name, detail) in missed_copies {
+        let scope = format!("{name}:local_copy");
+        if failed_dbs.iter().any(|(who, _)| *who == scope) {
+            continue;
+        }
+        failed_dbs.push((
+            scope,
+            format!("A backup that waited for its upload is stored now, but its second copy failed: {detail}. {COPY_GAP}"),
+        ));
+        problem_keys.push(ProblemKey::new(&name, "local_copy", "E_LOCAL_COPY"));
     }
     if cancelled_by_operator {
         preflight_warnings.push("Cancelled by operator".to_string());

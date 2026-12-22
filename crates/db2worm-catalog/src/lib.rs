@@ -17,7 +17,7 @@ pub use retention::{
 pub use store::{
     AuditEventQuery, AuditSortField, BackupWindowAggregate, CatalogBackupRow, CatalogStore,
     CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE,
-    MAX_MANIFEST_BYTES, RestoreTestRecord, SortDirection, audit_outcome_as_str,
+    MAX_MANIFEST_BYTES, PassedRestoreTest, RestoreTestRecord, SortDirection, audit_outcome_as_str,
     parse_audit_outcome_filter,
 };
 
@@ -1559,10 +1559,10 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
         // Reopening an already-v5 catalog hits the fast read-only schema check.
         let store_reopen = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store_reopen.schema_version().unwrap(), 5);
+        assert_eq!(store_reopen.schema_version().unwrap(), 6);
         drop(store_reopen);
 
         let imported = store
@@ -1655,6 +1655,7 @@ mod tests {
                 checkdb_passed: true,
                 passed: true,
                 summary: "CHECKDB OK, Top-20 row counts matched".to_string(),
+                source_id: None,
             })
             .unwrap();
         assert_eq!(store.list_restore_tests(10).unwrap().len(), 1);
@@ -1832,7 +1833,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 5);
+                    assert_eq!(store.schema_version().unwrap(), 6);
                 }));
             }
             for h in handles {
@@ -2053,6 +2054,7 @@ mod tests {
             checkdb_passed: true,
             passed: true,
             summary: "old test".to_string(),
+            source_id: None,
         };
         store.record_restore_test(&old_rt).unwrap();
         assert_eq!(store.list_restore_tests(10).unwrap().len(), 1);
@@ -3236,7 +3238,20 @@ mod tests {
                      PRIMARY KEY (backup_id, target_id)
                  );
                  CREATE INDEX idx_backups_lifecycle_time_size
-                     ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes);",
+                     ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes);
+                 CREATE TABLE restore_tests (
+                     operation_id TEXT PRIMARY KEY,
+                     database_name TEXT NOT NULL,
+                     tested_at_utc TEXT NOT NULL,
+                     target_point_in_time_utc TEXT NOT NULL,
+                     duration_secs INTEGER NOT NULL,
+                     files_restored INTEGER NOT NULL,
+                     checkdb_passed INTEGER NOT NULL,
+                     passed INTEGER NOT NULL,
+                     summary TEXT NOT NULL
+                 );
+                 INSERT INTO restore_tests VALUES
+                     ('op-1', 'ShopDB', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 5, 1, 1, 1, 'ok');",
             )
             .unwrap();
             conn.execute(
@@ -3255,8 +3270,11 @@ mod tests {
             .unwrap();
         }
         let upgraded = CatalogStore::open(&v4_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 5);
+        assert_eq!(upgraded.schema_version().unwrap(), 6);
         assert_eq!(upgraded.active_storage_totals().unwrap(), (1, 1250));
+        let old_tests = upgraded.latest_passed_restore_tests().unwrap();
+        assert_eq!(old_tests.len(), 1);
+        assert_eq!(old_tests[0].source_id, None);
     }
 
     #[test]

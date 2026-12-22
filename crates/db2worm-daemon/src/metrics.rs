@@ -563,6 +563,7 @@ mod tests {
                 checkdb_passed: true,
                 passed: true,
                 summary: "ok".to_string(),
+                source_id: None,
             }),
             standby_synced_count: 1,
             standby_error_count: 0,

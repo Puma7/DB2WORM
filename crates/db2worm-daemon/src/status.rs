@@ -1384,6 +1384,7 @@ mod tests {
                 checkdb_passed: true,
                 passed: true,
                 summary: "ok".to_string(),
+                source_id: None,
             })
             .unwrap();
         drop(store);

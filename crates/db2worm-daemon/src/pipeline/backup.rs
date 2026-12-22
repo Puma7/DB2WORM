@@ -231,6 +231,7 @@ pub async fn execute_backup_pipeline_with_options(
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
                 PendingReplayKindFilter::LogOnly,
+                &mut Vec::new(),
             )
             .await?;
             if let Err(err) = replay_pending_uploads_filtered(
@@ -246,6 +247,7 @@ pub async fn execute_backup_pipeline_with_options(
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
                 PendingReplayKindFilter::NonLogOnly,
+                &mut Vec::new(),
             )
             .await
             {
@@ -276,6 +278,7 @@ pub async fn execute_backup_pipeline_with_options(
                 Some(disk_guard),
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
+                &mut Vec::new(),
             )
             .await?;
         }

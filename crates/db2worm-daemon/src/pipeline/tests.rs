@@ -4064,8 +4064,9 @@ impl CopyFixture {
         .await
     }
 
-    async fn replay(&self) -> ReplayOutcome {
-        replay_pending_uploads_with_options(
+    async fn replay(&self) -> (Result<usize, PipelineError>, Vec<(String, String)>) {
+        let mut copy_errors = Vec::new();
+        let replayed = replay_pending_uploads_with_options(
             &self.cfg,
             None,
             &self.nas(),
@@ -4077,9 +4078,10 @@ impl CopyFixture {
             None,
             None,
             false,
+            &mut copy_errors,
         )
-        .await
-        .unwrap()
+        .await;
+        (replayed, copy_errors)
     }
 
     fn copied_archives(&self) -> usize {
@@ -4124,7 +4126,7 @@ async fn second_copy_survives_an_unreachable_nas_and_the_upload_follows() {
     let pending = list_pending_uploads(&fx.cfg.data_dir, Some("shop"));
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].local_copy, None, "the copy is already there");
-    assert_eq!(fx.replay().await.replayed, 1);
+    assert_eq!(fx.replay().await.0.unwrap(), 1);
     assert!(list_pending_uploads(&fx.cfg.data_dir, None).is_empty());
 
     // A copy-only FULL does not wait for the upload, so its working files go at once.
@@ -4166,9 +4168,18 @@ async fn replay_makes_the_missing_second_copy() {
         if !is_blocked {
             std::fs::remove_file(fx.dir.path().join("copies")).unwrap();
         }
-        let outcome = fx.replay().await;
-        assert_eq!(outcome.replayed, 1);
-        assert_eq!(outcome.local_copy_errors.len(), usize::from(is_blocked));
+        // A second upload that cannot work must not hide the missing copy of the first one.
+        let mut broken = pending[0].clone();
+        broken.backup_id = BackupId::new();
+        broken.created_at_utc += chrono::Duration::hours(1);
+        broken.manifest = None;
+        broken.local_archive_path = None;
+        broken.local_native_path = fx.dir.path().join("gone.bak");
+        save_pending_record(&fx.cfg.data_dir, &broken).unwrap();
+        let (replayed, copy_errors) = fx.replay().await;
+        assert!(replayed.is_err());
+        assert_eq!(copy_errors.len(), usize::from(is_blocked));
+        assert!(copy_errors.iter().all(|(name, _)| name == "shop"));
         assert_eq!(fx.copied_archives(), usize::from(!is_blocked));
     }
 }

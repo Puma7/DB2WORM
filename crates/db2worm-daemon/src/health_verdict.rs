@@ -4,7 +4,7 @@
 //! recent backup, no incident is open and the last checks passed.
 
 use chrono::{DateTime, Duration, Utc};
-use db2worm_catalog::{CatalogStore, DatabaseSummary, RestoreTestRecord};
+use db2worm_catalog::{CatalogStore, DatabaseSummary, PassedRestoreTest, RestoreTestRecord};
 use db2worm_core::{DatabaseEngine, Locale, NetworkProfile, WormProtectionLevel};
 use db2worm_notify::{AlertState, Notifier};
 use db2worm_storage::NasVendorProfile;
@@ -84,8 +84,8 @@ pub struct HealthFacts<'a> {
 /// What the catalog knows about full restore tests.
 #[derive(Debug, Clone, Default)]
 pub struct RestoreTestHistory {
-    /// The latest passed test of every database, by name.
-    pub latest_passed: Vec<(String, DateTime<Utc>)>,
+    /// The latest passed test of every database.
+    pub latest_passed: Vec<PassedRestoreTest>,
     pub first_backup: Option<DateTime<Utc>>,
 }
 
@@ -532,6 +532,17 @@ fn note_uncovered(
     );
 }
 
+/// Whether the test restored this database and not one of the same name on another server.
+fn is_test_of(test: &PassedRestoreTest, db: &DatabaseSummary) -> bool {
+    let key = |source: &str| db2worm_core::source_id_key(db.engine, source);
+    db2worm_core::db_names_match(db.engine, &test.database_name, &db.database_name)
+        && match (&test.source_id, &db.source_id) {
+            (Some(tested), Some(wanted)) => key(tested) == key(wanted),
+            // Old tests and old backups do not name their server.
+            _ => true,
+        }
+}
+
 /// Points out databases whose backups were never restored as a test, or not for a long time.
 fn note_untested(
     cfg: &DaemonConfig,
@@ -565,8 +576,8 @@ fn note_untested(
             .restore_tests
             .latest_passed
             .iter()
-            .filter(|(name, _)| db2worm_core::db_names_match(summary.engine, name, &db.name))
-            .map(|(_, tested)| *tested)
+            .filter(|t| is_test_of(t, summary))
+            .map(|t| t.tested_at_utc)
             .max();
         match last_test {
             None => never.push(db.name.clone()),
@@ -1194,7 +1205,12 @@ mod tests {
         assert!(fx.judge(&cfg).findings.is_empty(), "too new to complain");
 
         fx.history.first_backup = Some(at(1, 1, 0));
-        fx.history.latest_passed = vec![("SHOP".to_string(), noon() - Duration::days(36))];
+        let test = |name: &str, tested_at_utc| PassedRestoreTest {
+            database_name: name.to_string(),
+            source_id: None,
+            tested_at_utc,
+        };
+        fx.history.latest_passed = vec![test("SHOP", noon() - Duration::days(36))];
         let verdict = fx.judge(&cfg);
         assert_eq!(verdict.level, HealthLevel::Hint);
         let texts: Vec<&str> = verdict.findings.iter().map(|f| f.text.as_str()).collect();
@@ -1203,8 +1219,17 @@ mod tests {
 
         fx.history
             .latest_passed
-            .extend([("shop".to_string(), noon()), ("erp".to_string(), noon())]);
+            .extend([test("shop", noon()), test("erp", noon())]);
         assert!(fx.judge(&cfg).findings.is_empty());
+
+        let mut shop = fx.summaries[0].clone();
+        shop.source_id = Some("mssql:sql01:1433:-:shop".to_string());
+        let mut of_server = |source: &str| {
+            fx.history.latest_passed[1].source_id = Some(source.to_string());
+            is_test_of(&fx.history.latest_passed[1], &shop)
+        };
+        assert!(of_server("mssql:SQL01:1433:-:shop"));
+        assert!(!of_server("mssql:other:1433:-:shop"));
 
         fx.history.latest_passed.clear();
         let mut elsewhere = cfg.clone();
@@ -1435,6 +1460,7 @@ mod tests {
             checkdb_passed: false,
             passed: false,
             summary: "Msg 8921".to_string(),
+            source_id: None,
         };
         fx.test = Some(test.clone());
         let verdict = fx.judge(&config(&["shop"]));
