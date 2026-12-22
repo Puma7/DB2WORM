@@ -1231,6 +1231,17 @@ pub async fn execute_backup_pipeline_with_options(
         resumes_used = telemetry.as_ref().map(|t| t.resumes_used).unwrap_or(0),
         "Backup archive upload throughput recorded"
     );
+    let uploaded_bytes = manifest.archive_size_bytes
+        + manifest
+            .recovery_sidecar
+            .as_ref()
+            .map_or(0, |sidecar| sidecar.size_bytes);
+    super::benchmark::save_backup_upload_speed(
+        &cfg.data_dir,
+        uploaded_bytes,
+        pure_upload_elapsed,
+        Utc::now(),
+    );
 
     // 5b. Optional secondary local backup folder copy: atomic `.part` -> rename on a blocking thread,
     // strictly best-effort so a full/unmounted USB drive NEVER aborts post-WORM cataloging/cleanup (#89, #115).

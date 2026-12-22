@@ -825,7 +825,9 @@
                 {% endif %}
               </td>
               <td class="cell-wrap small">{{ rec.sample_mib }} MiB · {{ rec.sample_label }}<div class="muted">{% if is_de %}Ziel:{% else %}Target:{% endif %} {{ rec.projected_db_gb }} GiB · -mmt={{ rec.threads }} · AES: {% if rec.encrypted %}{% if is_de %}ja{% else %}yes{% endif %}{% else %}{% if is_de %}nein{% else %}no{% endif %}{% endif %}</div></td>
-              <td class="cell-wrap small"><span class="badge badge-ok">{{ rec.recommended_label }}</span><div class="muted" style="margin-top:2px;">{{ rec.recommended_reason }}</div></td>
+              <td class="cell-wrap small"><span class="badge badge-ok">{{ rec.recommended_label }}</span><div class="muted" style="margin-top:2px;">{{ rec.recommended_reason }}</div>
+                {% if !rec.fastest_label.is_empty() %}<div style="margin-top:8px;"><span class="badge {% if rec.fastest_can_encrypt %}badge-info{% else %}badge-warn{% endif %}">{% if is_de %}Am schnellsten:{% else %}Fastest:{% endif %} {{ rec.fastest_label }}</span></div><div class="muted" style="margin-top:2px;">{{ rec.fastest_reason }}</div>{% endif %}
+              </td>
               <td class="cell-nowrap small">{% if rec.chosen_label.is_empty() %}<span class="muted">—</span>{% else %}<span class="badge badge-info">✓ {{ rec.chosen_label }}</span>{% endif %}</td>
               <td class="cell-wrap">
                 <details>
@@ -850,6 +852,7 @@
                             <strong>{{ row.label }}</strong>
                             
                             {% if row.is_recommended %} <span class="badge badge-ok">{% if is_de %}Empfohlen{% else %}Rec{% endif %}</span>{% endif %}
+                            {% if row.is_fastest %} <span class="badge badge-info">{% if is_de %}Am schnellsten{% else %}Fastest{% endif %}</span>{% endif %}
                             {% if row.exceeds_timeout %} <span class="badge badge-warn">&gt;3.5h</span>{% endif %}
                             {% if row.is_chosen %} <span class="badge badge-info">✓</span>{% endif %}
                             {% if !row.sidecar_mib.is_empty() %}<div class="muted">Sidecar: {{ row.sidecar_mib }}</div>{% endif %}
@@ -1073,6 +1076,68 @@
     return s;
   }
 
+  function isFastestBenchRow(rec, row) {
+    const f = rec.fastest;
+    return Boolean(f) && row.format === f.format && row.level === f.level
+      && (row.lzlab_profile || null) === (f.lzlab_profile || null)
+      && (row.lzlab_codec || null) === (f.lzlab_codec || null)
+      && (row.parity_k || null) === (f.parity_k || null);
+  }
+
+  function buildBenchApplyButton(rec, row) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn btn-secondary btn-sm';
+    btn.dataset.benchId = rec.id;
+    btn.dataset.benchFmt = row.format;
+    btn.dataset.benchLvl = String(row.level);
+    btn.dataset.benchLzlabProfile = row.lzlab_profile || '';
+    btn.dataset.benchLzlabCodec = row.lzlab_codec || '';
+    btn.dataset.benchParityK = row.parity_k ? String(row.parity_k) : '';
+    btn.dataset.benchThreads = String(rec.threads || '');
+    btn.textContent = JOB_IS_DE ? 'Übernehmen' : 'Apply';
+    btn.addEventListener('click', function () { applyBenchmarkRow(btn); });
+    return btn;
+  }
+
+  // Up to two suggestions: the best format that can be encrypted, and the fastest one if it differs.
+  function buildBenchSuggestions(rec) {
+    const grid = document.createElement('div');
+    grid.className = 'field-grid-2';
+    const add = function (title, badgeClass, row, reason) {
+      const box = document.createElement('div');
+      box.className = 'vault-inline-box bench-suggestion';
+      const head = document.createElement('strong');
+      head.textContent = title;
+      const label = document.createElement('div');
+      label.style.margin = '6px 0';
+      label.appendChild(renderBenchBadge(badgeClass, row.label));
+      const text = document.createElement('div');
+      text.className = 'small muted';
+      text.style.marginBottom = '8px';
+      text.textContent = reason;
+      box.append(head, label, text, buildBenchApplyButton(rec, row));
+      grid.appendChild(box);
+    };
+    const rows = rec.results || [];
+    const f = rec.fastest;
+    const r = rec.recommendation;
+    const recRow = r && rows.find(function (row) { return !row.is_beta && row.format === r.format && row.level === r.level; });
+    if (recRow) {
+      const title = f && !f.can_encrypt
+        ? (JOB_IS_DE ? 'Empfohlen mit Verschlüsselung' : 'Recommended with encryption')
+        : (JOB_IS_DE ? 'Empfohlen' : 'Recommended');
+      add(title, 'badge-ok', recRow, JOB_IS_DE ? r.reason_de : r.reason_en);
+    }
+    if (f) {
+      const title = f.can_encrypt
+        ? (JOB_IS_DE ? 'Am schnellsten' : 'Fastest')
+        : (JOB_IS_DE ? 'Am schnellsten, ohne Verschlüsselung' : 'Fastest, without encryption');
+      add(title, f.can_encrypt ? 'badge-info' : 'badge-warn', f, JOB_IS_DE ? f.reason_de : f.reason_en);
+    }
+    return grid;
+  }
+
   function buildBenchResultsTable(rec) {
     const wrap = document.createElement('div');
     wrap.className = 'table-wrap';
@@ -1101,6 +1166,10 @@
       if (!row.is_beta && rec.recommendation && row.format === rec.recommendation.format && row.level === rec.recommendation.level) {
         tdLbl.appendChild(document.createTextNode(' '));
         tdLbl.appendChild(renderBenchBadge('badge-ok', JOB_IS_DE ? 'Empfohlen' : 'Rec'));
+      }
+      if (isFastestBenchRow(rec, row)) {
+        tdLbl.appendChild(document.createTextNode(' '));
+        tdLbl.appendChild(renderBenchBadge('badge-info', JOB_IS_DE ? 'Am schnellsten' : 'Fastest'));
       }
       if (row.exceeds_timeout_budget) {
         tdLbl.appendChild(document.createTextNode(' '));
@@ -1134,19 +1203,7 @@
       });
       const tdAct = document.createElement('td');
       tdAct.className = 'cell-nowrap';
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn-secondary btn-sm';
-      btn.dataset.benchId = rec.id;
-      btn.dataset.benchFmt = row.format;
-      btn.dataset.benchLvl = String(row.level);
-      btn.dataset.benchLzlabProfile = row.lzlab_profile || '';
-      btn.dataset.benchLzlabCodec = row.lzlab_codec || '';
-      btn.dataset.benchParityK = row.parity_k ? String(row.parity_k) : '';
-      btn.dataset.benchThreads = String(rec.threads || '');
-      btn.textContent = JOB_IS_DE ? 'Übernehmen' : 'Apply';
-      btn.addEventListener('click', function () { applyBenchmarkRow(btn); });
-      tdAct.appendChild(btn);
+      tdAct.appendChild(buildBenchApplyButton(rec, row));
       tr.appendChild(tdAct);
       tbody.appendChild(tr);
     });
@@ -1173,6 +1230,7 @@
         strong.textContent = (JOB_IS_DE ? 'Letzter Lauf: ' : 'Latest run: ') + fmtBenchDate(top.created_at_utc) + ' · 7-Zip v' + top.seven_zip_version + ' (' + top.seven_zip_sha256_prefix + ')' + lzSuffix;
         title.appendChild(strong);
         latestWrap.appendChild(title);
+        latestWrap.appendChild(buildBenchSuggestions(top));
         latestWrap.appendChild(buildBenchResultsTable(top));
         latestWrap.classList.remove('hidden');
       } else {
@@ -1253,6 +1311,17 @@
       rsn.style.marginTop = '2px';
       rsn.textContent = JOB_IS_DE ? rec.recommendation.reason_de : rec.recommendation.reason_en;
       tdRec.appendChild(rsn);
+      if (rec.fastest) {
+        const fast = document.createElement('div');
+        fast.style.marginTop = '8px';
+        fast.appendChild(renderBenchBadge(rec.fastest.can_encrypt ? 'badge-info' : 'badge-warn', (JOB_IS_DE ? 'Am schnellsten: ' : 'Fastest: ') + rec.fastest.label));
+        const why = document.createElement('div');
+        why.className = 'muted';
+        why.style.marginTop = '2px';
+        why.textContent = JOB_IS_DE ? rec.fastest.reason_de : rec.fastest.reason_en;
+        fast.appendChild(why);
+        tdRec.appendChild(fast);
+      }
       tr.appendChild(tdRec);
 
       const tdCh = document.createElement('td');

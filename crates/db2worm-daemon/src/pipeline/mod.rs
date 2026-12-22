@@ -403,12 +403,13 @@ pub fn cleanup_stale_restore_test_dirs(data_dir: &Path) -> usize {
 /// `temp_staging_dir` roots for orphaned DB2WORM-created FULL/DIFF/COPY_ONLY directories.
 pub fn cleanup_stale_staging_dirs(data_dir: &Path, extra_staging_roots: &[PathBuf]) -> usize {
     let mut removed = 0;
-    let root = data_dir.join("restore_tests");
-    if let Ok(rd) = std::fs::read_dir(&root) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
-                removed += 1;
+    for transient in ["restore_tests", "benchmark_tmp"] {
+        if let Ok(rd) = std::fs::read_dir(data_dir.join(transient)) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() && std::fs::remove_dir_all(&p).is_ok() {
+                    removed += 1;
+                }
             }
         }
     }
@@ -664,10 +665,11 @@ pub use self::backup::{
 };
 pub use self::benchmark::{
     MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY, StorageTestUploadReport,
-    UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB, UPLOAD_AB_BENCHMARK_MIN_MIB,
-    UPLOAD_BENCHMARKS_FILE, UploadAbBenchmarkReport, UploadBenchmarkDiagnosis,
-    UploadBenchmarkRunResult, UploadBenchmarkStore, cleanup_expired_worm_probes,
-    diagnose_upload_bottleneck, parse_smb_transport_encryption_strict,
+    UPLOAD_AB_BENCHMARK_AUTO_MIB, UPLOAD_AB_BENCHMARK_MAX_GENERIC_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB,
+    UPLOAD_AB_MIN_CONCLUSIVE_MS, UPLOAD_BENCHMARKS_FILE, UPLOAD_SPEED_FILE,
+    UploadAbBenchmarkReport, UploadBenchmarkDiagnosis, UploadBenchmarkRunResult,
+    UploadBenchmarkStore, UploadSpeedEstimate, UploadSpeedSource, cleanup_expired_worm_probes,
+    diagnose_upload_bottleneck, latest_upload_speed, parse_smb_transport_encryption_strict,
     render_upload_benchmark_text, run_storage_ab_upload_benchmark,
     run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
     upload_worm_test_file_to_backend,

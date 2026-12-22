@@ -213,7 +213,8 @@ Diese Befehle nehmen alle Optionen von `db2wormd` an; `--config` ergänzt `db2wo
 sudo db2worm benchmark-compression --projected-db-gb 120
 
 # Upload-Benchmark (64 KiB × 1 vs. Adaptive Large-MTU × N Streams)
-sudo db2worm benchmark-upload --mib 32 --streams 4
+# Die Testgröße wählt er selbst (bei SMB3 bis 2 GiB); --mib legt sie fest
+sudo db2worm benchmark-upload --streams 4
 
 # Eigenes Admin-Token über stdin setzen (mind. 16 Zeichen), Quelle anzeigen, entfernen
 printf '%s\n' "$TOKEN" | sudo db2worm auth set --stdin

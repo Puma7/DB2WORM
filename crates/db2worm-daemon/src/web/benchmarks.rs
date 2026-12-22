@@ -82,6 +82,10 @@ pub(super) fn build_benchmark_record_views(
                         is_recommended: !r.is_beta
                             && r.format == rec.recommendation.format
                             && r.level == rec.recommendation.level,
+                        is_fastest: rec
+                            .fastest
+                            .as_ref()
+                            .is_some_and(|f| r.matches_spec(&f.spec)),
                         exceeds_timeout: r.exceeds_timeout_budget,
                         is_chosen,
                     }
@@ -110,6 +114,17 @@ pub(super) fn build_benchmark_record_views(
                 } else {
                     rec.recommendation.reason_en.clone()
                 },
+                fastest_label: rec
+                    .fastest
+                    .as_ref()
+                    .map(|f| f.label.clone())
+                    .unwrap_or_default(),
+                fastest_can_encrypt: rec.fastest.as_ref().is_some_and(|f| f.can_encrypt),
+                fastest_reason: rec
+                    .fastest
+                    .as_ref()
+                    .map(|f| if is_de { &f.reason_de } else { &f.reason_en }.clone())
+                    .unwrap_or_default(),
                 chosen_label,
                 results,
             }

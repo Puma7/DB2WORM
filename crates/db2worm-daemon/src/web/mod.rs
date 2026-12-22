@@ -91,7 +91,7 @@ use crate::jobs::{
 use crate::local_time::{DisplayClock, parse_time_zone};
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
-    PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
+    PipelineError, UPLOAD_AB_BENCHMARK_AUTO_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
     check_network_gate, diagnose_configured_tailscale, list_pending_uploads,
     load_observed_tailscale_link_state_for_config, open_configured_storage,
     open_configured_storage_interactive, parse_smb_transport_encryption_strict,
@@ -1575,6 +1575,7 @@ struct BenchmarkResultRowView {
     projected_archive_gb: String,
     projected_minutes: String,
     is_recommended: bool,
+    is_fastest: bool,
     exceeds_timeout: bool,
     is_chosen: bool,
 }
@@ -1595,6 +1596,9 @@ struct BenchmarkRecordView {
     encrypted: bool,
     recommended_label: String,
     recommended_reason: String,
+    fastest_label: String,
+    fastest_can_encrypt: bool,
+    fastest_reason: String,
     chosen_label: String,
     results: Vec<BenchmarkResultRowView>,
 }

@@ -671,14 +671,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div>
           <strong id="ab-benchmark-heading">{% if is_de %}A/B Upload-Speed-Benchmark &amp; Engpass-Diagnose{% else %}A/B Upload Speed Benchmark &amp; Bottleneck Diagnosis{% endif %}</strong>
           <div id="ab-benchmark-hint" class="field-hint" style="margin-top:2px;">
-            {% if is_de %}Testet den <strong>gespeicherten</strong> Zielspeicher mit nicht-komprimierbaren <code>.part</code>-Testdaten in <code>_worm_probes/</code> und löscht beide sofort nach dem Lauf (kein WORM-Lock). Bei SMB3 wird 64 KiB × 1 gegen Large-MTU × Multi-Stream (und optional SMB-Verschlüsselung) gemessen; alle Läufe werden dauerhaft protokolliert.{% else %}Benchmarks the <strong>saved</strong> storage target with incompressible <code>.part</code> payloads in <code>_worm_probes/</code> and deletes both immediately after upload (no WORM lock). On SMB3, compares 64 KiB × 1 vs. Large-MTU × Multi-Stream (and optional SMB encryption); every run is persisted to history.{% endif %}
+            {% if is_de %}Testet den <strong>gespeicherten</strong> Zielspeicher mit nicht-komprimierbaren <code>.part</code>-Testdaten in <code>_worm_probes/</code> und löscht sie sofort nach dem Lauf (kein WORM-Lock). „Automatisch“ wählt die Größe nach der Leitung (höchstens 2 GiB) und dauert meist ein bis zwei Minuten. Am besten testen, wenn kein Backup läuft. Bei SMB3 wird 64 KiB × 1 gegen Large-MTU × Multi-Stream (und optional SMB-Verschlüsselung) gemessen; alle Läufe werden dauerhaft protokolliert.{% else %}Benchmarks the <strong>saved</strong> storage target with incompressible <code>.part</code> payloads in <code>_worm_probes/</code> and deletes them immediately after upload (no WORM lock). "Automatic" picks the size from the link speed (2 GiB at most) and usually takes one to two minutes. Best run while no backup is active. On SMB3, compares 64 KiB × 1 vs. Large-MTU × Multi-Stream (and optional SMB encryption); every run is persisted to history.{% endif %}
           </div>
         </div>
         <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
           <select id="ab_benchmark_mib" aria-label="Benchmark Size" style="width:auto; min-width:95px;">
-            <option value="16" selected>16 MiB</option>
-            <option value="32">32 MiB</option>
+            <option value="0" selected>{% if is_de %}Automatisch (empfohlen){% else %}Automatic (recommended){% endif %}</option>
             <option value="64">64 MiB</option>
+            <option value="256">256 MiB</option>
+            <option value="1024">1 GiB</option>
+            <option value="2048">2 GiB</option>
           </select>
           <select id="ab_benchmark_smb_enc" aria-label="Profile B SMB Encryption" style="width:auto; min-width:155px;" data-tip="{% if is_de %}Optionaler SMB3-Verschlüsselungs-Override nur für Profil B im A/B-Test (auto_in_tailscale nur bei Tailscale Strict + direkter 100.x.y.z-IP){% else %}Optional SMB3 encryption override for Profile B in this A/B test (auto_in_tailscale requires Tailscale Strict + literal 100.x.y.z IP){% endif %}">
             <option value="">{% if is_de %}Profil B: SMB-Enc (gespeichert){% else %}Profile B: SMB Enc (saved){% endif %}</option>
@@ -2733,7 +2735,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       if (rec.diagnosis) {
         const dBadge = document.createElement('span');
         const code = rec.diagnosis.code || '';
-        const warnCodes = ['derp_relay', 'connection_instability', 'profile_b_regression', 'smb_encryption_over_tailscale'];
+        const warnCodes = ['derp_relay', 'connection_instability', 'profile_b_regression', 'smb_encryption_over_tailscale', 'test_too_short'];
         dBadge.className = 'badge ' + (warnCodes.indexOf(code) !== -1 ? 'badge-warn' : (code === 'large_mtu_multistream_gain' ? 'badge-ok' : 'badge-info'));
         dBadge.textContent = code || 'info';
         tdDiag.appendChild(dBadge);
@@ -2770,7 +2772,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     btn.disabled = true;
     const applyWrap = document.getElementById('storage-benchmark-apply-wrap');
     if (applyWrap) applyWrap.textContent = '';
-    const mib = parseInt(document.getElementById('ab_benchmark_mib')?.value || '16', 10) || 16;
+    const mib = parseInt(document.getElementById('ab_benchmark_mib')?.value || '0', 10) || 0;
     const streams = parseInt(document.getElementById('smb_parallel_streams')?.value || '2', 10) || 2;
     const adaptive = !!document.getElementById('smb_adaptive_large_mtu')?.checked;
     const storageKind = document.getElementById('storage_type_input')?.value || 'smb';
@@ -2781,8 +2783,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       'storage-benchmark-result',
       null,
       IS_DE
-        ? ('A/B Upload-Benchmark (' + mib + ' MiB × 2 Läufe) läuft… bitte warten.')
-        : ('Running A/B upload benchmark (' + mib + ' MiB × 2 passes)… please wait.'),
+        ? 'A/B Upload-Benchmark läuft (kurzer Vorlauf, dann zwei Läufe)… Das dauert bis zu fünf Minuten.'
+        : 'Running A/B upload benchmark (short warm-up, then two passes)… This takes up to five minutes.',
       []
     );
     try {
@@ -2832,6 +2834,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         (IS_DE ? 'Profil A (' : 'Profile A (') + a.label + '): ' + fmtProf(a, false),
         (IS_DE ? 'Profil B (' : 'Profile B (') + b.label + '): ' + fmtProf(b, true)
       ];
+      if (mib > r.payload_mib) {
+        lines.push(IS_DE
+          ? 'Testgröße von ' + mib + ' auf ' + r.payload_mib + ' MiB verkleinert (langsame Leitung, S3, lokaler Ordner oder nicht löschbare Testdateien).'
+          : 'Test size reduced from ' + mib + ' to ' + r.payload_mib + ' MiB (slow link, S3, local folder, or test files that cannot be deleted).');
+      }
       if (r.negotiated) {
         lines.push(
           'SMB3: ' + r.negotiated.dialect + ' · Cipher=' + (r.negotiated.encryption_cipher || 'none') +
@@ -2853,7 +2860,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       if (!a.cleanup_ok || !b.cleanup_ok) {
         lines.push((IS_DE ? 'Warnung Bereinigung: ' : 'Cleanup warning: ') + [a.cleanup_warning, b.cleanup_warning].filter(Boolean).join('; '));
       } else {
-        lines.push(IS_DE ? 'Bereinigung: Beide .part-Testdateien sofort gelöscht (kein WORM-Lock).' : 'Cleanup: Both .part benchmark files deleted immediately (no WORM lock).');
+        lines.push(IS_DE ? 'Bereinigung: Alle .part-Testdateien sofort gelöscht (kein WORM-Lock).' : 'Cleanup: All .part benchmark files deleted immediately (no WORM lock).');
       }
       (r.preflight_warnings || []).forEach(function (w) {
         lines.push((IS_DE ? 'Warnung: ' : 'Warning: ') + w);

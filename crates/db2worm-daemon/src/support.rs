@@ -3566,6 +3566,8 @@ mod tests {
                 reason_en: "Fastest".to_string(),
                 reason_de: "Schnellste".to_string(),
             },
+            fastest: None,
+            upload_speed: None,
             chosen: Some(crate::benchmark::ChosenBenchmarkSetting {
                 format: crate::jobs::ArchiveFormat::SevenZip,
                 level: 1,
