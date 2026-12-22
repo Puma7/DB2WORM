@@ -1960,6 +1960,14 @@ mod tests {
         store
             .mark_backup_lifecycle(old_m.backup_id, "nas", LIFECYCLE_DELETED)
             .unwrap();
+        // Retention must not make a server look new.
+        assert_eq!(
+            store
+                .first_known_backup_utc()
+                .unwrap()
+                .map(|t| t.timestamp()),
+            Some(old_m.created_at_utc.timestamp())
+        );
         let mut old_ev = AuditEvent::success(OperationId::new(), "old.action", "stale");
         old_ev.timestamp_utc = now - Duration::days(120);
         store.record_audit_event(&old_ev).unwrap();

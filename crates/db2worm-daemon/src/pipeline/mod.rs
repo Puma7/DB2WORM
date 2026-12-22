@@ -693,7 +693,7 @@ pub(crate) use self::local_copy::OfflineStorage;
 use self::local_copy::write_local_copy;
 pub use self::local_copy::{LocalCopyTarget, cloud_sync_service, local_copy_folder_conflict};
 pub use self::replay::{
-    PendingReplayKindFilter, PendingUploadRecord, list_pending_uploads,
+    PendingReplayKindFilter, PendingUploadRecord, ReplayOutcome, list_pending_uploads,
     list_pending_uploads_checked, list_pending_uploads_for_source, replay_pending_uploads,
     replay_pending_uploads_filtered, replay_pending_uploads_for_source,
     replay_pending_uploads_with_disk_guard, replay_pending_uploads_with_disk_guard_and_progress,

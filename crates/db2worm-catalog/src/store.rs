@@ -1398,13 +1398,13 @@ impl CatalogStore {
         Ok(out)
     }
 
-    /// When the oldest backup that still exists was made.
-    pub fn oldest_active_backup_utc(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
-        let epoch: Option<i64> = self.conn.query_row(
-            "SELECT MIN(created_at_epoch) FROM backups WHERE lifecycle_state = 'active'",
-            [],
-            |row| row.get(0),
-        )?;
+    /// When the first backup on record was made, also when retention has deleted it since.
+    pub fn first_known_backup_utc(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
+        let epoch: Option<i64> =
+            self.conn
+                .query_row("SELECT MIN(created_at_epoch) FROM backups", [], |row| {
+                    row.get(0)
+                })?;
         Ok(epoch.and_then(|e| DateTime::from_timestamp(e, 0)))
     }
 
@@ -2209,7 +2209,7 @@ mod store_tests {
     fn latest_passed_restore_test_per_database_ignores_failures() {
         let store = CatalogStore::open_in_memory().unwrap();
         assert_eq!(store.latest_passed_restore_tests().unwrap(), []);
-        assert_eq!(store.oldest_active_backup_utc().unwrap(), None);
+        assert_eq!(store.first_known_backup_utc().unwrap(), None);
         let at = |day: i64| DateTime::from_timestamp(day * 86_400, 0).unwrap();
         for (name, day, passed) in [
             ("a", 1, true),

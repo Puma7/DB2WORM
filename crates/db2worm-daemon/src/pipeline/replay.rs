@@ -500,6 +500,16 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
         false,
     )
     .await
+    .map(|outcome| outcome.replayed)
+}
+
+/// What a replay of pending uploads achieved.
+#[derive(Debug, Default)]
+pub struct ReplayOutcome {
+    pub replayed: usize,
+    /// Why uploaded backups got no second copy. They are not kept for another try: the storage has
+    /// them, and waiting for a missing drive would fill the working folder of the server.
+    pub local_copy_errors: Vec<String>,
 }
 
 /// Filter selecting which pending upload kinds to replay.
@@ -529,7 +539,7 @@ pub async fn replay_pending_uploads_with_options(
     disk_guard: Option<&DiskGuardConfig>,
     progress: Option<&crate::JobProgressHandle>,
     override_stuck_part_breaker: bool,
-) -> Result<usize, PipelineError> {
+) -> Result<ReplayOutcome, PipelineError> {
     replay_pending_uploads_filtered(
         cfg,
         archiver,
@@ -564,7 +574,7 @@ pub async fn replay_pending_uploads_filtered(
     progress: Option<&crate::JobProgressHandle>,
     override_stuck_part_breaker: bool,
     kind_filter: PendingReplayKindFilter,
-) -> Result<usize, PipelineError> {
+) -> Result<ReplayOutcome, PipelineError> {
     let pending: Vec<PendingUploadRecord> =
         list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?
             .into_iter()
@@ -575,13 +585,13 @@ pub async fn replay_pending_uploads_filtered(
             })
             .collect();
     if pending.is_empty() {
-        return Ok(0);
+        return Ok(ReplayOutcome::default());
     }
     if cfg.encrypt_archives && archive_password.is_none_or(|p| p.expose().trim().is_empty()) {
         return Err(PipelineError::MissingArchivePassword);
     }
 
-    let mut replayed = 0usize;
+    let mut outcome = ReplayOutcome::default();
     let honest_worm = cfg.storage.vendor_profile.clamp_level(observed_worm_level);
 
     for mut rec in pending {
@@ -828,7 +838,7 @@ pub async fn replay_pending_uploads_filtered(
                                     rec.backup_id,
                                 ));
                                 let _ = std::fs::remove_dir_all(&rec.staging_dir);
-                                replayed += 1;
+                                outcome.replayed += 1;
                                 continue;
                             }
                         }
@@ -1542,14 +1552,16 @@ pub async fn replay_pending_uploads_filtered(
                 op_id,
             )
             .await
-            && let Ok(cat) = catalog.lock()
         {
-            let _ = cat.record_audit_event(&AuditEvent::failure(
-                op_id,
-                "backup.local_copy_failed",
-                "E_LOCAL_COPY",
-                format!("{}: {detail}", manifest.database_name),
-            ));
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "backup.local_copy_failed",
+                    "E_LOCAL_COPY",
+                    format!("{}: {detail}", manifest.database_name),
+                ));
+            }
+            outcome.local_copy_errors.push(detail);
         }
 
         // Remove pending journal BEFORE staging directory so a crash between calls leaves only
@@ -1562,8 +1574,8 @@ pub async fn replay_pending_uploads_filtered(
             backup_id = %manifest.backup_id,
             "Successfully replayed pending upload segment"
         );
-        replayed += 1;
+        outcome.replayed += 1;
     }
 
-    Ok(replayed)
+    Ok(outcome)
 }

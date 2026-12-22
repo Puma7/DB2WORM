@@ -26,7 +26,7 @@ use crate::pipeline::{
     LiveRestoreVerifier, OfflineStorage, PendingReplayKindFilter, PipelineError,
     PipelineExecutionOptions, check_network_gate,
     execute_automated_restore_test_with_timelines_and_progress,
-    execute_backup_pipeline_with_options, list_pending_uploads,
+    execute_backup_pipeline_with_options, list_pending_uploads_for_source,
     open_configured_storage_with_s3_override, replay_pending_uploads_filtered,
     replay_pending_uploads_with_options,
 };
@@ -1154,6 +1154,7 @@ pub async fn execute_scheduled_action_with_job_options(
                 // pending regular FULL hits `CircuitBreakerTripped`, record an alert/audit error for
                 // the pending FULL while STILL proceeding with the scheduled LOG backup so SQL Server's
                 // `.ldf` transaction log can truncate and never fills the production disk!
+                let mut missed_copies = Vec::new();
                 if is_storage_offline {
                     // Pending backups stay queued until the storage is back.
                 } else if kind == BackupKind::Log {
@@ -1172,6 +1173,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         PendingReplayKindFilter::LogOnly,
                     )
                     .await
+                    .map(|replay| missed_copies.extend(replay.local_copy_errors))
                     {
                         let code = pipeline_error_code(&err);
                         error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending LOG upload segment");
@@ -1204,6 +1206,7 @@ pub async fn execute_scheduled_action_with_job_options(
                             PendingReplayKindFilter::NonLogOnly,
                         )
                         .await
+                        .map(|replay| missed_copies.extend(replay.local_copy_errors))
                     {
                         let code = pipeline_error_code(&err);
                         if matches!(
@@ -1262,6 +1265,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     job_opts.override_stuck_part_breaker,
                 )
                 .await
+                .map(|replay| missed_copies.extend(replay.local_copy_errors))
                 {
                     let code = pipeline_error_code(&err);
                     error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending upload segment");
@@ -1285,15 +1289,21 @@ pub async fn execute_scheduled_action_with_job_options(
                         continue;
                     }
                 }
+                // A later copy that works would hide that this one is missing.
+                if let Some(detail) = missed_copies.into_iter().next() {
+                    failed_dbs.push((
+                        format!("{}:local_copy", db.name),
+                        format!("A backup that waited for its upload is stored now, but its second copy failed: {detail}. {COPY_GAP}"),
+                    ));
+                    problem_keys.push(ProblemKey::new(&db.name, "local_copy", "E_LOCAL_COPY"));
+                }
 
                 // One regular FULL waiting for its upload is enough: further ones during the same
                 // outage would fill the working folder and move the differential base each time.
                 let copy_only = copy_only
                     || (is_storage_offline
                         && kind == BackupKind::Full
-                        && list_pending_uploads(&cfg.data_dir, Some(&db.name))
-                            .iter()
-                            .any(|rec| rec.backup_kind == BackupKind::Full));
+                        && has_pending_full(&cfg.data_dir, &db.name, db.engine, &source_id));
 
                 if matches!(kind, BackupKind::Diff | BackupKind::Log)
                     && let Some(detail) =
@@ -1430,7 +1440,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         if let Some(detail) = outcome.local_copy_error {
                             failed_dbs.push((
                                 format!("{}:local_copy", db.name),
-                                format!("Backup is stored and usable, but the second copy failed: {detail}. Next step: check the copy folder in the job settings and its drive"),
+                                format!("Backup is stored and usable, but the second copy failed: {detail}. {COPY_GAP}"),
                             ));
                             problem_keys.push(ProblemKey::new(
                                 &db.name,
@@ -3926,6 +3936,8 @@ const OFFLINE_LOG_WAIT_SECS: u64 = 60;
 /// Cause in the alert of each database; the alert of the storage itself has the details.
 const UNREACHABLE_AT_START: &str = "the storage was unreachable when the run started";
 
+/// Added to the alert about a missing second copy.
+const COPY_GAP: &str = "The copy folder alone is incomplete until the next FULL backup. Next step: check the copy folder in the job settings and its drive";
 /// Added to the alert when the storage is unreachable and the job has a copy folder.
 const ONLY_LOCAL_COPY: &str = "The backup still runs, but only into the copy folder of this server. Next step: make the storage reachable again; backups that wait for their upload follow automatically";
 
@@ -4076,6 +4088,18 @@ fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
             | PipelineError::InsufficientStagingDisk { .. }
             | PipelineError::Cancelled
     )
+}
+
+/// Whether a regular FULL of exactly this database, not of a namesake, waits for its upload.
+fn has_pending_full(
+    data_dir: &std::path::Path,
+    database_name: &str,
+    engine: DatabaseEngine,
+    source_id: &str,
+) -> bool {
+    list_pending_uploads_for_source(data_dir, Some(database_name), Some(source_id))
+        .iter()
+        .any(|rec| rec.engine == engine && rec.backup_kind == BackupKind::Full)
 }
 
 /// The storage itself failed. The circuit breaker is excluded: it waits for a decision of the
@@ -4357,6 +4381,34 @@ mod tests {
         for action in [FullRegular, Log] {
             assert_eq!(run_without_storage(action, true).await, ["storage", "shop"]);
         }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_waiting_full_of_a_namesake_does_not_count() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pending = dir.path().join("pending_uploads");
+        std::fs::create_dir_all(&pending).expect("journal dir");
+        let record = serde_json::json!({
+            "backup_id": db2worm_core::BackupId::new(),
+            "database_name": "shop",
+            "engine": db2worm_core::DatabaseEngine::MsSql,
+            "backup_kind": db2worm_core::BackupKind::Full,
+            "is_copy_only": false,
+            "staging_dir": "s",
+            "local_native_path": "s/shop.bak",
+            "original_file_name": "shop.bak",
+            "original_size_bytes": 1,
+            "mssql_lsn": null,
+            "source_id": "server-a",
+            "server_free_bytes": 1,
+            "created_at_utc": chrono::Utc::now(),
+        });
+        std::fs::write(pending.join("a.json"), record.to_string()).expect("journal");
+        let has = |engine, source| super::has_pending_full(dir.path(), "shop", engine, source);
+        assert!(has(db2worm_core::DatabaseEngine::MsSql, "server-a"));
+        assert!(!has(db2worm_core::DatabaseEngine::MsSql, "server-b"));
+        assert!(!has(db2worm_core::DatabaseEngine::PostgreSql, "server-a"));
     }
 
     #[test]

@@ -86,7 +86,7 @@ pub struct HealthFacts<'a> {
 pub struct RestoreTestHistory {
     /// The latest passed test of every database, by name.
     pub latest_passed: Vec<(String, DateTime<Utc>)>,
-    pub oldest_backup: Option<DateTime<Utc>>,
+    pub first_backup: Option<DateTime<Utc>>,
 }
 
 impl RestoreTestHistory {
@@ -94,7 +94,7 @@ impl RestoreTestHistory {
     pub fn load(catalog: &CatalogStore) -> Self {
         Self {
             latest_passed: catalog.latest_passed_restore_tests().unwrap_or_default(),
-            oldest_backup: catalog.oldest_active_backup_utc().unwrap_or_default(),
+            first_backup: catalog.first_known_backup_utc().unwrap_or_default(),
         }
     }
 }
@@ -542,7 +542,7 @@ fn note_untested(
 ) {
     let is_new = facts
         .restore_tests
-        .oldest_backup
+        .first_backup
         .is_none_or(|t| t + Duration::days(FIRST_RESTORE_TEST_DAYS) > now_utc);
     // A failed test is reported on its own, and a standby server restores every backup anyway.
     let has_failed = facts
@@ -1190,10 +1190,10 @@ mod tests {
     fn missing_and_old_restore_tests_are_a_hint() {
         let cfg = config(&["shop", "erp"]);
         let mut fx = Fixture::healthy(&["shop", "erp"]);
-        fx.history.oldest_backup = Some(at(8, 1, 0));
+        fx.history.first_backup = Some(at(8, 1, 0));
         assert!(fx.judge(&cfg).findings.is_empty(), "too new to complain");
 
-        fx.history.oldest_backup = Some(at(1, 1, 0));
+        fx.history.first_backup = Some(at(1, 1, 0));
         fx.history.latest_passed = vec![("SHOP".to_string(), noon() - Duration::days(36))];
         let verdict = fx.judge(&cfg);
         assert_eq!(verdict.level, HealthLevel::Hint);
