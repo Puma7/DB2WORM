@@ -7382,6 +7382,45 @@ async fn postgres_standby_and_promote_edge_branches() {
             .unwrap_or_default()
             .contains("Failed staging PostgreSQL dump")
     );
+    assert!(!r_stage_err.checkdb_ran);
+
+    // The same failure during the check of a current mirror is a failed check.
+    let mut current_mirror = StandbyDbState::empty(
+        &pg_task.id,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        DatabaseEngine::PostgreSql,
+    );
+    current_mirror.applied_backup_id = Some(pg_manifest.backup_id.to_string());
+    current_mirror.pg_write_protected = true;
+    *exec.hotspare.lock().unwrap() = PgHotspareStatus::Managed { written: false };
+    let r_check_err = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &missing_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        Some(current_mirror),
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        true,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(
+        (r_check_err.checkdb_ran, r_check_err.checkdb_passed),
+        (true, Some(false)),
+        "{r_check_err:?}"
+    );
 
     // 5. `pg_restore` failure with `need_verify = true` records failed checkdb + restore test.
     *exec.pg_restore.lock().unwrap() = Err("pg_restore failed on corrupt page".to_string());

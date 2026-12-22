@@ -2680,6 +2680,19 @@ fn report_damaged_catalog(
     });
 }
 
+/// Loads the configuration for the service. A new installation gets the time zone of this machine.
+fn load_service_config(cfg_path: &std::path::Path) -> Result<DaemonConfig, config::ConfigError> {
+    let mut cfg = DaemonConfig::load(cfg_path)?;
+    if cfg.fill_empty_time_zone()
+        && let Err(err) = cfg.save(cfg_path)
+    {
+        warn!(error = %err, "Could not save the time zone of this machine; it applies until the next restart");
+    }
+    // Only after saving: the file keeps the path as it was written.
+    anchor_relative_data_dir(&mut cfg, cfg_path);
+    Ok(cfg)
+}
+
 /// Same as `run_daemon_server`, invoking `on_ready` only AFTER config validation, SQLite catalog
 /// open, and `TcpListener::bind` succeed (used by the Windows SCM `StartPending -> Running` transition).
 pub async fn run_daemon_server_with_ready(
@@ -2696,14 +2709,7 @@ pub async fn run_daemon_server_with_ready(
         )
         .into());
     }
-    let mut cfg = DaemonConfig::load(&cfg_path)?;
-    anchor_relative_data_dir(&mut cfg, &cfg_path);
-
-    if cfg.fill_empty_time_zone()
-        && let Err(err) = cfg.save(&cfg_path)
-    {
-        warn!(error = %err, "Could not save the time zone of this machine; it applies until the next restart");
-    }
+    let cfg = load_service_config(&cfg_path)?;
 
     // Block accidental LAN/wildcard exposure under `tailscale_strict` BEFORE binding the listener.
     validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile)?;

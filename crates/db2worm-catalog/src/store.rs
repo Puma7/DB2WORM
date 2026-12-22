@@ -2134,10 +2134,15 @@ fn best_pg_physical_pitr_summary(items: &[SummaryChainItem]) -> Option<PgPhysica
         chain_lock = combine_chain_worm_lock(chain_lock, seg_lock);
     }
     let newest_wal_utc = wals.iter().map(|w| w.archived_at_utc).max();
+    let reached_utc = best.plan.archive_current_until_utc();
+    let first_unreachable_utc = wals
+        .iter()
+        .map(|w| w.archived_at_utc)
+        .filter(|archived| *archived > reached_utc)
+        .min();
     let has_gap = best.limitation.is_some()
-        && newest_wal_utc.is_some_and(|newest| {
-            newest - best.plan.archive_current_until_utc()
-                > chrono::Duration::minutes(WAL_GAP_GRACE_MINUTES)
+        && first_unreachable_utc.is_some_and(|archived| {
+            Utc::now() - archived > chrono::Duration::minutes(WAL_GAP_GRACE_MINUTES)
         });
     Some(PgPhysicalSummary {
         covered_until_utc: best.plan.covered_until_utc,
@@ -2458,6 +2463,41 @@ mod store_tests {
         let summaries = store.database_summaries().unwrap();
         assert_eq!(summaries[0].chain_break, found);
         found
+    }
+
+    #[test]
+    fn a_missing_wal_segment_is_reported_once_it_had_time_to_arrive() {
+        let pg_backup = |kind: BackupKind, archived: DateTime<Utc>, pitr: serde_json::Value| {
+            let mut m = mssql_backup(kind, 0, (1, 2), None);
+            m.engine = DatabaseEngine::PostgreSql;
+            m.source_id = Some("postgresql:pg1:5432:-:shop".to_string());
+            m.mssql_lsn = None;
+            m.archive_file_name = format!("{}.7z", m.backup_id);
+            m.created_at_utc = archived;
+            m.created_at_epoch = archived.timestamp();
+            m.pg_pitr = Some(serde_json::from_value(pitr).unwrap());
+            m
+        };
+        // Segment 2 is missing. Both segments behind it arrived within a few minutes.
+        for (minutes_ago, expected) in [(30, None), (120, Some(ChainBreak::LogGap))] {
+            let start = Utc::now() - chrono::Duration::minutes(minutes_ago);
+            let after = |minutes| start + chrono::Duration::minutes(minutes);
+            let wal = |number: u32, minutes| {
+                let name = format!("0000000100000000{number:08X}");
+                let pitr = serde_json::json!({"timeline_id": 1, "wal_segment_name": name});
+                pg_backup(BackupKind::Log, after(minutes), pitr)
+            };
+            let first = "000000010000000000000001";
+            let base = serde_json::json!({"timeline_id": 1, "start_wal": first, "stop_wal": first});
+            let store = store_with(&[
+                pg_backup(BackupKind::Full, start, base),
+                wal(1, 1),
+                wal(3, 2),
+                wal(4, 3),
+            ]);
+            let summary = &store.database_summaries().unwrap()[0];
+            assert_eq!(summary.chain_break, expected, "{minutes_ago}");
+        }
     }
 
     #[test]

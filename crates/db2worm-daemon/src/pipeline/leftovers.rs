@@ -127,12 +127,21 @@ pub(super) async fn adopt_leftovers(
     if leftovers.is_empty() {
         return Ok(0);
     }
+    // Another server may have a database of the same name. The storage target does not matter: a newer
+    // FULL moves the differential base wherever it is stored.
+    let source_key = db2worm_core::source_id_key(DatabaseEngine::MsSql, &source_id);
     let stored: Vec<BackupManifest> = catalog
         .lock()
         .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?
         .list_all_active_for_database(database_name)?
         .into_iter()
         .map(|row| row.manifest)
+        .filter(|m| {
+            m.engine == DatabaseEngine::MsSql
+                && m.source_id.as_deref().is_some_and(|id| {
+                    db2worm_core::source_id_key(DatabaseEngine::MsSql, id) == source_key
+                })
+        })
         .collect();
 
     let mut adopted = 0;
@@ -620,6 +629,19 @@ mod tests {
         fx.works(Log).await;
         assert_eq!(fx.stored(), 2);
         assert_eq!(fx.staged(), ["shop_LOG.trn"]);
+    }
+
+    #[tokio::test]
+    async fn a_full_of_another_server_does_not_replace_a_leftover() {
+        let mut fx = Fixture::new();
+        fx.run(Full, false, NeverReturns).await.unwrap();
+        fx.server.source_id = "mssql:sql2:default:-:shop";
+        fx.works(Full).await;
+        assert_eq!(fx.stored(), 1);
+        fx.server.source_id = "mssql:sql1:default:-:shop";
+        fx.works(Diff).await;
+        assert_eq!(fx.stored(), 3);
+        assert!(fx.staged().is_empty());
     }
 
     #[tokio::test]

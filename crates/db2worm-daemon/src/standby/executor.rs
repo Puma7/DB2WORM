@@ -2449,9 +2449,11 @@ async fn execute_single_postgres_standby_db_with_progress(
                 sync_action: "error".to_string(),
                 applied_steps: 0,
                 covered_until_utc: None,
-                checkdb_ran: false,
-                checkdb_passed: None,
-                checkdb_summary: None,
+                // A failed check needs its own incident: the next poll skips the check and would
+                // otherwise report that everything is fine again.
+                checkdb_ran: up_to_date,
+                checkdb_passed: up_to_date.then_some(false),
+                checkdb_summary: up_to_date.then(|| msg.clone()),
                 error: Some(msg),
             };
         }

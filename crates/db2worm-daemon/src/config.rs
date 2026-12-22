@@ -1111,6 +1111,24 @@ mod tests {
     }
 
     #[test]
+    fn saving_the_time_zone_keeps_a_relative_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig {
+            data_dir: PathBuf::from("data"),
+            ..Default::default()
+        };
+        cfg.server.timezone = String::new();
+        cfg.save(&path).unwrap();
+        let running = crate::load_service_config(&path).unwrap();
+        assert_eq!(running.data_dir, dir.path().join("data"));
+        let saved = DaemonConfig::load(&path).unwrap();
+        assert_eq!(saved.data_dir, PathBuf::from("data"));
+        assert_eq!(saved.server.timezone, running.server.timezone);
+        assert!(!saved.server.timezone.is_empty());
+    }
+
+    #[test]
     fn an_unused_server_schedules_in_its_own_time_zone() {
         let zoned = || {
             let mut cfg = DaemonConfig::default();

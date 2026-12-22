@@ -3946,7 +3946,7 @@ mod tests {
         for (rel_path, age_mins, src) in [
             ("pg_gap/base", 300, &base_ok),
             ("pg_gap/wal02", 299, &wal_02),
-            ("pg_gap/wal05", 5, &wal_05_detached),
+            ("pg_gap/wal05", 65, &wal_05_detached),
         ] {
             let mut m = src.clone();
             m.backup_id = BackupId::new();
