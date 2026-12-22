@@ -3484,7 +3484,9 @@ pub(super) async fn test_database_connection_handler(
                     .ok_or_else(|| {
                         say!(ui_locale, "Die Datenbank '{db_name}' gibt es auf dem SQL Server '{}' nicht.", "Database '{db_name}' not found on SQL Server '{}'.", conn.host)
                     })?;
-                let planned = if cfg.mode == OperatingMode::Production {
+                let planned = if cfg.mode == OperatingMode::Production
+                    && !db2worm_core::is_system_database(conn.engine, db_name)
+                {
                     BackupKind::Log
                 } else {
                     BackupKind::Full
@@ -4715,11 +4717,15 @@ pub(super) async fn cutover_action_handler(
 
             let has_legacy_mssql = bg_enabled_dbs
                 .iter()
-                .any(|d| d.engine == DatabaseEngine::MsSql);
+                .any(|d| {
+                    d.engine == DatabaseEngine::MsSql
+                        && !db2worm_core::is_system_database(d.engine, &d.name)
+                });
             let mssql_jobs: Vec<_> = bg_enabled_jobs
                 .iter()
                 .filter(|j| {
                     j.schedule.log_enabled
+                        && j.takes_diff_and_log(&snap)
                         && snap
                             .connections
                             .iter()

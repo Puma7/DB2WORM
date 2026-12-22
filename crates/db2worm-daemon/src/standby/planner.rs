@@ -52,6 +52,10 @@ pub fn build_standby_restore_plan(
         if m.engine != target_conn.engine {
             continue;
         }
+        // `*` means all user databases. The standby server keeps its own `master` and `msdb`.
+        if wildcard && db2worm_core::is_system_database(m.engine, &m.database_name) {
+            continue;
+        }
         if !wildcard
             && !db2worm_core::db_names_match(target_conn.engine, &m.database_name, src_trimmed)
         {

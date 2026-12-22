@@ -622,7 +622,9 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
         .into_iter()
         .filter(|t| {
             t.engine == target_conn.engine
-                && (wildcard
+                // `*` leaves the standby server its own `master` and `msdb`.
+                && ((wildcard
+                    && !db2worm_core::is_system_database(t.engine, &t.database_name))
                     || db2worm_core::db_names_match(
                         target_conn.engine,
                         &t.database_name,

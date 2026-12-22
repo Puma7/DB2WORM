@@ -428,13 +428,14 @@ pub async fn execute_scheduled_action_with_job_options(
         .await;
     }
 
-    // If this action applies to zero configured databases (e.g. LOG/DIFF on PostgreSQL-only),
-    // skip cleanly without touching alert state or pinging the heartbeat (#17)!
+    // PostgreSQL and the system databases of SQL Server get FULL backups only. If this action applies
+    // to none of the databases, skip cleanly without touching alert state or pinging the heartbeat (#17)!
     let applicable_dbs: Vec<_> = enabled_dbs
         .iter()
         .filter(|db| {
-            !(db.engine == DatabaseEngine::PostgreSql
-                && matches!(action, ScheduledAction::Diff | ScheduledAction::Log))
+            !matches!(action, ScheduledAction::Diff | ScheduledAction::Log)
+                || (db.engine == DatabaseEngine::MsSql
+                    && !db2worm_core::is_system_database(db.engine, &db.name))
         })
         .cloned()
         .collect();
@@ -2818,6 +2819,10 @@ fn resolve_live_restore_verifier(
     job_id_slug: Option<&str>,
     allow_on_source_server: bool,
 ) -> Option<LiveDbRestoreVerifier> {
+    // DBCC CHECKDB always reports errors in a copy of `master` that is not the server's own one.
+    if db.engine == DatabaseEngine::MsSql && db.name.trim().eq_ignore_ascii_case("master") {
+        return None;
+    }
     let reserve_bytes = cfg
         .server
         .min_free_disk_gb
@@ -4774,6 +4779,12 @@ mod tests {
 
         // 3) Explicit opt-in (`allow_on_source_server = true`) -> returns Some(...)
         assert!(resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), true).is_some());
+
+        let system = |name| {
+            let db = prod_conn.to_database_target(name, &crate::jobs::JobOptionsConfig::default());
+            resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), true).is_some()
+        };
+        assert!(!system("master") && system("msdb"));
 
         // 4) Dedicated off-host standby server -> returns Some(...) even with `allow_on_source_server = false`!
         let mut hotspare = prod_conn.clone();

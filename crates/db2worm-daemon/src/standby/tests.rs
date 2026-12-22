@@ -266,6 +266,16 @@ async fn health_snapshot_custom_scripts_and_standby_plans_work() {
         build_standby_restore_plan(&linux_multi, &mssql_conn, std::slice::from_ref(&manifest))
             .unwrap();
     assert_eq!(single_wild.target_database, "Mirror_eazybusiness");
+    // `*` leaves the standby server its own `master` and `msdb`.
+    let mut system_manifest = manifest.clone();
+    system_manifest.database_name = "msdb".to_string();
+    let without_system = build_standby_restore_plan(
+        &linux_multi,
+        &mssql_conn,
+        &[manifest.clone(), system_manifest],
+    )
+    .unwrap();
+    assert_eq!(without_system.target_database, "Mirror_eazybusiness");
     let multi_plan = build_standby_restore_plan(
         &linux_multi,
         &mssql_conn,

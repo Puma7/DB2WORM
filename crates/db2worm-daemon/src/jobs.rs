@@ -10,7 +10,7 @@ use db2worm_catalog::{
 use db2worm_core::{
     ArchiveCodec, BackupKind, DatabaseEngine, GIB, LZLAB_DEFAULT_PARITY_K,
     LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabCodec, LzLabProfile, db_name_key,
-    estimate_lzlab_lzf_bytes, lzlab_parity_overhead_bps, sanitize_identifier,
+    estimate_lzlab_lzf_bytes, is_system_database, lzlab_parity_overhead_bps, sanitize_identifier,
     validate_lzlab_job_settings_with_codec,
 };
 use serde::{Deserialize, Serialize};
@@ -466,6 +466,26 @@ pub struct BackupJobConfig {
     pub scripts: CustomScriptsConfig,
     pub options: JobOptionsConfig,
     pub notifications: JobNotificationConfig,
+}
+
+impl BackupJobConfig {
+    /// Whether DIFF and LOG runs have anything to do: only SQL Server has them, and its system
+    /// databases get FULL backups only.
+    #[must_use]
+    pub fn takes_diff_and_log(&self, cfg: &DaemonConfig) -> bool {
+        let is_postgres = cfg.connections.iter().any(|c| {
+            c.engine == DatabaseEngine::PostgreSql && c.id.eq_ignore_ascii_case(&self.connection_id)
+        });
+        let mut selected = self
+            .selected_databases
+            .iter()
+            .filter(|name| !name.trim().is_empty())
+            .peekable();
+        let has_only_system_databases = self.selection_mode == DatabaseSelectionMode::Selected
+            && selected.peek().is_some()
+            && selected.all(|name| is_system_database(DatabaseEngine::MsSql, name));
+        !is_postgres && !has_only_system_databases
+    }
 }
 
 impl Default for BackupJobConfig {

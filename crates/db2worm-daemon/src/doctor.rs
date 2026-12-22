@@ -1401,7 +1401,7 @@ pub async fn run_doctor_with_options(
                         locale,
                         &secrets,
                         conn.encrypt_connection,
-                        job_requires_log,
+                        job_requires_log && !db2worm_core::is_system_database(conn.engine, db_name),
                         job.options.verify_after_backup,
                     )
                     .await;
@@ -1650,7 +1650,7 @@ async fn check_database_target(
         locale,
         secrets,
         true,
-        mode == OperatingMode::Production,
+        mode == OperatingMode::Production && !db2worm_core::is_system_database(db.engine, &db.name),
         false,
     )
     .await
