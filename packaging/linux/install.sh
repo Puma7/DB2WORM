@@ -115,11 +115,11 @@ if systemctl is-active --quiet db2worm.service 2>/dev/null; then
 fi
 
 # 3. Back up existing binaries/unit and install new binaries & bundled 7-Zip (#77)
-BINS=(db2wormd db2worm-restore db2worm-watch)
+BINS=(db2wormd db2worm-restore db2worm-watch db2worm)
 if [[ -f "${SCRIPT_DIR}/7zz" ]]; then
   BINS+=(7zz)
 fi
-for bin in db2wormd db2worm-restore db2worm-watch 7zz; do
+for bin in db2wormd db2worm-restore db2worm-watch db2worm 7zz; do
   rm -f "${BIN_DIR}/${bin}.prev"
 done
 UPGRADE_IN_PROGRESS=0
@@ -173,6 +173,7 @@ UPGRADE_IN_PROGRESS=1
 install -m 0755 "${SCRIPT_DIR}/db2wormd" "${BIN_DIR}/db2wormd"
 install -m 0755 "${SCRIPT_DIR}/db2worm-restore" "${BIN_DIR}/db2worm-restore"
 install -m 0755 "${SCRIPT_DIR}/db2worm-watch" "${BIN_DIR}/db2worm-watch"
+install -m 0755 "${SCRIPT_DIR}/db2worm" "${BIN_DIR}/db2worm"
 
 if [[ -f "${SCRIPT_DIR}/7zz" ]]; then
   install -m 0755 "${SCRIPT_DIR}/7zz" "${BIN_DIR}/7zz"
@@ -297,13 +298,15 @@ fi
 
 UPGRADE_IN_PROGRESS=0
 rm -f "${UNIT_PATH}.prev"
-for bin in db2wormd db2worm-restore db2worm-watch 7zz; do
+for bin in db2wormd db2worm-restore db2worm-watch db2worm 7zz; do
   rm -f "${BIN_DIR}/${bin}.prev"
 done
 
 echo "DB2WORM ${INSTALLED_VER} installed and running. Put local unit overrides in ${DROPIN_DIR}/override.conf."
-echo "Next steps (headless Linux):"
-echo "  Status : sudo -u ${SERVICE_USER} db2wormd status --config ${CONFIG_PATH}"
-echo "  Doctor : sudo -u ${SERVICE_USER} db2wormd doctor --config ${CONFIG_PATH}"
-echo "  Auth   : sudo -u ${SERVICE_USER} db2wormd auth set --config ${CONFIG_PATH} --generate && sudo systemctl restart db2worm"
-echo "  Web UI : http://${HEALTH_ADDR} (or remotely: ssh -L 8742:127.0.0.1:8742 <user>@<host>)"
+echo
+echo "Next steps:"
+echo "  sudo db2worm           Menu for everything below"
+echo "  sudo db2worm web       How to open the web interface"
+echo "  sudo db2worm password  Protect the web interface with a password"
+echo "  sudo db2worm status    Is everything backed up?"
+echo "  sudo db2worm check     System check"

@@ -182,36 +182,51 @@ Die Release-Dateien brauchen glibc 2.31 oder neuer (Debian 11+, Ubuntu 20.04+, R
 - **Große Datenbanken:** Ein einzelner Backup-, Restore-, `CHECKDB`- oder 7-Zip-Befehl darf 4 Stunden laufen. Mit `DB2WORM_LONG_COMMAND_TIMEOUT_HOURS` (1–168) in `/etc/db2worm/db2worm.env` hebst du die Grenze an. Unter Windows setzt du sie als Systemumgebungsvariable. Starte danach den Dienst neu.
 
 ```bash
-# Kompakte Terminal-Übersicht ohne Runtime-Overhead (--lang de oder --json)
-sudo -u db2worm db2wormd status --config /etc/db2worm/db2worm.toml --lang de
-
-# Nicht-destruktive 6-Barrieren-Vorprüfung (gibt niemals Geheimnisse aus)
-sudo -u db2worm db2wormd doctor --config /etc/db2worm/db2worm.toml --lang de
-
-# Kompressions-Benchmark (7-Zip vs ZIP) mit Ziel-DB-Prognose & Historie inkl. 7-Zip-Version
-sudo -u db2worm db2wormd benchmark-compression --config /etc/db2worm/db2worm.toml --projected-db-gb 120 --lang de
-
-# Live-Upload-Speed-Benchmark (64 KiB × 1 vs. Adaptive Large-MTU × N Streams) inkl. Engpass-Diagnose & Historie
-sudo -u db2worm db2wormd benchmark-upload --config /etc/db2worm/db2worm.toml --mib 32 --streams 4 --lang de
-
-# Admin-Token ausschließlich per CLI verschlüsselt im Tresor setzen (mind. 16 Zeichen, nie via argv)
-sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
-# Oder eigenes Token über stdin übergeben:
-printf '%s\n' "$TOKEN" | sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --stdin
-sudo -u db2worm db2wormd auth status --config /etc/db2worm/db2worm.toml   # zeigt Quelle: env / vault / none
-sudo -u db2worm db2wormd auth clear  --config /etc/db2worm/db2worm.toml   # entfernt Tresor-Token
-
-# Dienst nach jeder Token-Änderung neu starten, damit die Änderung greift:
-sudo systemctl restart db2worm
+sudo db2worm              # Menü für alles Folgende
+sudo db2worm status       # Ist alles gesichert? (--json für Skripte)
+sudo db2worm check        # Systemprüfung: Speicher, Datenbanken, Verschlüsselung
+sudo db2worm web          # So öffnest du die Weboberfläche auf deinem Computer
+sudo db2worm password     # Neues Passwort für die Weboberfläche, danach Neustart
+sudo db2worm support      # Support-Paket ohne Passwörter speichern
+sudo db2worm sheet        # Notfallblatt zum Ausdrucken speichern
+sudo db2worm logs         # Letzte Meldungen des Dienstes
+sudo db2worm restart      # Dienst neu starten
 ```
 
-> **Warnung — `sudo db2wormd auth set` niemals als `root` ausführen:** Nutze immer `sudo -u db2worm`. Ein Lauf als `root` erzeugt `0600 root:root`-Tresordateien (`.vault.key`, `.vault.lock`, `secrets.enc.json`) unter `/var/lib/db2worm`, wodurch `db2worm.service` (`User=db2worm`) beim Neustart Fail-Closed verweigert.
+Der Befehl spricht Deutsch oder Englisch je nach Systemsprache und Einstellung in der Weboberfläche; `--lang en` direkt nach `db2worm` wählt die Sprache fest. Alle Aufrufe laufen als Dienstbenutzer `db2worm` mit `/etc/db2worm/db2worm.toml` und den Geheimnissen aus `/etc/db2worm/db2worm.env`.
+
+<details>
+<summary>Befehle für Fortgeschrittene</summary>
+
+Diese Befehle nehmen alle Optionen von `db2wormd` an; `--config` ergänzt `db2worm` selbst.
+
+```bash
+# Kompressions-Benchmark (7-Zip vs ZIP) mit Ziel-DB-Prognose
+sudo db2worm benchmark-compression --projected-db-gb 120
+
+# Upload-Benchmark (64 KiB × 1 vs. Adaptive Large-MTU × N Streams)
+sudo db2worm benchmark-upload --mib 32 --streams 4
+
+# Eigenes Admin-Token über stdin setzen (mind. 16 Zeichen), Quelle anzeigen, entfernen
+printf '%s\n' "$TOKEN" | sudo db2worm auth set --stdin
+sudo db2worm auth status
+sudo db2worm auth clear
+sudo db2worm restart
+
+# Frühere Konfigurationen anzeigen und die letzte zurückholen
+sudo db2worm config history
+sudo db2worm config rollback
+```
+
+</details>
+
+> **`db2wormd` nicht direkt als `root` ausführen:** `root` legt Tresordateien an, die der Dienst nicht lesen kann, und der Dienst startet dann nicht mehr. `sudo db2worm …` wechselt selbst zum Dienstbenutzer.
 
 **Drei sichere Wege zur Linux-Web-UI aus der Ferne:**
 
 1. **SSH-Portweiterleitung (null offene Ports):** `ssh -L 8742:127.0.0.1:8742 user@db-server` -> lokal `http://127.0.0.1:8742` öffnen.
-2. **Tailscale Serve (automatisches Tailnet-HTTPS + Tresor-Login):** `bind_addr = "127.0.0.1:8742"` belassen, per `sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate` + Neustart schützen, dann `tailscale serve --bg 8742` ausführen (`db2wormd` erzwingt das Login auch auf Loopback sobald ein Token aktiv ist und setzt bei `X-Forwarded-Proto: https` automatisch `; Secure` auf Session-Cookies).
-3. **Direkte Tailscale-IP:** `bind_addr = "100.x.y.z:8742"` zusammen mit `sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate` (jeder Nicht-Loopback-Bind verweigert den Start ohne Admin-Token, und `tailscale_strict` blockiert `0.0.0.0`/LAN-Binds).
+2. **Tailscale Serve (automatisches Tailnet-HTTPS + Tresor-Login):** `bind_addr = "127.0.0.1:8742"` belassen, per `sudo db2worm password` schützen, dann `tailscale serve --bg 8742` ausführen (`db2wormd` erzwingt das Login auch auf Loopback sobald ein Token aktiv ist und setzt bei `X-Forwarded-Proto: https` automatisch `; Secure` auf Session-Cookies).
+3. **Direkte Tailscale-IP:** `bind_addr = "100.x.y.z:8742"` zusammen mit `sudo db2worm password` (jeder Nicht-Loopback-Bind verweigert den Start ohne Admin-Token, und `tailscale_strict` blockiert `0.0.0.0`/LAN-Binds).
 
 > **Fail-Closed-Auth & Brute-Force-Alarmierung:** `DB2WORM_ADMIN_TOKEN` (Env-Variable) hat Vorrang vor dem Tresor. Ist eine vorhandene `secrets.enc.json` unlesbar oder korrupt, verweigert `db2wormd` den Start statt die Anmeldung stillschweigend abzuschalten. `/api/secrets/*` kann `DB2WORM_ADMIN_TOKEN` niemals lesen, ändern oder löschen. Sowohl `/login` als auch API-`Authorization: Bearer`-Header erzwingen Brute-Force-Rate-Limiting (`429`), Audit-Logging und gethrottelte `CRITICAL`-Sicherheitsalarme (Webhook / Telegram / SMTP). `db2wormd doctor` prüft zusätzlich den Web-UI-Bind-Schutz (`web_ui_bind_guard`) und die Remote-Auth-Bereitschaft.
 

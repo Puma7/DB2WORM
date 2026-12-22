@@ -182,36 +182,51 @@ The release binaries need glibc 2.31 or newer (Debian 11+, Ubuntu 20.04+, RHEL 9
 - **Large databases:** A single backup, restore, `CHECKDB` or 7-Zip command may run for 4 hours. Set `DB2WORM_LONG_COMMAND_TIMEOUT_HOURS` (1–168) in `/etc/db2worm/db2worm.env` to raise this limit. On Windows, set it as a system environment variable. Restart the service afterwards.
 
 ```bash
-# Compact zero-runtime terminal dashboard (--lang de or --json for scripting)
-sudo -u db2worm db2wormd status --config /etc/db2worm/db2worm.toml
-
-# Non-destructive 6-barrier pre-flight audit (never prints secrets)
-sudo -u db2worm db2wormd doctor --config /etc/db2worm/db2worm.toml
-
-# Benchmark 7-Zip vs ZIP compression, project archive size/duration, and record history (incl. 7-Zip version)
-sudo -u db2worm db2wormd benchmark-compression --config /etc/db2worm/db2worm.toml --projected-db-gb 120
-
-# Benchmark live storage upload speed (64 KiB × 1 vs Adaptive Large-MTU × N streams) with bottleneck diagnosis & history
-sudo -u db2worm db2wormd benchmark-upload --config /etc/db2worm/db2worm.toml --mib 32 --streams 4
-
-# Configure a CLI-only encrypted Vault admin token (min. 16 chars; never passed in argv)
-sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate
-# Or pipe a custom token via stdin:
-printf '%s\n' "$TOKEN" | sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --stdin
-sudo -u db2worm db2wormd auth status --config /etc/db2worm/db2worm.toml   # shows source: env / vault / none
-sudo -u db2worm db2wormd auth clear  --config /etc/db2worm/db2worm.toml   # removes Vault token
-
-# Restart db2worm after changing/clearing the admin token so the daemon loads it:
-sudo systemctl restart db2worm
+sudo db2worm              # Menu for everything below
+sudo db2worm status       # Is everything backed up? (--json for scripts)
+sudo db2worm check        # System check: storage, databases, encryption
+sudo db2worm web          # How to open the web interface on your computer
+sudo db2worm password     # New password for the web interface, then a restart
+sudo db2worm support      # Save a support bundle without passwords
+sudo db2worm sheet        # Save the printable emergency sheet
+sudo db2worm logs         # Latest messages of the service
+sudo db2worm restart      # Restart the service
 ```
 
-> **Warning — never run `sudo db2wormd auth set` as `root`:** Always use `sudo -u db2worm`. Running `auth set` as `root` creates `0600 root:root` vault files (`.vault.key`, `.vault.lock`, `secrets.enc.json`) under `/var/lib/db2worm`, causing `db2worm.service` (`User=db2worm`) to fail closed on restart.
+The command speaks English or German, following the system language and the setting in the web interface; `--lang de` right after `db2worm` picks one. Every call runs as the service user `db2worm` with `/etc/db2worm/db2worm.toml` and the secrets from `/etc/db2worm/db2worm.env`.
+
+<details>
+<summary>Advanced commands</summary>
+
+These commands accept all options of `db2wormd`; `db2worm` adds `--config` itself.
+
+```bash
+# Compression benchmark (7-Zip vs ZIP) with a projection for your database size
+sudo db2worm benchmark-compression --projected-db-gb 120
+
+# Upload benchmark (64 KiB × 1 vs. Adaptive Large-MTU × N streams)
+sudo db2worm benchmark-upload --mib 32 --streams 4
+
+# Set your own admin token via stdin (min. 16 characters), show its source, remove it
+printf '%s\n' "$TOKEN" | sudo db2worm auth set --stdin
+sudo db2worm auth status
+sudo db2worm auth clear
+sudo db2worm restart
+
+# List earlier configurations and restore the latest one
+sudo db2worm config history
+sudo db2worm config rollback
+```
+
+</details>
+
+> **Do not run `db2wormd` directly as `root`:** `root` creates vault files the service cannot read, and the service then refuses to start. `sudo db2worm …` switches to the service user by itself.
 
 **Three Safe Ways to Open the Linux Web UI Remotely:**
 
 1. **SSH Port Forwarding (zero exposed ports):** `ssh -L 8742:127.0.0.1:8742 user@db-server` -> open `http://127.0.0.1:8742`.
-2. **Tailscale Serve (automatic Tailnet HTTPS + Vault login):** keep `bind_addr = "127.0.0.1:8742"`, set a Vault admin token via `sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate` + restart, then run `tailscale serve --bg 8742` (`db2wormd` enforces login even on loopback when a token is configured and automatically adds `; Secure` to session cookies via `X-Forwarded-Proto: https`).
-3. **Direct Tailscale IP Bind:** set `bind_addr = "100.x.y.z:8742"` together with `sudo -u db2worm db2wormd auth set --config /etc/db2worm/db2worm.toml --generate` (non-loopback binds refuse startup without an admin token, and `tailscale_strict` blocks `0.0.0.0` / LAN binds).
+2. **Tailscale Serve (automatic Tailnet HTTPS + Vault login):** keep `bind_addr = "127.0.0.1:8742"`, set a Vault admin token via `sudo db2worm password`, then run `tailscale serve --bg 8742` (`db2wormd` enforces login even on loopback when a token is configured and automatically adds `; Secure` to session cookies via `X-Forwarded-Proto: https`).
+3. **Direct Tailscale IP Bind:** set `bind_addr = "100.x.y.z:8742"` together with `sudo db2worm password` (non-loopback binds refuse startup without an admin token, and `tailscale_strict` blocks `0.0.0.0` / LAN binds).
 
 > **Fail-Closed Auth & Brute-Force Protection:** `DB2WORM_ADMIN_TOKEN` (env var) takes precedence over the encrypted Vault. If an existing `secrets.enc.json` vault is unreadable or corrupt, `db2wormd` refuses to start instead of silently disabling login. `/api/secrets/*` can never read, edit, or delete `DB2WORM_ADMIN_TOKEN`. Both `/login` and API `Authorization: Bearer` headers enforce sliding-window brute-force rate limiting (`429`), audit logging, and throttled `CRITICAL` security alerts (Webhook / Telegram / SMTP). `db2wormd doctor` also verifies the Web UI bind guard (`web_ui_bind_guard`) and remote admin token readiness.
 

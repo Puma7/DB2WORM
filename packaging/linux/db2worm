@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+# DB2WORM command for Linux servers: short commands and a menu instead of
+# `sudo -u db2worm db2wormd <command> --config /etc/db2worm/db2worm.toml`.
+#
+# Every db2wormd call runs as the service user, never as root: files that root creates in the
+# vault or data directory are unreadable for the service.
+set -euo pipefail
+
+CONFIG="/etc/db2worm/db2worm.toml"
+ENV_FILE="/etc/db2worm/db2worm.env"
+SERVICE_USER="db2worm"
+UNIT="db2worm.service"
+DAEMON="/usr/local/bin/db2wormd"
+
+# Internal step, already running as the service user: read the secrets file like systemd does
+# and start db2wormd. The file is read as data and never executed.
+if [[ "${1:-}" == "--as-service-user" ]]; then
+  shift
+  if [[ -r "${ENV_FILE}" ]]; then
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      line="${line%$'\r'}"
+      if [[ "${line}" =~ ^[[:space:]]*(DB2WORM_[A-Z0-9_]+)=(.*)$ ]]; then
+        name="${BASH_REMATCH[1]}"
+        value="${BASH_REMATCH[2]}"
+        value="${value%"${value##*[![:space:]]}"}"
+        if [[ "${value}" =~ ^\"(.*)\"$ || "${value}" =~ ^\'(.*)\'$ ]]; then
+          value="${BASH_REMATCH[1]}"
+        fi
+        export "${name}=${value}"
+      fi
+    done < "${ENV_FILE}"
+  fi
+  exec "${DAEMON}" "$@"
+fi
+
+LANG_CODE=""
+if [[ "${1:-}" == "--lang" ]]; then
+  LANG_CODE="${2:-}"
+  if [[ "${LANG_CODE}" != "de" && "${LANG_CODE}" != "en" ]]; then
+    echo "Use --lang de or --lang en." >&2
+    exit 2
+  fi
+  shift 2
+elif [[ "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" == de* ]]; then
+  LANG_CODE="de"
+fi
+
+# Service files are only readable for the service user, so ask for administrator rights once.
+if [[ "${EUID}" -ne 0 && "${1:-}" != "help" && "${1:-}" != "--help" && "${1:-}" != "-h" ]]; then
+  if ! command -v sudo >/dev/null 2>&1; then
+    echo "Administrator rights are needed. Run this command as root." >&2
+    exit 1
+  fi
+  exec sudo -- "${BASH_SOURCE[0]}" ${LANG_CODE:+--lang "${LANG_CODE}"} "$@"
+fi
+
+config_value() {
+  sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "${CONFIG}" 2>/dev/null | head -n 1 || true
+}
+
+if [[ -z "${LANG_CODE}" ]]; then
+  LANG_CODE="$(config_value locale)"
+  [[ "${LANG_CODE}" == "de" ]] || LANG_CODE="en"
+fi
+
+# say "Deutsch" "English"
+say() {
+  if [[ "${LANG_CODE}" == "de" ]]; then printf '%s\n' "$1"; else printf '%s\n' "$2"; fi
+}
+
+run_daemon() {
+  runuser -u "${SERVICE_USER}" -- "${BASH_SOURCE[0]}" --as-service-user "$@"
+}
+
+require_install() {
+  if [[ ! -x "${DAEMON}" || ! -f "${CONFIG}" ]]; then
+    say "DB2WORM ist hier nicht vollständig installiert. Führe im entpackten Ordner sudo ./install.sh aus." \
+      "DB2WORM is not fully installed here. Run sudo ./install.sh in the extracted folder." >&2
+    exit 1
+  fi
+}
+
+# confirm "Deutsch" "English": needs a typed yes; anything else, also no terminal, means no.
+confirm() {
+  local answer=""
+  say "$1 [j/N]" "$2 [y/N]"
+  read -r answer || true
+  [[ "${answer}" =~ ^([jJyY]|[jJ]a|[yY]es)$ ]]
+}
+
+cmd_status() {
+  if ! systemctl is-active --quiet "${UNIT}"; then
+    say "ACHTUNG: Der Dienst läuft nicht, es wird nichts gesichert. Starten: sudo db2worm restart" \
+      "WARNING: The service is not running, nothing is backed up. Start it: sudo db2worm restart" >&2
+  fi
+  run_daemon status --config "${CONFIG}" --lang "${LANG_CODE}" "$@"
+}
+
+cmd_check() {
+  run_daemon doctor --config "${CONFIG}" --lang "${LANG_CODE}" "$@"
+}
+
+cmd_restart() {
+  say "Der Dienst startet neu. Eine laufende Sicherung bekommt bis zu 2 Minuten, um fertig zu werden." \
+    "The service restarts. A running backup gets up to 2 minutes to finish."
+  if systemctl restart "${UNIT}"; then
+    say "Der Dienst läuft." "The service is running."
+  else
+    say "Der Dienst ist nicht gestartet. Den Grund zeigt: sudo db2worm logs" \
+      "The service did not start. To see why: sudo db2worm logs" >&2
+    return 1
+  fi
+}
+
+cmd_password() {
+  if ! confirm "Neues Passwort für die Weboberfläche erzeugen? Das alte gilt danach nicht mehr, und der Dienst startet neu." \
+    "Create a new web password? The old one stops working and the service restarts."; then
+    say "Abgebrochen, nichts geändert." "Cancelled, nothing changed."
+    return 0
+  fi
+  run_daemon auth set --config "${CONFIG}" --generate || return 1
+  cmd_restart
+}
+
+# save_output <file> <db2wormd arguments…>: the file belongs to the person who called sudo.
+save_output() {
+  local file="$1" writer="${SUDO_USER:-root}" tmp
+  shift
+  tmp="$(mktemp)" || return 1
+  # An unfinished export must not look like a finished file.
+  if ! run_daemon "$@" > "${tmp}"; then
+    rm -f "${tmp}"
+    return 1
+  fi
+  # shellcheck disable=SC2016
+  if ! runuser -u "${writer}" -- bash -c 'umask 077; set -C; cat > "$1"' _ "${file}" < "${tmp}"; then
+    rm -f "${tmp}"
+    say "Die Datei ${file} konnte nicht angelegt werden. Wechsle in deinen eigenen Ordner (cd) oder nenne einen anderen Dateinamen." \
+      "Could not create ${file}. Change to your own folder (cd) or give another file name." >&2
+    return 1
+  fi
+  rm -f "${tmp}"
+  say "Gespeichert: $(realpath "${file}")" "Saved: $(realpath "${file}")"
+}
+
+cmd_support() {
+  say "Das Support-Paket wird erstellt. Passwörter und echte Adressen sind darin nicht enthalten." \
+    "Creating the support bundle. It contains no passwords and no real addresses."
+  save_output "${1:-db2worm-support-$(date +%Y%m%d-%H%M%S).json}" support-bundle --config "${CONFIG}"
+}
+
+cmd_sheet() {
+  local name="db2worm-emergency-sheet"
+  if [[ "${LANG_CODE}" == "de" ]]; then name="db2worm-notfallblatt"; fi
+  save_output "${1:-${name}-$(date +%Y%m%d-%H%M%S).html}" \
+    recovery-sheet --config "${CONFIG}" --lang "${LANG_CODE}" --format html
+}
+
+cmd_logs() {
+  journalctl -u "${UNIT}" --no-pager -n "${1:-50}"
+}
+
+cmd_web() {
+  local addr port host
+  addr="$(config_value bind_addr)"
+  addr="${addr:-127.0.0.1:8742}"
+  port="${addr##*:}"
+  host="$(hostname)"
+  case "${addr}" in
+    127.*|localhost:*|"[::1]:"*)
+      say "Die Weboberfläche ist nur auf diesem Server erreichbar. So öffnest du sie auf deinem Computer:" \
+        "The web interface is only reachable on this server. To open it on your computer:"
+      say "  1. Dort in einem Terminal eingeben: ssh -L ${port}:${addr} ${SUDO_USER:-user}@${host}" \
+        "  1. Type there in a terminal: ssh -L ${port}:${addr} ${SUDO_USER:-user}@${host}"
+      say "  2. Das Fenster offen lassen und im Browser http://127.0.0.1:${port} aufrufen." \
+        "  2. Keep that window open and browse to http://127.0.0.1:${port}."
+      ;;
+    0.0.0.0:*|"[::]:"*) say "Weboberfläche: http://${host}:${port}" "Web interface: http://${host}:${port}" ;;
+    *) say "Weboberfläche: http://${addr}" "Web interface: http://${addr}" ;;
+  esac
+}
+
+usage() {
+  if [[ "${LANG_CODE}" == "de" ]]; then
+    cat <<'EOF'
+Aufruf: sudo db2worm [Befehl]     (ohne Befehl erscheint ein Menü)
+
+  status            Ist alles gesichert?
+  check             Systemprüfung: Speicher, Datenbanken, Verschlüsselung
+  web               So öffnest du die Weboberfläche
+  password          Neues Passwort für die Weboberfläche
+  support [Datei]   Support-Paket ohne Passwörter speichern
+  sheet [Datei]     Notfallblatt zum Ausdrucken speichern
+  logs [Zeilen]     Letzte Meldungen des Dienstes
+  restart           Dienst neu starten
+
+Für Fortgeschrittene, mit allen Optionen von db2wormd:
+  auth, config, run-once, run-standby, test-storage, recovery-sheet,
+  support-bundle, benchmark-compression, benchmark-upload, recommend-lzlab
+
+Sprache: sudo db2worm --lang en …
+EOF
+  else
+    cat <<'EOF'
+Usage: sudo db2worm [command]     (no command opens a menu)
+
+  status            Is everything backed up?
+  check             System check: storage, databases, encryption
+  web               How to open the web interface
+  password          New password for the web interface
+  support [file]    Save a support bundle without passwords
+  sheet [file]      Save the printable emergency sheet
+  logs [lines]      Latest messages of the service
+  restart           Restart the service
+
+Advanced, with all options of db2wormd:
+  auth, config, run-once, run-standby, test-storage, recovery-sheet,
+  support-bundle, benchmark-compression, benchmark-upload, recommend-lzlab
+
+Language: sudo db2worm --lang de …
+EOF
+  fi
+}
+
+menu() {
+  local choice
+  while true; do
+    echo
+    say "DB2WORM: Was möchtest du tun?" "DB2WORM: What would you like to do?"
+    say "  1) Status: Ist alles gesichert?" "  1) Status: is everything backed up?"
+    say "  2) Systemprüfung" "  2) System check"
+    say "  3) Weboberfläche öffnen" "  3) Open the web interface"
+    say "  4) Neues Passwort für die Weboberfläche" "  4) New password for the web interface"
+    say "  5) Support-Paket speichern" "  5) Save a support bundle"
+    say "  6) Notfallblatt speichern" "  6) Save the emergency sheet"
+    say "  7) Letzte Meldungen anzeigen" "  7) Show the latest messages"
+    say "  8) Dienst neu starten" "  8) Restart the service"
+    say "  0) Beenden" "  0) Quit"
+    read -r -p "> " choice || return 0
+    echo
+    # A failed entry has printed its reason; the menu stays open.
+    case "${choice}" in
+      1) cmd_status || true ;;
+      2) cmd_check || true ;;
+      3) cmd_web || true ;;
+      4) cmd_password || true ;;
+      5) cmd_support || true ;;
+      6) cmd_sheet || true ;;
+      7) cmd_logs || true ;;
+      8) cmd_restart || true ;;
+      0|q) return 0 ;;
+      *) say "Bitte eine Zahl von 0 bis 8 eingeben." "Please enter a number from 0 to 8." ;;
+    esac
+  done
+}
+
+command="${1:-}"
+if [[ $# -gt 0 ]]; then shift; fi
+case "${command}" in
+  help|--help|-h) usage; exit 0 ;;
+esac
+require_install
+case "${command}" in
+  "")
+    if [[ -t 0 ]]; then menu; else usage; fi
+    ;;
+  status) cmd_status "$@" ;;
+  check|doctor) cmd_check "$@" ;;
+  web) cmd_web ;;
+  password) cmd_password ;;
+  support) cmd_support "$@" ;;
+  sheet) cmd_sheet "$@" ;;
+  logs) cmd_logs "$@" ;;
+  restart) cmd_restart ;;
+  auth|config|run-once|run-standby|test-storage|recovery-sheet|support-bundle|benchmark-compression|benchmark-upload|recommend-lzlab)
+    if [[ $# -eq 0 && ( "${command}" == "auth" || "${command}" == "config" ) ]]; then
+      run_daemon "${command}" --help
+    else
+      run_daemon "${command}" "$@" --config "${CONFIG}"
+    fi
+    ;;
+  *)
+    say "Unbekannter Befehl: ${command}" "Unknown command: ${command}" >&2
+    echo >&2
+    usage >&2
+    exit 2
+    ;;
+esac

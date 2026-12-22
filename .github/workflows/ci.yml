@@ -39,8 +39,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Test release automation scripts
+      - name: Test release automation and Linux command scripts
         run: python3 -B -m unittest discover -s .github/scripts -p "test_*.py" -v
+
+      - name: Check Linux shell scripts
+        run: shellcheck packaging/linux/install.sh packaging/linux/db2worm
 
       - name: Classify changed paths and build dynamic mutation matrix
         id: filter

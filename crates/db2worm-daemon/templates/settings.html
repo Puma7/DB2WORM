@@ -1952,7 +1952,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
   <div class="small muted" style="margin-top:10px;">
     {% if is_de %}Auch ohne Web-UI per Konsole verfügbar:{% else %}Also available headless from the CLI:{% endif %}
-    <code>db2wormd support-bundle --config db2worm.toml --days 7 --output db2worm-support.json</code>
+    <code>sudo db2worm support</code> (Linux) · <code>db2wormd support-bundle --config db2worm.toml --days 7 --output db2worm-support.json</code>
   </div>
 </div>
 
@@ -2005,7 +2005,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   <div id="config-rollback-result" class="inline-result" role="status" aria-live="polite"></div>
   <div class="small muted" style="margin-top:10px;">
     {% if is_de %}Auch per CLI im Notfall (selbst bei defekter <code>db2worm.toml</code>):{% else %}Also available via CLI (even to rescue a hand-broken <code>db2worm.toml</code>):{% endif %}
-    <code>db2wormd config history</code> · <code>db2wormd config rollback</code>
+    <code>sudo db2worm config history</code> · <code>sudo db2worm config rollback</code> (Linux) · <code>db2wormd config rollback</code>
   </div>
 </div>
 

@@ -334,11 +334,11 @@ jobs:
           cp LICENSE dist-linux/LICENSE
           cp COMMERCIAL-LICENSE.md dist-linux/COMMERCIAL-LICENSE.md
           cp tmp-7z/License.txt dist-linux/7-Zip-License.txt
-          cp packaging/linux/install.sh dist-linux/
-          chmod +x dist-linux/install.sh dist-linux/7zz
+          cp packaging/linux/install.sh packaging/linux/db2worm dist-linux/
+          chmod +x dist-linux/install.sh dist-linux/db2worm dist-linux/7zz
           tar -czf "db2worm-${TAG}-linux-x64.tar.gz" -C dist-linux .
           tar_entries="$(tar -tzf "db2worm-${TAG}-linux-x64.tar.gz")"
-          for req in LICENSE COMMERCIAL-LICENSE.md 7-Zip-License.txt; do
+          for req in LICENSE COMMERCIAL-LICENSE.md 7-Zip-License.txt install.sh db2worm; do
             grep -qxE "(\./)?${req}" <<< "${tar_entries}" || { echo "Linux tarball missing ${req}" >&2; exit 1; }
           done
 
