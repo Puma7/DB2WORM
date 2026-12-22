@@ -2716,6 +2716,18 @@ pub async fn run_daemon_server_with_ready(
         let prune_state_blocking = Arc::clone(&prune_state);
         let _ = tokio::task::spawn_blocking(move || {
             let cleaned = cleanup_stale_staging_dirs(&cleanup_data_dir, &custom_staging_roots);
+            let leftovers = pipeline::report_leftovers(&cleanup_data_dir, &custom_staging_roots);
+            for detail in leftovers {
+                warn!(operation_id = %op_id, "{detail}");
+                if let Ok(cat) = prune_state_blocking.catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "staging.leftover_found",
+                        "W_STAGING_LEFTOVER",
+                        detail,
+                    ));
+                }
+            }
             if cleaned > 0
                 && let Ok(cat) = prune_state_blocking.catalog.lock()
             {

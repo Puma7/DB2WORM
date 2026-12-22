@@ -8,8 +8,8 @@ use db2worm_core::{
     sanitize_identifier,
 };
 use db2worm_db_mssql::{
-    CheckDbReport, MsSqlBackupOptions, MsSqlClient, MsSqlConfig, MsSqlDbFileAllocation,
-    MsSqlStepRecovery, MsSqlVolumeInfo, SqlCompressionArg, TargetDbState,
+    BackupCommit, CheckDbReport, ForeignBackupRecord, MsSqlBackupOptions, MsSqlClient, MsSqlConfig,
+    MsSqlDbFileAllocation, MsSqlStepRecovery, MsSqlVolumeInfo, SqlCompressionArg, TargetDbState,
     build_mssql_restore_step_sql_with_checksum, evaluate_database_readiness,
     format_mssql_actionable_error,
 };
@@ -213,10 +213,113 @@ impl MsSqlBackupProducer {
         cfg.ca_cert_path = self.target.ca_cert_path.clone();
         Ok(cfg)
     }
+
+    fn backup_options(&self, copy_only: bool) -> MsSqlBackupOptions {
+        MsSqlBackupOptions {
+            copy_only,
+            compression: match self.options.sql_compression {
+                SqlServerCompressionMode::Compress => SqlCompressionArg::Compress,
+                SqlServerCompressionMode::DoNotCompress => SqlCompressionArg::DoNotCompress,
+                SqlServerCompressionMode::ServerDefault => SqlCompressionArg::ServerDefault,
+            },
+            checksum: self.options.checksum,
+            verify_after_backup: self.options.verify_after_backup,
+        }
+    }
+}
+
+/// Says which foreign backup broke the chain and what repairs it.
+fn describe_foreign_backups(
+    database_name: &str,
+    kind: BackupKind,
+    foreign: &[ForeignBackupRecord],
+) -> String {
+    let newest = foreign.first().map_or_else(String::new, |f| {
+        let device = if f.device_path.trim().is_empty() {
+            "an unnamed device"
+        } else {
+            f.device_path.as_str()
+        };
+        format!(" (the newest at {} to '{device}')", f.finish_date)
+    });
+    let (made, effect, next_step) = if kind == BackupKind::Diff {
+        (
+            "FULL",
+            "new DIFF backups build on a FULL that DB2WORM does not have",
+            "run a FULL backup with DB2WORM",
+        )
+    } else {
+        (
+            "LOG",
+            "a part of the log is missing in DB2WORM's chain",
+            "run a DIFF or FULL backup with DB2WORM",
+        )
+    };
+    format!(
+        "Broken backup chain of '{database_name}': another program made {} {made} backup(s){newest}, so {effect}. Next step: {next_step}; then keep the other program from making anything but copy-only backups",
+        foreign.len()
+    )
 }
 
 #[async_trait]
 impl BackupProducer for MsSqlBackupProducer {
+    fn source_identity(&self, database_name: &str) -> Option<(DatabaseEngine, String)> {
+        Some((
+            DatabaseEngine::MsSql,
+            build_source_id(&self.target, database_name),
+        ))
+    }
+
+    async fn read_finished_backup(
+        &self,
+        database_name: &str,
+        native_file: &Path,
+    ) -> Result<ProducedBackup, PipelineError> {
+        let (Some(staging_dir), Some(file_name)) = (
+            native_file.parent(),
+            native_file.file_name().and_then(|n| n.to_str()),
+        ) else {
+            return Err(PipelineError::Producer(format!(
+                "'{}' is not a backup file",
+                native_file.display()
+            )));
+        };
+        let (daemon_dir, server_dir, _) = resolve_mssql_staging_paths(&self.target, staging_dir)?;
+        let server_file = join_remote_server_path(&server_dir, file_name);
+        let mut client = MsSqlClient::connect(&self.build_client_config()?)
+            .await
+            .map_err(|e| PipelineError::Producer(format!("MS SQL connect failed: {e}")))?;
+        let header = client
+            .read_finished_backup(
+                database_name,
+                &server_file.to_string_lossy(),
+                self.backup_options(false),
+            )
+            .await
+            .map_err(|e| PipelineError::Producer(e.to_string()))?;
+        if header.is_damaged || !header.database_name.eq_ignore_ascii_case(database_name) {
+            return Err(PipelineError::Producer(format!(
+                "'{file_name}' holds a damaged backup or one of another database ('{}')",
+                header.database_name
+            )));
+        }
+        let local_file_path = daemon_dir.join(file_name);
+        Ok(ProducedBackup {
+            engine: DatabaseEngine::MsSql,
+            database_name: database_name.to_string(),
+            backup_kind: header.backup_kind,
+            is_copy_only: header.is_copy_only,
+            original_size_bytes: std::fs::metadata(&local_file_path)?.len(),
+            local_file_path,
+            sidecar_files: Vec::new(),
+            original_file_name: file_name.to_string(),
+            mssql_lsn: Some(header.to_manifest_lsn()),
+            source_id: Some(build_source_id(&self.target, database_name)),
+            pg_globals_status: None,
+            pg_pitr: None,
+        })
+    }
+
     async fn produce_backup(
         &self,
         database_name: &str,
@@ -373,20 +476,22 @@ impl BackupProducer for MsSqlBackupProducer {
                         warn!(
                             database = database_name,
                             foreign_count = foreign.len(),
-                            "Detected recent non-copy-only foreign backup outside DB2WORM staging root"
+                            "{}",
+                            describe_foreign_backups(database_name, effective_kind, &foreign)
                         );
                     }
                     BrokenChainBehavior::GenerateError => {
-                        return Err(PipelineError::Producer(format!(
-                            "Broken backup chain detected for '{database_name}': {} competing non-copy-only backup(s) found outside DB2WORM staging root (#89)",
-                            foreign.len()
+                        return Err(PipelineError::Producer(describe_foreign_backups(
+                            database_name,
+                            effective_kind,
+                            &foreign,
                         )));
                     }
                     BrokenChainBehavior::MakeFullBackup => {
                         if effective_copy_only {
                             return Err(PipelineError::Producer(format!(
-                                "Broken backup chain detected for '{database_name}': {} competing non-copy-only backup(s) found, and copy_only = true prevents auto-upgrading to a regular FULL (#66)",
-                                foreign.len()
+                                "{}. This job makes copy-only backups, so it cannot make that FULL itself",
+                                describe_foreign_backups(database_name, effective_kind, &foreign)
                             )));
                         }
                         warn!(
@@ -470,11 +575,6 @@ impl BackupProducer for MsSqlBackupProducer {
         let daemon_file_path = daemon_dir.join(&file_name);
         let server_out_str = server_file_path.to_string_lossy().into_owned();
 
-        let sql_comp = match self.options.sql_compression {
-            SqlServerCompressionMode::Compress => SqlCompressionArg::Compress,
-            SqlServerCompressionMode::DoNotCompress => SqlCompressionArg::DoNotCompress,
-            SqlServerCompressionMode::ServerDefault => SqlCompressionArg::ServerDefault,
-        };
         let is_irreplaceable_log = effective_kind == BackupKind::Log && !effective_copy_only;
         let is_regular_full = effective_kind == BackupKind::Full && !effective_copy_only;
         let committed_path = daemon_file_path.clone();
@@ -484,13 +584,13 @@ impl BackupProducer for MsSqlBackupProducer {
                 database_name,
                 effective_kind,
                 &server_out_str,
-                MsSqlBackupOptions {
-                    copy_only: effective_copy_only,
-                    compression: sql_comp,
-                    checksum: self.options.checksum,
-                    verify_after_backup: self.options.verify_after_backup,
-                },
-                move || {
+                self.backup_options(effective_copy_only),
+                move |commit| {
+                    if commit == BackupCommit::IfFileExists
+                        && matches!(committed_path.try_exists(), Ok(false))
+                    {
+                        return;
+                    }
                     if is_irreplaceable_log {
                         // Disarm staging cleanup immediately once BACKUP LOG finishes (before
                         // VERIFYONLY / header / filelist / metadata checks can fail, #13).
@@ -677,6 +777,13 @@ fn select_pg_live_disk_guard_bytes(
 
 #[async_trait]
 impl BackupProducer for PostgresBackupProducer {
+    fn source_identity(&self, database_name: &str) -> Option<(DatabaseEngine, String)> {
+        Some((
+            DatabaseEngine::PostgreSql,
+            build_source_id(&self.target, database_name),
+        ))
+    }
+
     async fn produce_backup(
         &self,
         database_name: &str,
