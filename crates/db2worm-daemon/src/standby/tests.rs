@@ -8017,12 +8017,61 @@ fn silent_main_server_is_judged_by_the_rhythm_of_its_backups() {
     );
     let mut promoted = mirror("erp", 1);
     promoted.promoted_at_utc = Some(t0);
-    assert!(names(vec![promoted], &task).is_empty());
+    assert!(names(vec![promoted.clone()], &task).is_empty());
+    // Neither a promoted mirror nor one that never saw a backup proves that others still arrive.
+    let mut unknown = mirror("new", 0);
+    unknown.newer_backup_expected_by_utc = None;
+    assert_eq!(
+        names(vec![promoted, unknown, mirror("shop", 15)], &task),
+        ["shop"]
+    );
     task.source_database = "SHOP".to_string();
     assert_eq!(
         names(vec![mirror("erp", 15), mirror("shop", 15)], &task),
         ["shop"]
     );
+}
+
+#[tokio::test]
+#[allow(clippy::unwrap_used)]
+async fn sync_now_ends_the_pause_even_while_another_mirror_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = crate::DaemonConfig {
+        data_dir: dir.path().to_path_buf(),
+        restore_tasks: vec![RestoreMirrorTaskConfig {
+            id: "Mirror".to_string(),
+            target_connection_id: "missing".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let mut entry = StandbyDbState::empty("Mirror", "erp", "erp", "erp", DatabaseEngine::MsSql);
+    entry.seed_failure = Some(SeedFailure {
+        full_guid: "guid-1".to_string(),
+        count: 3,
+        last_failed_utc: Utc::now(),
+    });
+    let mut store = StandbyStateStore::default();
+    store.upsert(entry);
+    let paused = || {
+        let store = StandbyStateStore::load(dir.path());
+        store.entries_for_task("mirror")[0].seed_failure.is_some()
+    };
+    let catalog = Mutex::new(CatalogStore::open(&dir.path().join("catalog.db")).unwrap());
+
+    let other_mirror = STANDBY_LOCK.lock().await;
+    StandbyStateStore::request_seed_retry(dir.path(), "MIRROR");
+    // The other run still owns the state file and writes its own copy at the end.
+    store.save(dir.path()).unwrap();
+    assert!(paused());
+    drop(other_mirror);
+    crate::execute_standby_mirror_task(&cfg, &catalog, "mirror", false, OperationId::new()).await;
+    assert!(!paused());
+
+    // One request covers one run, a scheduled run keeps the pause.
+    store.save(dir.path()).unwrap();
+    crate::execute_standby_mirror_task(&cfg, &catalog, "mirror", false, OperationId::new()).await;
+    assert!(paused());
 }
 
 #[test]
@@ -8169,9 +8218,12 @@ async fn failing_rebuild_neither_downloads_in_a_loop_nor_blocks_a_manual_retry()
     assert_eq!(failures(), Some(1));
 
     // Sync Now ends the pause, another failure doubles it.
-    StandbyStateStore::retry_failed_seeds_now(&data_dir, "other").unwrap();
+    StandbyStateStore::request_seed_retry(&data_dir, "other");
+    StandbyStateStore::apply_seed_retry_request(&data_dir, "other").unwrap();
+    StandbyStateStore::apply_seed_retry_request(&data_dir, "rt-sql").unwrap();
     assert_eq!(failures(), Some(1));
-    StandbyStateStore::retry_failed_seeds_now(&data_dir, "RT-SQL").unwrap();
+    StandbyStateStore::request_seed_retry(&data_dir, "RT-SQL");
+    StandbyStateStore::apply_seed_retry_request(&data_dir, "rt-sql").unwrap();
     assert_eq!(failures(), None);
     assert_eq!(sync(&wrong).await.0, "full_reseed");
 

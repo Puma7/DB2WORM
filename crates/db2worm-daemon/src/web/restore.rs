@@ -1162,21 +1162,6 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
         .collect()
 }
 
-/// Ends the pause after failed rebuilds. A running sync keeps the state file to itself.
-async fn retry_failed_seeds_now(data_dir: &std::path::Path, task_id: &str) {
-    let Ok(_guard) = crate::standby::STANDBY_LOCK.try_lock() else {
-        return;
-    };
-    let (dir, id) = (data_dir.to_path_buf(), task_id.to_string());
-    let done =
-        tokio::task::spawn_blocking(move || StandbyStateStore::retry_failed_seeds_now(&dir, &id))
-            .await;
-    if let Ok(Err(err)) = done {
-        // The sync itself refuses to run with an unreadable state and reports it.
-        tracing::warn!(error = %err, "Could not end the pause after failed standby rebuilds");
-    }
-}
-
 /// Mode for a form without `restore_mode`: the saved one, else a mirror that follows single LOGs.
 /// `Recovery` on MS SQL restores the complete chain for every LOG, so nobody should get it by accident.
 fn default_restore_mode(
@@ -1580,7 +1565,7 @@ pub(super) async fn dispatch_restore_task_action(
         .await
         .into_response();
     }
-    retry_failed_seeds_now(&cfg.data_dir, &task.id).await;
+    StandbyStateStore::request_seed_retry(&cfg.data_dir, &task.id);
     let op_id =
         state
             .coordinator

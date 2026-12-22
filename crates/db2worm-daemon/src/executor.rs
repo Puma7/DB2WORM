@@ -2950,6 +2950,9 @@ async fn finalize_standby_alerts(
             })
             .collect::<Vec<_>>()
             .join("\n");
+        if silent.is_empty() {
+            silent_body = silence_ended_body(&store, task);
+        }
         (silent_decision, next_state) = plan_scoped_alert_transition(
             &next_state,
             &silent_scope,
@@ -3100,17 +3103,17 @@ async fn finalize_standby_alerts(
             }
             AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
         }
-        match &silent_decision {
+        match silent_decision {
             AlertDecision::SendRecovery => messages.push((
                 "Silent source",
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "RECOVERY".to_string(),
                     title: format!(
-                        "ALL CLEAR: new backups arrive again for '{}'",
+                        "ALL CLEAR: no mirror of '{}' misses new backups any more",
                         summary.task_name
                     ),
-                    body: "The main server delivers backups again.".to_string(),
+                    body: silent_body,
                 },
             )),
             AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
@@ -3184,6 +3187,29 @@ async fn finalize_standby_alerts(
     summary
 }
 
+/// Says why no mirror misses backups any more. A promotion also ends the alert, without new backups.
+fn silence_ended_body(
+    store: &crate::standby::StandbyStateStore,
+    task: &crate::jobs::RestoreMirrorTaskConfig,
+) -> String {
+    let (delivering, unwatched) = store.mirrors_by_delivery(task);
+    [
+        ("New backups arrive for", delivering),
+        (
+            "No longer watched (promoted, or without backups for weeks)",
+            unwatched,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, mirrors)| !mirrors.is_empty())
+    .map(|(label, mirrors)| {
+        let names: Vec<_> = mirrors.iter().map(|e| e.source_database.as_str()).collect();
+        format!("{label}: {}", names.join(", "))
+    })
+    .collect::<Vec<_>>()
+    .join("\n")
+}
+
 /// Executes a configured Warm-Standby Mirror & isolated `DBCC CHECKDB` task end-to-end
 /// directly from WORM storage (zero SQLite dependency on Server B) and dispatches deduplicated
 /// CRITICAL / ALL CLEAR alerts on sync or corruption failures.
@@ -3254,6 +3280,12 @@ pub async fn execute_standby_mirror_task_with_progress(
     }
 
     let _standby_guard = crate::standby::STANDBY_LOCK.lock().await;
+    if let Err(err) =
+        crate::standby::StandbyStateStore::apply_seed_retry_request(&cfg.data_dir, &task.id)
+    {
+        // The sync itself refuses to run with an unreadable state and reports it.
+        warn!(error = %err, "Could not end the pause after failed standby rebuilds");
+    }
 
     let Some(target_conn) = cfg
         .connections
@@ -4192,6 +4224,18 @@ mod tests {
         let recovered = finalize_standby_alerts(&cfg, &cat, summary(true)).await;
         assert_eq!(recovered.alert_decision, "send_recovery");
         assert!(!is_open());
+
+        let mut store = StandbyStateStore::load(dir.path());
+        let body =
+            |store: &StandbyStateStore| super::silence_ended_body(store, &cfg.restore_tasks[0]);
+        assert_eq!(body(&store), "New backups arrive for: erp");
+        let mut promoted = store.entries_for_task("mirror")[0].clone();
+        promoted.promoted_at_utc = Some(chrono::Utc::now());
+        store.upsert(promoted);
+        assert_eq!(
+            body(&store),
+            "No longer watched (promoted, or without backups for weeks): erp"
+        );
     }
 
     #[tokio::test]
