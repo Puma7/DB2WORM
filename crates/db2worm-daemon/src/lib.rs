@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod pipeline;
 pub mod producers;
 pub mod recovery_sheet;
+mod run_lock;
 pub mod schedule_clock;
 mod scheduled_runs;
 pub mod scheduler;
@@ -101,7 +102,7 @@ pub use jobs::{
     render_backup_filename, slugify_id, validate_db_password_env_name,
     validate_multi_server_config, validate_multi_server_config_with_legacy,
 };
-pub use lanes::{ExclusiveGuard, ExecutionLanes, Lane, LogDeferral};
+pub use lanes::{ExclusiveGuard, ExecutionLanes, Lane, LaneGuard, LogDeferral};
 pub use local_time::{DisplayClock, LocalTimeError, parse_time_zone, system_time_zone_name};
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, escape_prometheus_label, render_prometheus_metrics};
 pub use pipeline::{
@@ -134,6 +135,7 @@ pub use recovery_sheet::{
     default_recovery_sheet_filename, generate_recovery_sheet, generate_recovery_sheet_with_env,
     render_recovery_sheet_html, render_recovery_sheet_markdown,
 };
+pub use run_lock::ExclusiveRunLock;
 pub use schedule_clock::{ScheduleClock, ScheduleTimeBasis, switch_schedules_to_local_time};
 use schedule_clock::{due_job_runs, due_schedule_runs};
 use scheduled_runs::{ScheduledRun, ScheduledRuns};
@@ -2689,6 +2691,10 @@ pub async fn run_daemon_server_with_ready(
 
     let bind_addr = cfg.bind_addr.clone();
     let state = Arc::new(AppState::new_with_token(cfg, store, cfg_path, admin_token));
+    state
+        .coordinator
+        .lanes()
+        .exclude_run_once(&cleanup_data_dir);
 
     // Bind Web UI listener BEFORE spawning any scheduler or cleanup tasks so port collisions
     // fail cleanly with zero side effects (#124).

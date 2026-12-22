@@ -5,12 +5,12 @@ use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, CompressionBenchmarkRequest, CompressionPriority, DEFAULT_PROJECTED_DB_GB,
-    DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, JobExecutionOptions,
-    MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat, ScheduledAction,
-    SecretSource, ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
-    UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir, archive_postgres_wal_segment,
-    build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
-    default_benchmark_profiles, execute_named_backup_job_with_override,
+    DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, ExclusiveRunLock,
+    JobExecutionOptions, MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat,
+    ScheduledAction, SecretSource, ServiceLogMakeWriter, SupportBundleOptions,
+    TeeStderrLogMakeWriter, UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir,
+    archive_postgres_wal_segment, build_daemon_runtime, clear_admin_token_in_vault,
+    collect_daemon_status, default_benchmark_profiles, execute_named_backup_job_with_override,
     execute_scheduled_action_with_job_options, execute_standby_mirror_task,
     format_vault_access_hint, generate_recovery_sheet, generate_secure_admin_token,
     generate_support_bundle, list_config_snapshots, parse_smb_transport_encryption_strict,
@@ -929,6 +929,9 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 )
                 .into());
             }
+            let _run_lock =
+                ExclusiveRunLock::acquire(&cfg.data_dir, std::time::Duration::from_secs(60))
+                    .await?;
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
