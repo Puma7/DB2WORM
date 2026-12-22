@@ -44,7 +44,7 @@ jobs:
         run: python3 -B -m unittest discover -s .github/scripts -p "test_*.py" -v
 
       - name: Check Linux shell scripts
-        run: shellcheck packaging/linux/install.sh packaging/linux/db2worm .github/scripts/lzlab_hotspare_chain.sh
+        run: shellcheck packaging/linux/install.sh packaging/linux/db2worm .github/scripts/*.sh
 
       - name: Classify changed paths and build dynamic mutation matrix
         id: filter
@@ -180,7 +180,7 @@ jobs:
           else
             # Any Rust code, Cargo manifest/lock, CI workflow, packaging, installer or vendored program change triggers Rust CI.
             # Pure documentation / license / metadata PRs skip Rust builds and mutation suites cleanly.
-            if grep -Eq '^(crates/|tests/ui/|Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|\.github/workflows/ci\.yml$|packaging/|installer/|vendor/)' <<< "$changed_files"; then
+            if grep -Eq '^(crates/|tests/ui/|Cargo\.toml$|Cargo\.lock$|rustfmt\.toml$|\.github/workflows/ci\.yml$|\.github/scripts/linux_install_test\.sh$|packaging/|installer/|vendor/)' <<< "$changed_files"; then
               rust_changed=true
             fi
             if [[ "$skip_mutations" != "true" ]]; then
@@ -512,6 +512,11 @@ jobs:
           ./target/debug/db2wormd archive-wal --help
           ./target/debug/db2worm-watch --help
           ./target/debug/db2worm-restore --help
+
+      # Uses the binaries of the step above and the systemd of the runner.
+      - name: Install, use, upgrade and uninstall on real systemd
+        if: runner.os == 'Linux'
+        run: sudo .github/scripts/linux_install_test.sh target/debug
 
   ui-tests:
     name: Web UI Browser Tests
