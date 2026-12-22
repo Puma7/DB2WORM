@@ -25,12 +25,13 @@ use crate::executor::{
 };
 use crate::jobs::{
     DatabaseSelectionMode, DbmsConnectionConfig, ServerRole, estimate_daemon_worm_locked_space,
-    format_worm_locked_space_summary, next_job_action_after,
+    format_worm_locked_space_summary,
 };
 use crate::pipeline::{
     check_network_gate, effective_smb_require_encryption, open_configured_storage_interactive,
 };
-use crate::scheduler::{ScheduledAction, next_due_action_after};
+use crate::schedule_clock::{next_job_run, next_run};
+use crate::scheduler::ScheduledAction;
 use crate::secrets::{ADMIN_TOKEN_VAULT_KEY, SecretVault, vault_file_path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -162,6 +163,7 @@ pub async fn run_doctor_with_options(
 ) -> DoctorReport {
     let op_id = OperationId::new();
     let now = Utc::now();
+    let clock = cfg.display_clock(locale);
     let mut checks = Vec::new();
 
     // 0. Load SecretVault once up front off Tokio workers so corruption surfaces explicitly as Fail (#74, #125)
@@ -249,6 +251,23 @@ pub async fn run_doctor_with_options(
         }),
     }
 
+    if crate::local_time::parse_time_zone(&cfg.server.timezone).is_none() {
+        checks.push(DoctorCheck {
+            name: "time_zone".to_string(),
+            status: CheckStatus::Warn,
+            detail: match locale {
+                Locale::De => format!(
+                    "Zeitzone '{}' ist unbekannt, deshalb gilt UTC. Bitte unter Einstellungen > System eine Zeitzone wie Europe/Berlin wählen.",
+                    cfg.server.timezone
+                ),
+                Locale::En => format!(
+                    "Unknown time zone '{}', so UTC is used. Choose a time zone such as Europe/Berlin under Settings > System.",
+                    cfg.server.timezone
+                ),
+            },
+        });
+    }
+
     // 1b. Schedule preview showing next planned run per tier (#68, #102)
     let full_action = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
@@ -264,10 +283,8 @@ pub async fn run_doctor_with_options(
         });
     } else {
         let fmt_next = |act: ScheduledAction| -> String {
-            next_due_action_after(&cfg.schedule, cfg.mode, act, now).map_or_else(
-                || "none".to_string(),
-                |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-            )
+            next_run(&cfg.schedule, cfg.mode, act, cfg.schedule_clock(), now)
+                .map_or_else(|| "none".to_string(), |t| clock.minute(t))
         };
         let next_full = fmt_next(full_action);
         let next_diff = fmt_next(ScheduledAction::Diff);
@@ -290,10 +307,8 @@ pub async fn run_doctor_with_options(
 
     for job in cfg.jobs.iter().filter(|j| j.enabled) {
         let fmt_job_next = |act: ScheduledAction| -> String {
-            next_job_action_after(&job.schedule, cfg.mode, act, now).map_or_else(
-                || "none".to_string(),
-                |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-            )
+            next_job_run(&job.schedule, cfg.mode, act, cfg.schedule_clock(), now)
+                .map_or_else(|| "none".to_string(), |t| clock.minute(t))
         };
         let jf = fmt_job_next(full_action);
         let jd = fmt_job_next(ScheduledAction::Diff);
@@ -1435,7 +1450,7 @@ pub async fn run_doctor_with_options(
             let checkdb_note = if task.verify_checkdb {
                 task.checkdb_hour_utc.map_or_else(
                     || "verify_checkdb=on (after FULL)".to_string(),
-                    |h| format!("verify_checkdb=on ({h:02}:00 UTC)"),
+                    |h| format!("verify_checkdb=on ({h:02}:00 {})", cfg.schedule_zone_name()),
                 )
             } else {
                 "verify_checkdb=off".to_string()

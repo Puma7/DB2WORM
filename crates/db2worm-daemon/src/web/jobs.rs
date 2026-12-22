@@ -342,9 +342,7 @@ pub(super) async fn worm_estimate_api_handler(
                 job.schedule.first_full_start_utc = if trimmed.is_empty() {
                     None
                 } else {
-                    DateTime::parse_from_rfc3339(trimmed)
-                        .ok()
-                        .map(|dt| dt.with_timezone(&Utc))
+                    candidate.display_clock(Locale::En).parse(trimmed).ok()
                 };
             }
             if let Some(v) = req.diff_enabled {
@@ -430,6 +428,7 @@ pub(super) fn build_job_summary_views(
     locale: Locale,
 ) -> Vec<BackupJobSummaryView> {
     let now = Utc::now();
+    let clock = cfg.display_clock(locale);
     let full_act = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
@@ -473,10 +472,11 @@ pub(super) fn build_job_summary_views(
                 dest.push_str(&format!(" + {}", local_cp.display()));
             }
             let schedule_label = format!(
-                "FULL /{}h ({:02}:{:02} UTC) · DIFF {} · LOG {}",
+                "FULL /{}h ({:02}:{:02} {}) · DIFF {} · LOG {}",
                 j.schedule.full_interval_hours,
                 j.schedule.full_hour_utc,
                 j.schedule.full_minute_utc,
+                schedule_clock_label(cfg, locale),
                 if j.schedule.diff_enabled {
                     format!("/{}h", j.schedule.diff_interval_hours)
                 } else {
@@ -488,11 +488,9 @@ pub(super) fn build_job_summary_views(
                     "off".to_string()
                 }
             );
-            let next_run_label = next_job_action_after(&j.schedule, cfg.mode, full_act, now)
-                .map_or_else(
-                    || "—".to_string(),
-                    |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-                );
+            let next_run_label =
+                next_job_run(&j.schedule, cfg.mode, full_act, cfg.schedule_clock(), now)
+                    .map_or_else(|| "—".to_string(), |t| clock.minute(t));
             let thread_tag = match j.compression.threads {
                 Some(t) => format!("{t}T"),
                 None => "Auto".to_string(),
@@ -567,7 +565,7 @@ pub(super) fn build_job_summary_views(
         .collect()
 }
 
-pub(super) fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
+pub(super) fn build_job_editor_view(job: &BackupJobConfig, clock: &DisplayClock) -> JobEditorView {
     let has_wd =
         |d: u32| job.schedule.run_weekdays.is_empty() || job.schedule.run_weekdays.contains(&d);
     JobEditorView {
@@ -621,7 +619,7 @@ pub(super) fn build_job_editor_view(job: &BackupJobConfig) -> JobEditorView {
         first_full_start_iso: job
             .schedule
             .first_full_start_utc
-            .map(|t| t.to_rfc3339())
+            .map(|t| clock.picker_value(t))
             .unwrap_or_default(),
         run_missed_backups: job.schedule.run_missed_backups,
         restore_test_enabled: job.schedule.restore_test_enabled,
@@ -788,7 +786,8 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
     let mut default_job = BackupJobConfig::default();
     if let Some(first_conn) = cfg.connections.first() {
         default_job.connection_id = first_conn.id.clone();
@@ -834,6 +833,8 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
+        schedule_clock: chrome.schedule_clock,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
@@ -853,12 +854,12 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         status_is_error,
         jobs: build_job_summary_views(cfg, locale),
         connections: build_connection_views_with_vault(cfg, &vault_snap),
-        editing: build_job_editor_view(&editing_job),
+        editing: build_job_editor_view(&editing_job, &clock),
         show_editor,
         smtp_configured: cfg.notify.smtp.is_some(),
         archive_pw_set,
         lzlab_enabled_beta: cfg.lzlab.enabled_beta,
-        benchmark_history: build_benchmark_record_views(&bench_records, locale),
+        benchmark_history: build_benchmark_record_views(&clock, &bench_records, locale),
         default_projected_db_gb,
         auto_threads: db2worm_archiver::recommended_auto_threads(),
         cfg_mode: match cfg.mode {
@@ -914,6 +915,7 @@ pub(super) async fn save_backup_job_handler(
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
+    let clock = current.display_clock(ui_locale);
     let get_s = |k: &str| {
         extract_urlencoded_field(&body, k)
             .map(|s| s.trim().to_string())
@@ -1029,14 +1031,9 @@ pub(super) async fn save_backup_job_handler(
     }
 
     let (first_full_start_utc, first_full_err) = match get_s("first_full_start_iso") {
-        Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
-            Ok(dt) => (Some(dt.with_timezone(&Utc)), None),
-            Err(e) => (
-                None,
-                Some(format!(
-                    "Invalid First Full Start timestamp (use RFC3339 UTC, e.g. 2026-12-20T01:05:00Z): {e}"
-                )),
-            ),
+        Some(raw) => match clock.parse(&raw) {
+            Ok(first) => (Some(first), None),
+            Err(err) => (None, Some(clock.explain(&raw, err))),
         },
         None => (None, None),
     };

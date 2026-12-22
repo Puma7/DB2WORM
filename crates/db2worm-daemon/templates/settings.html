@@ -81,29 +81,12 @@
       <div class="field">
         <label class="field-label" for="server_timezone">
           {% if is_de %}Zeitzone (IANA){% else %}Timezone (IANA){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zeitzone für die Server-Anzeige und Berichte. Geplante Backup-Zeiten in Abschnitt 2 werden immer eindeutig in UTC gespeichert (keine Sommerzeit-Sprünge).{% else %}Server timezone for overview and diagnostics. Scheduled backup times in Section 2 are always evaluated in UTC (immune to DST shifts).{% endif %}">?</span>
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Alle Uhrzeiten in DB2WORM gelten in dieser Zeitzone. Die Umstellung auf Sommer- und Winterzeit geht automatisch mit.{% else %}All times in DB2WORM use this time zone. Daylight-saving changes are followed automatically.{% endif %}">?</span>
         </label>
         <select id="server_timezone" name="timezone">
-          {% if !cfg_timezone_is_preset && !cfg_timezone.is_empty() %}
-          <option value="{{ cfg_timezone }}" selected>{{ cfg_timezone }} ({% if is_de %}Benutzerdefiniert{% else %}Custom{% endif %})</option>
-          {% endif %}
-          <option value="Europe/Berlin"{% if cfg_timezone == "Europe/Berlin" %} selected{% endif %}>Europe/Berlin (CET/CEST)</option>
-          <option value="Europe/Vienna"{% if cfg_timezone == "Europe/Vienna" %} selected{% endif %}>Europe/Vienna (CET/CEST)</option>
-          <option value="Europe/Zurich"{% if cfg_timezone == "Europe/Zurich" %} selected{% endif %}>Europe/Zurich (CET/CEST)</option>
-          <option value="UTC"{% if cfg_timezone == "UTC" || cfg_timezone.is_empty() %} selected{% endif %}>UTC (Universal Coordinated Time)</option>
-          <option value="Europe/London"{% if cfg_timezone == "Europe/London" %} selected{% endif %}>Europe/London (GMT/BST)</option>
-          <option value="Europe/Paris"{% if cfg_timezone == "Europe/Paris" %} selected{% endif %}>Europe/Paris (CET/CEST)</option>
-          <option value="Europe/Amsterdam"{% if cfg_timezone == "Europe/Amsterdam" %} selected{% endif %}>Europe/Amsterdam (CET/CEST)</option>
-          <option value="Europe/Warsaw"{% if cfg_timezone == "Europe/Warsaw" %} selected{% endif %}>Europe/Warsaw (CET/CEST)</option>
-          <option value="Europe/Madrid"{% if cfg_timezone == "Europe/Madrid" %} selected{% endif %}>Europe/Madrid (CET/CEST)</option>
-          <option value="Europe/Rome"{% if cfg_timezone == "Europe/Rome" %} selected{% endif %}>Europe/Rome (CET/CEST)</option>
-          <option value="America/New_York"{% if cfg_timezone == "America/New_York" %} selected{% endif %}>America/New_York (EST/EDT)</option>
-          <option value="America/Chicago"{% if cfg_timezone == "America/Chicago" %} selected{% endif %}>America/Chicago (CST/CDT)</option>
-          <option value="America/Denver"{% if cfg_timezone == "America/Denver" %} selected{% endif %}>America/Denver (MST/MDT)</option>
-          <option value="America/Los_Angeles"{% if cfg_timezone == "America/Los_Angeles" %} selected{% endif %}>America/Los_Angeles (PST/PDT)</option>
-          <option value="Asia/Tokyo"{% if cfg_timezone == "Asia/Tokyo" %} selected{% endif %}>Asia/Tokyo (JST)</option>
-          <option value="Asia/Singapore"{% if cfg_timezone == "Asia/Singapore" %} selected{% endif %}>Asia/Singapore (SGT)</option>
-          <option value="Australia/Sydney"{% if cfg_timezone == "Australia/Sydney" %} selected{% endif %}>Australia/Sydney (AEST/AEDT)</option>
+          {% for zone in time_zone_options %}
+          <option value="{{ zone }}"{% if zone == &time_zone.as_str() %} selected{% endif %}>{{ zone }}</option>
+          {% endfor %}
         </select>
       </div>
       <div class="field">
@@ -816,7 +799,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div>
         <h2>2. {% if is_de %}Zeitplan, Aufbewahrung &amp; Verschlüsselung{% else %}Schedule, Retention &amp; Encryption{% endif %}</h2>
         <div class="card-subtitle">
-          {% if is_de %}Alle Uhrzeiten in UTC. DB2WORM startet geplante Sicherungen vollautomatisch im Hintergrund.{% else %}All times are in UTC. DB2WORM automatically executes scheduled backups in the background.{% endif %}
+          {% if is_de %}DB2WORM startet geplante Sicherungen vollautomatisch im Hintergrund.{% else %}DB2WORM automatically executes scheduled backups in the background.{% endif %}
         </div>
       </div>
       <span id="badge-secret-7z" class="badge {% if seven_zip_password_env_set %}badge-ok{% else %}badge-warn{% endif %}">
@@ -900,18 +883,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="sub-panel-title"><span>{% if is_de %}Tägliche Vollsicherung (FULL) &amp; Transaktionsprotokoll (LOG){% else %}Daily Full Backup (FULL) &amp; Transaction Log (LOG){% endif %}</span></div>
       <div class="field-grid-4">
         <div class="field">
-          <label class="field-label" for="full_hour_utc">
-            {% if is_de %}FULL Stunde (UTC){% else %}FULL Hour (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Stunde (0–23 UTC), zu der die tägliche Vollsicherung startet (z. B. 1 = 01:xx UTC).{% else %}Hour (0–23 UTC) when the daily FULL backup starts (e.g. 1 = 01:xx UTC).{% endif %}">?</span>
+          <label class="field-label" for="full_time">
+            {% if is_de %}Vollsicherung täglich um{% else %}Daily full backup at{% endif %} ({{ schedule_clock }})
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startzeit der täglichen Vollsicherung (FULL).{% else %}Start time of the daily full backup (FULL).{% endif %}">?</span>
           </label>
-          <input id="full_hour_utc" type="number" name="full_hour_utc" min="0" max="23" value="{{ cfg_full_hour_utc }}" oninput="updateLiveSchedulePreview()" />
-        </div>
-        <div class="field">
-          <label class="field-label" for="full_minute_utc">
-            {% if is_de %}FULL Minute (UTC){% else %}FULL Minute (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Minute (0–59) der täglichen Vollsicherung (z. B. 5 → täglich um 01:05 UTC).{% else %}Minute (0–59) when the daily FULL backup starts (e.g. 5 → daily at 01:05 UTC).{% endif %}">?</span>
-          </label>
-          <input id="full_minute_utc" type="number" name="full_minute_utc" min="0" max="59" value="{{ cfg_full_minute_utc }}" oninput="updateLiveSchedulePreview()" />
+          <input id="full_time" type="time" class="js-time" data-hour="full_hour_utc" data-minute="full_minute_utc" value="{{ "{:02}:{:02}"|format(cfg_full_hour_utc, cfg_full_minute_utc) }}" required />
+          <input id="full_hour_utc" type="hidden" name="full_hour_utc" value="{{ cfg_full_hour_utc }}" oninput="updateLiveSchedulePreview()" />
+          <input id="full_minute_utc" type="hidden" name="full_minute_utc" value="{{ cfg_full_minute_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="log_interval_minutes">
@@ -935,29 +913,29 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="field-grid-4">
         <div class="field">
           <label class="field-label" for="diff_start_hour_utc">
-            {% if is_de %}DIFF Start-Stunde (UTC){% else %}DIFF Start Hour (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Beginn des DIFF-Zeitfensters (0–23 UTC). Übernacht-Fenster (z. B. 22 bis 4) werden unterstützt.{% else %}Start hour (0–23 UTC) of the DIFF window. Overnight windows (e.g. 22 to 4) are supported.{% endif %}">?</span>
+            {% if is_de %}DIFF Start-Stunde ({{ schedule_clock }}){% else %}DIFF Start Hour ({{ schedule_clock }}){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Beginn des DIFF-Zeitfensters (0–23). Übernacht-Fenster (z. B. 22 bis 4) werden unterstützt.{% else %}Start hour (0–23) of the DIFF window. Overnight windows (e.g. 22 to 4) are supported.{% endif %}">?</span>
           </label>
           <input id="diff_start_hour_utc" type="number" name="diff_start_hour_utc" min="0" max="23" value="{{ cfg_diff_start_hour_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="diff_end_hour_utc">
-            {% if is_de %}DIFF End-Stunde (UTC){% else %}DIFF End Hour (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ende des DIFF-Zeitfensters (0–23 UTC, inklusiv).{% else %}End hour (0–23 UTC, inclusive) of the DIFF window.{% endif %}">?</span>
+            {% if is_de %}DIFF End-Stunde ({{ schedule_clock }}){% else %}DIFF End Hour ({{ schedule_clock }}){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ende des DIFF-Zeitfensters (0–23, inklusiv).{% else %}End hour (0–23, inclusive) of the DIFF window.{% endif %}">?</span>
           </label>
           <input id="diff_end_hour_utc" type="number" name="diff_end_hour_utc" min="0" max="23" value="{{ cfg_diff_end_hour_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="diff_interval_hours">
             {% if is_de %}DIFF Intervall (Std.){% else %}DIFF Interval (hours){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Stundenabstand zwischen DIFF-Sicherungen innerhalb des Fensters (z. B. Start 5, Ende 21, Intervall 4 → 05, 09, 13, 17, 21 Uhr).{% else %}Hours between DIFF backups inside the active window (e.g. Start 5, End 21, Interval 4 → 05, 09, 13, 17, 21 UTC).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Stundenabstand zwischen DIFF-Sicherungen innerhalb des Fensters (z. B. Start 5, Ende 21, Intervall 4 → 05, 09, 13, 17, 21 Uhr).{% else %}Hours between DIFF backups inside the active window (e.g. Start 5, End 21, Interval 4 → 05, 09, 13, 17, 21).{% endif %}">?</span>
           </label>
           <input id="diff_interval_hours" type="number" name="diff_interval_hours" min="1" max="24" value="{{ cfg_diff_interval_hours }}" oninput="updateLiveSchedulePreview()" />
         </div>
         <div class="field">
           <label class="field-label" for="diff_minute_utc">
-            {% if is_de %}DIFF Minute (UTC){% else %}DIFF Minute (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) innerhalb jeder DIFF-Stunde (z. B. 5 → 05:05, 09:05, 13:05, 17:05, 21:05 UTC — vermeidet :00-Kollisionen).{% else %}Minute (0–59) within each DIFF hour (e.g. 5 → 05:05, 09:05, 13:05, 17:05, 21:05 UTC — avoids :00 collisions).{% endif %}">?</span>
+            {% if is_de %}DIFF Minute{% else %}DIFF Minute{% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) innerhalb jeder DIFF-Stunde (z. B. 5 → 05:05, 09:05, 13:05, 17:05, 21:05 — vermeidet :00-Kollisionen).{% else %}Minute (0–59) within each DIFF hour (e.g. 5 → 05:05, 09:05, 13:05, 17:05, 21:05 — avoids :00 collisions).{% endif %}">?</span>
           </label>
           <input id="diff_minute_utc" type="number" name="diff_minute_utc" min="0" max="59" value="{{ cfg_diff_minute_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
@@ -997,18 +975,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="restore_test_hour_utc">
-            {% if is_de %}Restore-Test Stunde (UTC){% else %}Restore Test Hour (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startstunde (0–23 UTC) des wöchentlichen isolierten Restore-Tests.{% else %}Start hour (0–23 UTC) for the weekly isolated restore verification test.{% endif %}">?</span>
+          <label class="field-label" for="restore_test_time">
+            {% if is_de %}Restore-Test um{% else %}Restore test at{% endif %} ({{ schedule_clock }})
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startzeit des wöchentlichen isolierten Restore-Tests.{% else %}Start time of the weekly isolated restore test.{% endif %}">?</span>
           </label>
-          <input id="restore_test_hour_utc" type="number" name="restore_test_hour_utc" min="0" max="23" value="{{ cfg_restore_test_hour_utc }}" oninput="updateLiveSchedulePreview()" />
-        </div>
-        <div class="field">
-          <label class="field-label" for="restore_test_minute_utc">
-            {% if is_de %}Restore-Test Minute (UTC){% else %}Restore Test Minute (UTC){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Startminute (0–59) des wöchentlichen isolierten Restore-Tests.{% else %}Start minute (0–59) for the weekly isolated restore verification test.{% endif %}">?</span>
-          </label>
-          <input id="restore_test_minute_utc" type="number" name="restore_test_minute_utc" min="0" max="59" value="{{ cfg_restore_test_minute_utc }}" oninput="updateLiveSchedulePreview()" />
+          <input id="restore_test_time" type="time" class="js-time" data-hour="restore_test_hour_utc" data-minute="restore_test_minute_utc" value="{{ "{:02}:{:02}"|format(cfg_restore_test_hour_utc, cfg_restore_test_minute_utc) }}" required />
+          <input id="restore_test_hour_utc" type="hidden" name="restore_test_hour_utc" value="{{ cfg_restore_test_hour_utc }}" oninput="updateLiveSchedulePreview()" />
+          <input id="restore_test_minute_utc" type="hidden" name="restore_test_minute_utc" value="{{ cfg_restore_test_minute_utc }}" oninput="updateLiveSchedulePreview()" />
         </div>
       </div>
       <div class="small muted" style="margin-top:8px;">
@@ -1946,7 +1919,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <table>
       <thead>
         <tr>
-          <th scope="col">{% if is_de %}Zeitpunkt (UTC){% else %}Timestamp (UTC){% endif %}</th>
+          <th scope="col">{% if is_de %}Zeitpunkt{% else %}Time{% endif %}</th>
           <th scope="col">{% if is_de %}Anlass{% else %}Reason{% endif %}</th>
           <th scope="col">SHA-256</th>
           <th scope="col">{% if is_de %}Größe{% else %}Size{% endif %}</th>
@@ -2651,8 +2624,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     const thead = document.createElement('thead');
     const hr = document.createElement('tr');
     (IS_DE
-      ? ['Zeitpunkt (UTC)', 'Backend / Größe', 'Profil A (Basis)', 'Profil B (Optimiert)', 'Faktor', 'Diagnose']
-      : ['Timestamp (UTC)', 'Backend / Size', 'Profile A (Baseline)', 'Profile B (Optimized)', 'Speedup', 'Diagnosis']
+      ? ['Zeitpunkt', 'Backend / Größe', 'Profil A (Basis)', 'Profil B (Optimiert)', 'Faktor', 'Diagnose']
+      : ['Time', 'Backend / Size', 'Profile A (Baseline)', 'Profile B (Optimized)', 'Speedup', 'Diagnosis']
     ).forEach(function (label) {
       const th = document.createElement('th');
       th.scope = 'col';
@@ -2666,7 +2639,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const tr = document.createElement('tr');
       const tdTs = document.createElement('td');
       tdTs.className = 'cell-nowrap small mono';
-      tdTs.textContent = (rec.created_at_utc || '—').replace('T', ' ').slice(0, 19);
+      tdTs.textContent = window.db2wormFormatTime(rec.created_at_utc);
       tr.appendChild(tdTs);
 
       const tdBe = document.createElement('td');
@@ -3182,7 +3155,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     const prevFull = document.getElementById('prev-full');
     if (prevFull) {
       const kind = mode === 'production' ? 'FULL' : 'COPY_ONLY FULL';
-      prevFull.textContent = (IS_DE ? 'Täglich ' : 'Daily ') + pad2(fh) + ':' + pad2(fm) + ' UTC (' + kind + ')';
+      prevFull.textContent = (IS_DE ? 'Täglich ' : 'Daily ') + pad2(fh) + ':' + pad2(fm) + ' (' + kind + ')';
     }
     const prevLog = document.getElementById('prev-log');
     if (prevLog) {
@@ -3197,7 +3170,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         for (let mod = lo % li; mod < 1440 && slots.length < 5; mod += li) {
           slots.push(pad2(Math.floor(mod / 60)) + ':' + pad2(mod % 60));
         }
-        prevLog.textContent = (IS_DE ? 'Alle ' : 'Every ') + li + 'm → ' + slots.join(', ') + ' … UTC';
+        prevLog.textContent = (IS_DE ? 'Alle ' : 'Every ') + li + 'm → ' + slots.join(', ') + ' …';
       }
     }
     const prevDiff = document.getElementById('prev-diff');
@@ -3210,7 +3183,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         for (let step = 0; step <= span && hours.length < 8; step += di) {
           hours.push(pad2((ds + step) % 24) + ':' + pad2(dm));
         }
-        prevDiff.textContent = hours.join(', ') + ' UTC';
+        prevDiff.textContent = hours.join(', ');
       }
     }
     const prevRt = document.getElementById('prev-rt');
@@ -3222,7 +3195,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         const daysDe = ['', 'Montags', 'Dienstags', 'Mittwochs', 'Donnerstags', 'Freitags', 'Samstags', 'Sonntags'];
         const daysEn = ['', 'Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
         const dayLabel = (IS_DE ? daysDe[rw] : daysEn[rw]) || '';
-        prevRt.textContent = dayLabel + ' ' + pad2(rh) + ':' + pad2(rm) + ' UTC (' + (IS_DE ? 'isoliert / ArchiveOnly ohne Prod-Eingriff' : 'isolated / ArchiveOnly, never touches prod DB') + ')';
+        prevRt.textContent = dayLabel + ' ' + pad2(rh) + ':' + pad2(rm) + ' (' + (IS_DE ? 'isoliert / ArchiveOnly ohne Prod-Eingriff' : 'isolated / ArchiveOnly, never touches prod DB') + ')';
       }
     }
   }

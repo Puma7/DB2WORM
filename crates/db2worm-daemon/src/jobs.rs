@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::benchmark::CompressionBenchmarkRecord;
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
+use crate::schedule_clock::ScheduleTimeBasis;
 use crate::scheduler::ScheduledAction;
 
 const fn default_true() -> bool {
@@ -79,7 +80,10 @@ impl ServerRole {
 pub struct ServerIdentityConfig {
     pub server_name: String,
     pub role: ServerRole,
+    /// IANA name (e.g. `Europe/Berlin`) used for all displayed and typed times.
     pub timezone: String,
+    /// Clock that the schedule hours in this file refer to.
+    pub schedule_time_basis: ScheduleTimeBasis,
     pub health_check_enabled: bool,
     pub min_free_disk_gb: u64,
     pub alert_on_server_down: bool,
@@ -92,6 +96,7 @@ impl Default for ServerIdentityConfig {
             server_name: default_server_name(),
             role: ServerRole::Backup,
             timezone: default_timezone(),
+            schedule_time_basis: ScheduleTimeBasis::Utc,
             health_check_enabled: true,
             min_free_disk_gb: default_min_free_disk_gb(),
             alert_on_server_down: true,

@@ -3264,3 +3264,84 @@ fn reconstruction_reports_manifests_it_could_not_import() {
     assert!(text.contains("root/4.json") && !text.contains("root/5.json"));
     assert!(text.contains("and 2 more") && text.contains("run the reconstruction again"));
 }
+
+async fn body_text(resp: Response) -> String {
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn csrf_headers(state: &AppState) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("x-db2worm-csrf", state.csrf_token.parse().unwrap());
+    headers
+}
+
+fn german() -> Query<UiParams> {
+    Query(UiParams {
+        lang: Some("de".to_string()),
+        ..Default::default()
+    })
+}
+
+#[tokio::test]
+async fn utc_schedules_switch_to_local_time_on_request() {
+    let dir = tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let mut cfg = state.config_snapshot();
+    cfg.server.timezone = "Asia/Tokyo".to_string();
+    state.replace_config(cfg);
+
+    let jobs_page = |state: &Arc<AppState>| {
+        backup_jobs_handler(State(Arc::clone(state)), HeaderMap::new(), german())
+    };
+    let before = body_text(jobs_page(&state).await.into_response()).await;
+    assert!(before.contains("Auf Ortszeit umstellen"));
+    assert!(before.contains("Alle Uhrzeiten: Asia/Tokyo"));
+
+    let form = format!("csrf_token={}", state.csrf_token);
+    let resp = switch_to_local_time_handler(
+        State(Arc::clone(&state)),
+        csrf_headers(&state),
+        german(),
+        form,
+    )
+    .await;
+    assert!(
+        body_text(resp)
+            .await
+            .contains("laufen jetzt in Ortszeit (Asia/Tokyo)")
+    );
+    // 01:05 UTC is 10:05 in Tokyo.
+    let saved = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+    assert_eq!(saved.jobs[0].schedule.full_hour_utc, 10);
+    assert_eq!(saved.schedule_zone_name(), "Asia/Tokyo");
+    let after = body_text(jobs_page(&state).await.into_response()).await;
+    assert!(!after.contains("Auf Ortszeit umstellen"));
+    assert!(after.contains("10:05 Ortszeit"));
+}
+
+#[test]
+fn a_chosen_time_zone_is_checked_and_starts_new_servers_in_local_time() {
+    let mut cfg = DaemonConfig::default();
+    assert!(
+        apply_time_zone(&mut cfg, "Mars/Base", Locale::En)
+            .unwrap_err()
+            .contains("Europe/Berlin")
+    );
+    apply_time_zone(&mut cfg, "europe/berlin", Locale::En).unwrap();
+    assert_eq!(cfg.server.timezone, "Europe/Berlin");
+    assert_eq!(schedule_clock_label(&cfg, Locale::De), "Ortszeit");
+
+    // Existing backups keep running when they did until their owner switches them.
+    let mut in_use = DaemonConfig {
+        jobs: vec![crate::jobs::BackupJobConfig::default()],
+        ..Default::default()
+    };
+    apply_time_zone(&mut in_use, "Europe/Berlin", Locale::En).unwrap();
+    assert_eq!(schedule_clock_label(&in_use, Locale::De), "UTC");
+
+    cfg.server.timezone = "Pacific/Auckland".to_string();
+    assert_eq!(time_zone_options(&cfg)[0], "Pacific/Auckland");
+}

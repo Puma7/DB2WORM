@@ -181,30 +181,13 @@
         <div class="field">
           <label class="field-label" for="w1_timezone">
             {% if is_de %}Zeitzone (IANA){% else %}Timezone (IANA){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Lokale Zeitzone für Übersicht &amp; Berichte (Zeitpläne laufen immer DST-sicher in UTC).{% else %}Local timezone for overview &amp; reports (schedules always execute safely in UTC).{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Alle Uhrzeiten in DB2WORM gelten in dieser Zeitzone. Die Umstellung auf Sommer- und Winterzeit geht automatisch mit.{% else %}All times in DB2WORM use this time zone. Daylight-saving changes are followed automatically.{% endif %}">?</span>
           </label>
-          <select id="w1_timezone">
-            {% if !cfg_timezone_is_preset && !cfg_timezone.is_empty() %}
-            <option value="{{ cfg_timezone }}" selected>{{ cfg_timezone }}</option>
-            {% endif %}
-            <option value="UTC"{% if cfg_timezone == "UTC" || cfg_timezone.is_empty() %} selected{% endif %}>UTC</option>
-            <option value="Europe/Berlin"{% if cfg_timezone == "Europe/Berlin" %} selected{% endif %}>Europe/Berlin</option>
-            <option value="Europe/Vienna"{% if cfg_timezone == "Europe/Vienna" %} selected{% endif %}>Europe/Vienna</option>
-            <option value="Europe/Zurich"{% if cfg_timezone == "Europe/Zurich" %} selected{% endif %}>Europe/Zurich</option>
-            <option value="Europe/London"{% if cfg_timezone == "Europe/London" %} selected{% endif %}>Europe/London</option>
-            <option value="Europe/Paris"{% if cfg_timezone == "Europe/Paris" %} selected{% endif %}>Europe/Paris</option>
-            <option value="Europe/Amsterdam"{% if cfg_timezone == "Europe/Amsterdam" %} selected{% endif %}>Europe/Amsterdam</option>
-            <option value="Europe/Warsaw"{% if cfg_timezone == "Europe/Warsaw" %} selected{% endif %}>Europe/Warsaw</option>
-            <option value="Europe/Madrid"{% if cfg_timezone == "Europe/Madrid" %} selected{% endif %}>Europe/Madrid</option>
-            <option value="Europe/Rome"{% if cfg_timezone == "Europe/Rome" %} selected{% endif %}>Europe/Rome</option>
-            <option value="America/New_York"{% if cfg_timezone == "America/New_York" %} selected{% endif %}>America/New_York</option>
-            <option value="America/Chicago"{% if cfg_timezone == "America/Chicago" %} selected{% endif %}>America/Chicago</option>
-            <option value="America/Denver"{% if cfg_timezone == "America/Denver" %} selected{% endif %}>America/Denver</option>
-            <option value="America/Los_Angeles"{% if cfg_timezone == "America/Los_Angeles" %} selected{% endif %}>America/Los_Angeles</option>
-            <option value="Asia/Tokyo"{% if cfg_timezone == "Asia/Tokyo" %} selected{% endif %}>Asia/Tokyo</option>
-            <option value="Asia/Singapore"{% if cfg_timezone == "Asia/Singapore" %} selected{% endif %}>Asia/Singapore</option>
-            <option value="Australia/Sydney"{% if cfg_timezone == "Australia/Sydney" %} selected{% endif %}>Australia/Sydney</option>
-          </select>
+          <select id="w1_timezone"{% if suggest_browser_zone %} data-suggest-browser-zone{% endif %}>
+          {% for zone in time_zone_options %}
+          <option value="{{ zone }}"{% if zone == &time_zone.as_str() %} selected{% endif %}>{{ zone }}</option>
+          {% endfor %}
+        </select>
         </div>
       </div>
 
@@ -663,7 +646,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
 
       <div class="sub-panel">
-        <div class="sub-panel-title"><span>{% if is_de %}Zeitplan-Vorlage (UTC){% else %}Schedule Preset (UTC){% endif %}</span></div>
+        <div class="sub-panel-title"><span>{% if is_de %}Zeitplan-Vorlage{% else %}Schedule Preset{% endif %}</span></div>
         <div class="wiz-choice-grid">
           <button type="button" class="wiz-choice-card selected" aria-pressed="true" data-preset="standard" onclick="selectW1Preset('standard')">
             <strong>{% if is_de %}Standard KMU (Empfohlen){% else %}Standard SMB (Recommended){% endif %}</strong>
@@ -675,7 +658,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           </button>
           <button type="button" class="wiz-choice-card" aria-pressed="false" data-preset="daily" onclick="selectW1Preset('daily')">
             <strong>{% if is_de %}Nur Nacht-FULL{% else %}Nightly FULL Only{% endif %}</strong>
-            <div class="small muted">FULL 01:05 UTC ({% if is_de %}kein DIFF/LOG{% else %}no DIFF/LOG{% endif %})</div>
+            <div class="small muted">FULL 01:05 ({% if is_de %}kein DIFF/LOG{% else %}no DIFF/LOG{% endif %})</div>
           </button>
         </div>
         <input type="hidden" id="w1_preset" value="standard" />
@@ -1095,7 +1078,7 @@ ELSE
           <input id="w2_poll_mins" type="number" min="1" max="1440" value="10" />
         </div>
         <div class="field">
-          <label class="field-label" for="w2_checkdb_hour">{% if is_de %}Nächtliches DBCC CHECKDB (Stunde UTC){% else %}Nightly DBCC CHECKDB Hour (UTC){% endif %}</label>
+          <label class="field-label" for="w2_checkdb_hour">{% if is_de %}Nächtliches DBCC CHECKDB (Stunde, {{ schedule_clock }}){% else %}Nightly DBCC CHECKDB Hour ({{ schedule_clock }}){% endif %}</label>
           <input id="w2_checkdb_hour" type="number" min="0" max="23" value="3" />
         </div>
       </div>
@@ -1314,8 +1297,8 @@ ELSE
           <select id="w3_db_select" onchange="onW3DbChanged()"></select>
         </div>
         <div class="field">
-          <label class="field-label" for="w3_stop_at">STOPAT (UTC RFC3339)</label>
-          <input id="w3_stop_at" type="text" placeholder="2026-12-18T09:35:00Z" oninput="invalidateW3Plan()" onchange="computeW3Plan()" />
+          <label class="field-label" for="w3_stop_at">{% if is_de %}Zeitpunkt ({{ time_zone }}){% else %}Point in Time ({{ time_zone }}){% endif %}</label>
+          <input id="w3_stop_at" type="text" placeholder="2026-12-18 10:35" oninput="invalidateW3Plan()" onchange="computeW3Plan()" />
         </div>
       </div>
       <div style="margin-top:12px;">
@@ -1603,6 +1586,16 @@ ELSE
 </dialog>
 
 <script>
+  // A new server starts with the time zone of the person setting it up.
+  (function () {
+    const select = document.querySelector('#w1_timezone[data-suggest-browser-zone]');
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!select || !zone) return;
+    if (!Array.from(select.options).some(function (o) { return o.value === zone; })) {
+      select.add(new Option(zone, zone), 0);
+    }
+    select.value = zone;
+  })();
   const BOOT = document.getElementById('wizard-bootstrap');
   const CSRF = BOOT.dataset.csrf || '';
   const IS_DE = BOOT.dataset.isDe === '1';
@@ -2477,13 +2470,13 @@ ELSE
       btn.addEventListener('click', function () {
         tl.querySelectorAll('.wiz-timeline-node').forEach(function (n) { n.classList.remove('selected'); });
         btn.classList.add('selected');
-        document.getElementById('w3_stop_at').value = pt.timestamp_rfc3339;
+        document.getElementById('w3_stop_at').value = pt.input_value;
         computeW3Plan();
       });
       tl.appendChild(btn);
     });
     if (pts.length) {
-      document.getElementById('w3_stop_at').value = pts[pts.length - 1].timestamp_rfc3339;
+      document.getElementById('w3_stop_at').value = pts[pts.length - 1].input_value;
       computeW3Plan();
     }
   }

@@ -3317,6 +3317,7 @@ pub async fn execute_standby_mirror_task_with_progress(
         archive_pw.as_ref(),
         &executor,
         force_verify,
+        cfg.schedule_clock(),
         op_id,
         progress.as_ref(),
     ))

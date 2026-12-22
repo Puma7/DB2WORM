@@ -937,7 +937,14 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         checkdb_hour_utc: None,
         ..Default::default()
     };
-    assert!(should_run_checkdb(&task, None, "guid-full-1", false, now));
+    assert!(should_run_checkdb(
+        &task,
+        None,
+        "guid-full-1",
+        false,
+        ScheduleClock::Utc,
+        now
+    ));
     st.verified_full_guid = Some("guid-full-1".to_string());
     st.last_checkdb_utc = Some(now);
     assert!(!should_run_checkdb(
@@ -945,6 +952,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&st),
         "guid-full-1",
         false,
+        ScheduleClock::Utc,
         now
     ));
     assert!(should_run_checkdb(
@@ -952,6 +960,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&st),
         "guid-full-1",
         true,
+        ScheduleClock::Utc,
         now
     ));
     assert!(should_run_checkdb(
@@ -959,6 +968,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&st),
         "guid-full-2",
         false,
+        ScheduleClock::Utc,
         now
     ));
     // Failed CHECKDB cooldown suppresses immediate 10-min re-loops on the same FULL (#113)!
@@ -971,6 +981,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&failed_chk),
         "guid-full-2",
         false,
+        ScheduleClock::Utc,
         now
     ));
     assert!(should_run_checkdb(
@@ -978,6 +989,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&failed_chk),
         "guid-full-2",
         false,
+        ScheduleClock::Utc,
         now + chrono::Duration::hours(FAILED_CHECKDB_COOLDOWN_HOURS)
     ));
 
@@ -987,6 +999,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&st),
         "guid-full-1",
         false,
+        ScheduleClock::Utc,
         now
     ));
     assert!(should_run_checkdb(
@@ -994,6 +1007,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&st),
         "guid-full-2",
         false,
+        ScheduleClock::Utc,
         now
     ));
     // Scheduled checkdb_hour_utc suppresses repeat attempts on the same UTC day and retries next day (#113)!
@@ -1006,6 +1020,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&failed_chk_day),
         "guid-full-2",
         false,
+        ScheduleClock::Utc,
         now
     ));
     assert!(should_run_checkdb(
@@ -1013,6 +1028,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&failed_chk_day),
         "guid-full-2",
         false,
+        ScheduleClock::Utc,
         now + chrono::Duration::days(1)
     ));
     // A check that another job delayed is caught up within four hours, but not repeated then.
@@ -1022,6 +1038,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         None,
         "guid-full-1",
         false,
+        ScheduleClock::Utc,
         delayed
     ));
     assert!(!should_run_checkdb(
@@ -1029,6 +1046,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         Some(&st),
         "guid-full-2",
         false,
+        ScheduleClock::Utc,
         delayed
     ));
     let mut late_task = task.clone();
@@ -1039,6 +1057,7 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         None,
         "guid-full-1",
         false,
+        ScheduleClock::Utc,
         after_midnight
     ));
     // That catch-up does not count for the slot of the next night, a daytime check does.
@@ -1051,8 +1070,16 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         (next_night - chrono::Duration::minutes(5), false),
     ] {
         caught_up.last_attempted_checkdb_utc = Some(attempted);
-        let run =
-            |full: &str| should_run_checkdb(&late_task, Some(&caught_up), full, false, next_night);
+        let run = |full: &str| {
+            should_run_checkdb(
+                &late_task,
+                Some(&caught_up),
+                full,
+                false,
+                ScheduleClock::Utc,
+                next_night,
+            )
+        };
         assert_eq!(run("guid-full-1"), due, "{attempted}");
     }
     let wrong_hour = Utc.with_ymd_and_hms(2026, 12, 18, 7, 0, 0).unwrap();
@@ -1061,12 +1088,27 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
         None,
         "guid-full-1",
         false,
+        ScheduleClock::Utc,
         wrong_hour
     ));
 
     task.verify_checkdb = false;
-    assert!(!should_run_checkdb(&task, None, "guid-full-1", false, now));
-    assert!(should_run_checkdb(&task, None, "guid-full-1", true, now));
+    assert!(!should_run_checkdb(
+        &task,
+        None,
+        "guid-full-1",
+        false,
+        ScheduleClock::Utc,
+        now
+    ));
+    assert!(should_run_checkdb(
+        &task,
+        None,
+        "guid-full-1",
+        true,
+        ScheduleClock::Utc,
+        now
+    ));
 
     // StateStore save + reload + due checks
     let mut store = StandbyStateStore::default();
@@ -1077,15 +1119,34 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
     assert!(loaded.get("t1", "erp").is_some());
 
     task.enabled = false;
-    assert!(!standby_task_is_due(&task, &loaded, None, now));
+    assert!(!standby_task_is_due(
+        &task,
+        &loaded,
+        None,
+        ScheduleClock::Utc,
+        now
+    ));
     task.enabled = true;
-    assert!(!standby_task_is_due(&task, &loaded, None, now));
+    assert!(!standby_task_is_due(
+        &task,
+        &loaded,
+        None,
+        ScheduleClock::Utc,
+        now
+    ));
     let later = now + chrono::Duration::minutes(11);
-    assert!(standby_task_is_due(&task, &loaded, None, later));
+    assert!(standby_task_is_due(
+        &task,
+        &loaded,
+        None,
+        ScheduleClock::Utc,
+        later
+    ));
     assert!(!standby_task_is_due(
         &task,
         &loaded,
         Some(now + chrono::Duration::minutes(5)),
+        ScheduleClock::Utc,
         later
     ));
 
@@ -1094,11 +1155,18 @@ fn incremental_planner_checkdb_policy_and_state_store_cover_all_branches() {
     task.verify_checkdb = true;
     task.checkdb_hour_utc = Some(3);
     let next_day = Utc.with_ymd_and_hms(2026, 12, 19, 3, 5, 0).unwrap();
-    assert!(standby_task_is_due(&task, &loaded, None, next_day));
+    assert!(standby_task_is_due(
+        &task,
+        &loaded,
+        None,
+        ScheduleClock::Utc,
+        next_day
+    ));
     assert!(!standby_task_is_due(
         &task,
         &loaded,
         Some(next_day - chrono::Duration::minutes(5)),
+        ScheduleClock::Utc,
         next_day
     ));
 
@@ -2203,7 +2271,13 @@ async fn standby_wildcard_records_distinct_restore_tests_persists_partial_lsn_an
         StandbyDbState::empty(&task.id, "alpha", "alpha", "alpha", DatabaseEngine::MsSql);
     p_entry.promoted_at_utc = Some(now);
     promoted_store.upsert(p_entry);
-    assert!(!standby_task_is_due(&task, &promoted_store, None, now));
+    assert!(!standby_task_is_due(
+        &task,
+        &promoted_store,
+        None,
+        ScheduleClock::Utc,
+        now
+    ));
 
     // Pinned checkdb_hour_utc & disabled task scheduling paths
     let mut disabled_task = task.clone();
@@ -2212,6 +2286,7 @@ async fn standby_wildcard_records_distinct_restore_tests_persists_partial_lsn_an
         &disabled_task,
         &StandbyStateStore::default(),
         None,
+        ScheduleClock::Utc,
         now
     ));
     let mut pinned_task = task.clone();
@@ -2224,12 +2299,14 @@ async fn standby_wildcard_records_distinct_restore_tests_persists_partial_lsn_an
         &pinned_task,
         &empty_store,
         None,
+        ScheduleClock::Utc,
         t_0310
     ));
     assert!(!standby_task_is_due(
         &pinned_task,
         &empty_store,
         Some(t_0310 - chrono::Duration::minutes(5)),
+        ScheduleClock::Utc,
         t_0310
     ));
     let mut checked_today_store = StandbyStateStore::default();
@@ -2246,6 +2323,7 @@ async fn standby_wildcard_records_distinct_restore_tests_persists_partial_lsn_an
         &pinned_task,
         &checked_today_store,
         None,
+        ScheduleClock::Utc,
         t_0310
     ));
 
@@ -2287,6 +2365,7 @@ async fn standby_wildcard_records_distinct_restore_tests_persists_partial_lsn_an
         Some(&cd_entry),
         "guid-1",
         false,
+        ScheduleClock::Utc,
         now
     ));
     cd_entry.last_attempted_checkdb_utc =
@@ -2296,6 +2375,7 @@ async fn standby_wildcard_records_distinct_restore_tests_persists_partial_lsn_an
         Some(&cd_entry),
         "guid-1",
         false,
+        ScheduleClock::Utc,
         now
     ));
 

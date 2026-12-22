@@ -72,9 +72,10 @@ use crate::jobs::{
     ConfigWormLockProjection, CustomScriptsConfig, DatabaseSelectionMode, DbmsConnectionConfig,
     JobNotificationConfig, JobOptionsConfig, JobScheduleConfig, RestoreMirrorMode,
     RestoreMirrorTaskConfig, ServerRole, SqlServerCompressionMode,
-    estimate_daemon_worm_locked_space, format_worm_locked_space_summary, next_job_action_after,
+    estimate_daemon_worm_locked_space, format_worm_locked_space_summary,
     parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
+use crate::local_time::{DisplayClock, parse_time_zone};
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_DEFAULT_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
@@ -88,9 +89,10 @@ use crate::recovery_sheet::{
     default_recovery_sheet_filename, generate_recovery_sheet, render_recovery_sheet_html,
     render_recovery_sheet_markdown,
 };
-use crate::scheduler::{
-    CutoverPreconditions, CutoverStateMachine, ScheduledAction, next_due_action_after,
+use crate::schedule_clock::{
+    ScheduleTimeBasis, next_job_run, next_run, switch_schedules_to_local_time,
 };
+use crate::scheduler::{CutoverPreconditions, CutoverStateMachine, ScheduledAction};
 use crate::secrets::{
     SecretVault, delete_secret, replace_archive_password, resolve_secret, save_secret,
     validate_secret_key, vault_file_path,
@@ -709,6 +711,7 @@ fn build_prg_redirect(
 /// Formats upcoming scheduled runs for both Dashboard and Settings, respecting `server.role`
 /// (`Hotspare`) and enabled `[[jobs]]` instead of showing legacy schedules when modern jobs rule.
 fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: Locale) -> String {
+    let clock = cfg.display_clock(locale);
     if cfg.server.role == ServerRole::Hotspare {
         return match locale {
             Locale::De => {
@@ -737,13 +740,7 @@ fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: 
         let shown: Vec<String> = upcoming
             .iter()
             .take(3)
-            .map(|r| {
-                format!(
-                    "{}: {}",
-                    r.label,
-                    r.next_run_utc.format("%Y-%m-%d %H:%M UTC")
-                )
-            })
+            .map(|r| format!("{}: {}", r.label, clock.minute(r.next_run_utc)))
             .collect();
         let extra = if upcoming.len() > 3 {
             format!(" (+{})", upcoming.len() - 3)
@@ -757,9 +754,9 @@ fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: 
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
     let fmt_next = |act: ScheduledAction| {
-        next_due_action_after(&cfg.schedule, cfg.mode, act, now_utc).map_or_else(
+        next_run(&cfg.schedule, cfg.mode, act, cfg.schedule_clock(), now_utc).map_or_else(
             || if locale == Locale::De { "aus" } else { "off" }.to_string(),
-            |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
+            |t| clock.minute(t),
         )
     };
     match (cfg.mode, locale) {
@@ -1319,6 +1316,10 @@ struct UiChrome {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
@@ -1327,8 +1328,17 @@ struct UiChrome {
     css_version: &'static str,
 }
 
+/// Name of the clock that schedule hours refer to, as shown next to schedule fields.
+fn schedule_clock_label(cfg: &DaemonConfig, locale: Locale) -> &'static str {
+    match (cfg.server.schedule_time_basis, locale) {
+        (ScheduleTimeBasis::Utc, _) => "UTC",
+        (ScheduleTimeBasis::Local, Locale::De) => "Ortszeit",
+        (ScheduleTimeBasis::Local, Locale::En) => "local time",
+    }
+}
+
 impl UiChrome {
-    fn build(locale: Locale, theme: Theme, mode: OperatingMode) -> Self {
+    fn build(cfg: &DaemonConfig, locale: Locale, theme: Theme) -> Self {
         let alt_theme = match theme {
             Theme::Light => "dark",
             Theme::Dark => "light",
@@ -1360,7 +1370,7 @@ impl UiChrome {
                     "Einstellungen",
                 ),
             };
-        let mode_label = match mode {
+        let mode_label = match cfg.mode {
             OperatingMode::Test => "TEST",
             OperatingMode::Production => "PRODUCTION",
         };
@@ -1370,6 +1380,8 @@ impl UiChrome {
             alt_theme: alt_theme.to_string(),
             theme_toggle_label: theme_toggle.to_string(),
             mode_label: mode_label.to_string(),
+            time_zone: cfg.time_zone().name().to_string(),
+            schedule_clock: schedule_clock_label(cfg, locale),
             nav_overview: nav_overview.to_string(),
             nav_jobs: nav_jobs.to_string(),
             nav_restore: nav_restore.to_string(),
@@ -1401,6 +1413,8 @@ struct DashboardTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
@@ -1504,6 +1518,10 @@ struct BackupJobsTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
@@ -1594,6 +1612,10 @@ struct RestoreTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
@@ -1608,6 +1630,9 @@ struct RestoreTemplate {
     selected_db_url: String,
     selected_engine: String,
     stop_at: String,
+    /// `stop_at` for the date and time picker; empty when the picker cannot show it.
+    stop_at_input: String,
+    stop_at_label: String,
     has_custom_stop_at: bool,
     default_worm_subdir: String,
     covered_until: String,
@@ -1656,6 +1681,8 @@ struct HistoryTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
@@ -1697,6 +1724,10 @@ struct SettingsTemplate {
     alt_theme: String,
     theme_toggle_label: String,
     mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    /// Name of the clock that schedule fields use: `UTC` or the local time.
+    schedule_clock: &'static str,
     nav_overview: String,
     nav_jobs: String,
     nav_restore: String,
@@ -1753,8 +1784,7 @@ struct SettingsTemplate {
     next_runs_summary: String,
     cfg_server_name: String,
     cfg_server_role: String,
-    cfg_timezone: String,
-    cfg_timezone_is_preset: bool,
+    time_zone_options: Vec<&'static str>,
     backup_now_tier_label: String,
     cfg_health_check_enabled: bool,
     cfg_min_free_disk_gb: u64,
@@ -1903,6 +1933,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/settings/save", post(save_settings_handler))
         .route("/settings/updates/save", post(save_update_settings_handler))
         .route("/settings/server/save", post(save_server_and_smtp_handler))
+        .route(
+            "/settings/schedules/local-time",
+            post(switch_to_local_time_handler),
+        )
         .route("/settings/connections/save", post(save_connection_handler))
         .route(
             "/settings/connections/remove",
@@ -2181,11 +2215,35 @@ fn render_template<T: Template>(tmpl: T) -> Html<String> {
     }
 }
 
-fn fmt_opt_time(t: Option<DateTime<Utc>>) -> String {
-    t.map_or_else(
-        || "—".to_string(),
-        |dt| dt.format("%Y-%m-%d %H:%M").to_string(),
-    )
+/// Common zones for the picker, led by the current one if it is not among them.
+fn time_zone_options(cfg: &DaemonConfig) -> Vec<&'static str> {
+    let current = cfg.time_zone().name();
+    let extra = (!PRESET_TIMEZONES.contains(&current)).then_some(current);
+    extra
+        .into_iter()
+        .chain(PRESET_TIMEZONES.iter().copied())
+        .collect()
+}
+
+/// Applies a time zone chosen in a form. A server without backups also starts planning in local time.
+fn apply_time_zone(cfg: &mut DaemonConfig, raw: &str, locale: Locale) -> Result<(), String> {
+    let Some(tz) = parse_time_zone(raw) else {
+        return Err(match locale {
+            Locale::De => format!(
+                "Zeitzone '{raw}' ist unbekannt. Bitte einen Namen wie Europe/Berlin aus der Liste wählen."
+            ),
+            Locale::En => format!(
+                "Unknown time zone '{raw}'. Choose a name such as Europe/Berlin from the list."
+            ),
+        });
+    };
+    cfg.server.timezone = tz.name().to_string();
+    cfg.use_local_schedules_if_unused();
+    Ok(())
+}
+
+fn fmt_opt_time(clock: &DisplayClock, t: Option<DateTime<Utc>>) -> String {
+    t.map_or_else(|| "—".to_string(), |dt| clock.format(dt, "%Y-%m-%d %H:%M"))
 }
 
 fn vendor_profile_slug(profile: NasVendorProfile) -> &'static str {

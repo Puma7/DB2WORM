@@ -946,10 +946,13 @@ pub(super) struct ConfigHistoryDiffResponse {
 
 pub(super) async fn config_history_diff_handler(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     AxumPath(snapshot_id): AxumPath<String>,
 ) -> Response {
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let clock = cfg.display_clock(ui_locale);
     let data_dir = cfg.data_dir.clone();
     let id_for_bg = snapshot_id.clone();
     let res = tokio::task::spawn_blocking(move || {
@@ -961,10 +964,7 @@ pub(super) async fn config_history_diff_handler(
         Ok(Ok((meta, lines, has_changes))) => Json(ConfigHistoryDiffResponse {
             ok: true,
             id: meta.id,
-            created_at_utc: meta
-                .created_at_utc
-                .format("%Y-%m-%d %H:%M:%S UTC")
-                .to_string(),
+            created_at_utc: clock.second(meta.created_at_utc),
             reason: meta.reason,
             sha256_prefix: meta.sha256_prefix,
             has_changes,
@@ -1039,6 +1039,7 @@ pub(super) async fn config_rollback_handler(
     let op_id = OperationId::new();
     let current = state.config_snapshot();
     let (ui_locale, _) = resolve_ui_prefs(&current, &headers, None);
+    let clock = current.display_clock(ui_locale);
     let data_dir = current.data_dir.clone();
     let cfg_path = state.config_path.clone();
     let requested_id = req.id.clone();
@@ -1082,22 +1083,22 @@ pub(super) async fn config_rollback_handler(
                 (Locale::De, true) => format!(
                     "Konfiguration auf Snapshot '{}' ({}) zurückgesetzt. Der vorherige Stand wurde als 'pre-rollback'-Snapshot gesichert (op={op_id}).",
                     meta.id,
-                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                    clock.minute(meta.created_at_utc)
                 ),
                 (Locale::De, false) => format!(
                     "Konfiguration auf Snapshot '{}' ({}) zurückgesetzt (op={op_id}).",
                     meta.id,
-                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                    clock.minute(meta.created_at_utc)
                 ),
                 (Locale::En, true) => format!(
                     "Configuration rolled back to snapshot '{}' ({}). Your previous config was saved as a 'pre-rollback' snapshot (op={op_id}).",
                     meta.id,
-                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                    clock.minute(meta.created_at_utc)
                 ),
                 (Locale::En, false) => format!(
                     "Configuration rolled back to snapshot '{}' ({}) (op={op_id}).",
                     meta.id,
-                    meta.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+                    clock.minute(meta.created_at_utc)
                 ),
             };
             summary.push_str(mode_note);
@@ -4964,7 +4965,8 @@ pub(super) fn render_settings_page(
     let config_path = state.config_path.as_path();
     let csrf_token = state.csrf_token.as_str();
     let auth_active = state.admin_token.is_some();
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
     let config_toml = redact_config_for_preview(cfg);
     let bin = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/local/bin/db2wormd"));
     let systemd_unit = render_systemd_unit(
@@ -5114,7 +5116,7 @@ pub(super) fn render_settings_page(
         .into_iter()
         .map(|s| ConfigSnapshotView {
             id: s.id,
-            created_utc: s.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            created_utc: clock.second(s.created_at_utc),
             reason: s.reason,
             size_bytes: s.size_bytes,
             sha256_prefix: s.sha256_prefix,
@@ -5174,9 +5176,6 @@ pub(super) fn render_settings_page(
         .as_ref()
         .map(|t| t.chat_id.clone())
         .unwrap_or_default();
-    let cfg_timezone_is_preset = PRESET_TIMEZONES
-        .iter()
-        .any(|z| z.eq_ignore_ascii_case(cfg.server.timezone.trim()));
     let backup_now_tier_label = match cfg.mode {
         OperatingMode::Test => "COPY_ONLY FULL",
         OperatingMode::Production => "FULL",
@@ -5256,6 +5255,8 @@ pub(super) fn render_settings_page(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
+        schedule_clock: chrome.schedule_clock,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
@@ -5317,8 +5318,7 @@ pub(super) fn render_settings_page(
         next_runs_summary,
         cfg_server_name: cfg.server.server_name.clone(),
         cfg_server_role: cfg.server.role.as_str().to_string(),
-        cfg_timezone: cfg.server.timezone.clone(),
-        cfg_timezone_is_preset,
+        time_zone_options: time_zone_options(cfg),
         backup_now_tier_label,
         cfg_health_check_enabled: cfg.server.health_check_enabled,
         cfg_min_free_disk_gb: cfg.server.min_free_disk_gb,
@@ -5529,8 +5529,19 @@ pub(super) async fn save_server_and_smtp_handler(
     if let Some(role_raw) = get_s("server_role") {
         candidate.server.role = ServerRole::parse_or_default(&role_raw);
     }
-    if let Some(tz) = get_s("timezone") {
-        candidate.server.timezone = tz;
+    if let Some(tz) = get_s("timezone")
+        && let Err(problem) = apply_time_zone(&mut candidate, &tz, ui_locale)
+    {
+        return render_settings_page_async(
+            current,
+            Arc::clone(&state),
+            ui_locale,
+            ui_theme,
+            format!("{problem} (op={op_id})"),
+            true,
+        )
+        .await
+        .into_response();
     }
     candidate.server.health_check_enabled = get_b("health_check_enabled");
     if let Some(raw_min) = get_s("min_free_disk_gb") {
@@ -5639,6 +5650,64 @@ pub(super) async fn save_server_and_smtp_handler(
         )
         .into_response(),
     }
+}
+
+/// Moves schedules that still run on the UTC clock to the server's local time.
+pub(super) async fn switch_to_local_time_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    let csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, csrf.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let current = state.config_snapshot();
+    let (ui_locale, ui_theme) = resolve_ui_prefs(&current, &headers, Some(&params));
+    let mut candidate = current.clone();
+    switch_schedules_to_local_time(&mut candidate, Utc::now());
+    let zone = candidate.schedule_zone_name();
+    let (shown, msg, failed) = match save_config_async(candidate.clone(), state.config_path.clone())
+        .await
+    {
+        Ok(()) => {
+            state.replace_config(candidate.clone());
+            {
+                let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = cat.record_audit_event(&AuditEvent::success(
+                    op_id,
+                    "settings.schedules_local_time",
+                    format!("Schedules now follow local time ({zone})"),
+                ));
+            }
+            let msg = match ui_locale {
+                Locale::De => format!(
+                    "Alle Zeitpläne laufen jetzt in Ortszeit ({zone}). Die nächsten Läufe bleiben gleich, künftige Zeitumstellungen gehen automatisch mit (op={op_id})."
+                ),
+                Locale::En => format!(
+                    "All schedules now follow local time ({zone}). The next runs stay the same, and future clock changes are followed automatically (op={op_id})."
+                ),
+            };
+            (candidate, msg, false)
+        }
+        Err(err) => {
+            let msg = match ui_locale {
+                Locale::De => format!(
+                    "Die Umstellung auf Ortszeit wurde nicht gespeichert: {err}. Bitte die genannte Einstellung korrigieren und erneut umstellen (op={op_id})."
+                ),
+                Locale::En => format!(
+                    "The switch to local time was not saved: {err}. Fix the named setting and switch again (op={op_id})."
+                ),
+            };
+            (current, msg, true)
+        }
+    };
+    render_settings_page_async(shown, Arc::clone(&state), ui_locale, ui_theme, msg, failed)
+        .await
+        .into_response()
 }
 
 /// Resolves an optional path form field: a missing field keeps the saved value (older forms do not

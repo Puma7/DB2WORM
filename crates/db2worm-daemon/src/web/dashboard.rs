@@ -7,7 +7,8 @@ pub(super) async fn dashboard_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(&cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
 
     let now_utc = Utc::now();
     let since_epoch = (now_utc - chrono::Duration::days(FORECAST_WINDOW_DAYS)).timestamp();
@@ -208,10 +209,7 @@ pub(super) async fn dashboard_handler(
             .iter()
             .filter_map(|s| s.recoverable_until_utc)
             .min()
-            .map_or_else(
-                || "—".to_string(),
-                |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-            )
+            .map_or_else(|| "—".to_string(), |t| clock.minute(t))
     };
 
     let days_remaining = match (forecast.estimated_days_remaining, locale) {
@@ -256,10 +254,10 @@ pub(super) async fn dashboard_handler(
                 name_url: percent_encode_query_value(&s.database_name),
                 engine_url: eng_str,
                 name: display_name,
-                latest_full: fmt_opt_time(s.latest_full_utc),
-                latest_diff: fmt_opt_time(s.latest_diff_utc),
-                latest_log: fmt_opt_time(s.latest_log_utc),
-                recoverable_until: fmt_opt_time(s.recoverable_until_utc),
+                latest_full: fmt_opt_time(&clock, s.latest_full_utc),
+                latest_diff: fmt_opt_time(&clock, s.latest_diff_utc),
+                latest_log: fmt_opt_time(&clock, s.latest_log_utc),
+                recoverable_until: fmt_opt_time(&clock, s.recoverable_until_utc),
                 worm_label: s.worm_level.label(locale).to_string(),
                 worm_badge_class,
             }
@@ -288,6 +286,7 @@ pub(super) async fn dashboard_handler(
         })
         .count();
     let hotspare_last_sync = fmt_opt_time(
+        &clock,
         sb_state
             .entries
             .values()
@@ -315,11 +314,11 @@ pub(super) async fn dashboard_handler(
         });
     let (hotspare_last_checkdb, hotspare_checkdb_state) = match latest_checkdb_entry {
         Some(e) if e.last_checkdb_passed == Some(true) => (
-            format!("OK ({})", fmt_opt_time(e.last_checkdb_utc)),
+            format!("OK ({})", fmt_opt_time(&clock, e.last_checkdb_utc)),
             "ok".to_string(),
         ),
         Some(e) if e.last_checkdb_passed == Some(false) => (
-            format!("FAILED ({})", fmt_opt_time(e.last_checkdb_utc)),
+            format!("FAILED ({})", fmt_opt_time(&clock, e.last_checkdb_utc)),
             "failed".to_string(),
         ),
         _ => ("—".to_string(), "unknown".to_string()),
@@ -349,10 +348,11 @@ pub(super) async fn dashboard_handler(
     } else if cfg.jobs.iter().any(|j| j.enabled) {
         let mut earliest: Option<(chrono::DateTime<Utc>, String, RestoreTestTargetKind)> = None;
         for job in cfg.jobs.iter().filter(|j| j.enabled) {
-            if let Some(ts) = next_job_action_after(
+            if let Some(ts) = next_job_run(
                 &job.schedule,
                 cfg.mode,
                 ScheduledAction::RestoreTest,
+                cfg.schedule_clock(),
                 now_utc,
             ) {
                 let target_kind = describe_restore_test_target(&cfg, Some(job));
@@ -364,22 +364,23 @@ pub(super) async fn dashboard_handler(
         match earliest {
             Some((ts, job_name, kind)) => format!(
                 "{} ({job_name}) → {}",
-                ts.format("%Y-%m-%d %H:%M UTC"),
+                clock.minute(ts),
                 format_restore_test_target_label(&kind, locale),
             ),
             None => format_restore_test_target_label(&RestoreTestTargetKind::Disabled, locale),
         }
     } else {
         let target_kind = describe_restore_test_target(&cfg, None);
-        match next_due_action_after(
+        match next_run(
             &cfg.schedule,
             cfg.mode,
             ScheduledAction::RestoreTest,
+            cfg.schedule_clock(),
             now_utc,
         ) {
             Some(ts) => format!(
                 "{} → {}",
-                ts.format("%Y-%m-%d %H:%M UTC"),
+                clock.minute(ts),
                 format_restore_test_target_label(&target_kind, locale),
             ),
             None => format_restore_test_target_label(&target_kind, locale),
@@ -441,7 +442,7 @@ pub(super) async fn dashboard_handler(
             (
                 true,
                 ws.healthy,
-                ws.checked_at_utc.format("%Y-%m-%d %H:%M UTC").to_string(),
+                clock.minute(ws.checked_at_utc),
                 ws.manifests_total,
                 ws.problems.len(),
                 ws.degraded_sidecars,
@@ -479,6 +480,7 @@ pub(super) async fn dashboard_handler(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
@@ -630,7 +632,8 @@ pub(super) async fn history_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(&cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
     let search_query = params.q.clone().unwrap_or_default().trim().to_string();
     let parsed_outcome = parse_audit_outcome_filter(params.outcome.as_deref());
     let outcome_filter = parsed_outcome
@@ -695,7 +698,7 @@ pub(super) async fn history_handler(
                 ),
             };
             EventRowView {
-                time_utc: ev.timestamp_utc.format("%Y-%m-%d %H:%M:%S").to_string(),
+                time_utc: clock.format(ev.timestamp_utc, "%Y-%m-%d %H:%M:%S"),
                 operation_id: ev.operation_id.to_string(),
                 action: ev.action,
                 outcome: outcome.to_string(),
@@ -780,6 +783,7 @@ pub(super) async fn history_handler(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,

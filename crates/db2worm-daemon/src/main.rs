@@ -19,8 +19,8 @@ use db2worm_daemon::{
     render_windows_service_commands, resolve_admin_token, resolve_secret_checked,
     rollback_config_to_snapshot, run_compression_benchmark, run_daemon_server, run_doctor,
     run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
-    service::start_windows_service, upload_worm_test_file, validate_action_for_mode,
-    write_support_bundle_file,
+    service::start_windows_service, system_time_zone_name, upload_worm_test_file,
+    validate_action_for_mode, write_support_bundle_file,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
@@ -557,7 +557,9 @@ fn run_init_config(
         )
         .into());
     }
-    let cfg = DaemonConfig::for_config_path(&output, data_dir);
+    let mut cfg = DaemonConfig::for_config_path(&output, data_dir);
+    cfg.server.timezone = system_time_zone_name();
+    cfg.use_local_schedules_if_unused();
     cfg.save(&output)?;
     info!(
         operation_id = %op_id,
@@ -2444,7 +2446,7 @@ mod tests {
             .text()
             .await
             .unwrap();
-        assert!(bad_stop.contains("Invalid RFC3339"));
+        assert!(bad_stop.contains("nicht lesbar"));
         assert!(bad_stop.contains("Zeitpunkt-Wiederherstellung"));
 
         let missing_db_restore = client

@@ -25,6 +25,9 @@
     </div>
   </div>
 
+  {% if !jobs.is_empty() && schedule_clock == "UTC" %}
+  {% include "utc_schedule_hint.html" %}
+  {% endif %}
   {% if jobs.is_empty() %}
     <p class="muted">
       {% if is_de %}Noch keine Backup-Jobs vorhanden. Erstelle unten deinen ersten Backup-Job.{% else %}No backup jobs configured yet. Create your first backup job below.{% endif %}
@@ -271,20 +274,21 @@
           <input id="full_interval_hours" type="number" name="full_interval_hours" min="1" max="744" value="{{ editing.full_interval_hours }}" oninput="updateJobWormLockEstimate()" />
         </div>
         <div class="field">
-          <label class="field-label" for="full_hour_utc">{% if is_de %}FULL Stunde (UTC){% else %}FULL Hour (UTC){% endif %}</label>
-          <input id="full_hour_utc" type="number" name="full_hour_utc" min="0" max="23" value="{{ editing.full_hour_utc }}" />
-        </div>
-        <div class="field">
-          <label class="field-label" for="full_minute_utc">{% if is_de %}FULL Minute (UTC){% else %}FULL Minute (UTC){% endif %}</label>
-          <input id="full_minute_utc" type="number" name="full_minute_utc" min="0" max="59" value="{{ editing.full_minute_utc }}" />
+          <label class="field-label" for="full_time">
+            {% if is_de %}Vollsicherung um{% else %}Full backup at{% endif %} ({{ schedule_clock }})
+            
+          </label>
+          <input id="full_time" type="time" class="js-time" data-hour="full_hour_utc" data-minute="full_minute_utc" value="{{ "{:02}:{:02}"|format(editing.full_hour_utc, editing.full_minute_utc) }}" required />
+          <input id="full_hour_utc" type="hidden" name="full_hour_utc" value="{{ editing.full_hour_utc }}" />
+          <input id="full_minute_utc" type="hidden" name="full_minute_utc" value="{{ editing.full_minute_utc }}" />
         </div>
       </div>
       <div class="field" style="max-width:320px; margin-top:10px;">
         <label class="field-label" for="first_full_start_iso">
-          {% if is_de %}Erster FULL-Start (optional, UTC){% else %}First Full Backup Start (optional, UTC){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionales Startdatum/-uhrzeit im ISO-UTC-Format (z. B. 2026-12-20T01:05:00Z). Vor diesem Zeitpunkt startet der Job nicht.{% else %}Optional earliest start timestamp in RFC3339 UTC (e.g. 2026-12-20T01:05:00Z).{% endif %}">?</span>
+          {% if is_de %}Erster FULL-Start (optional){% else %}First Full Backup Start (optional){% endif %}
+          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Vor diesem Zeitpunkt startet der Job nicht (Zeitzone {{ time_zone }}).{% else %}The job does not start before this time (time zone {{ time_zone }}).{% endif %}">?</span>
         </label>
-        <input id="first_full_start_iso" type="text" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" placeholder="2026-12-20T01:05:00Z" />
+        <input id="first_full_start_iso" type="datetime-local" step="any" name="first_full_start_iso" value="{{ editing.first_full_start_iso }}" />
       </div>
 
       <div id="job-worm-estimate-box" class="alert {% if worm_lock_over_quota %}alert-err{% else if worm_lock_warn %}alert-warn{% else %}alert-ok{% endif %}" style="margin-top:12px; display:block;"
@@ -318,11 +322,11 @@
           <input id="diff_interval_hours" type="number" name="diff_interval_hours" min="1" max="24" value="{{ editing.diff_interval_hours }}" />
         </div>
         <div class="field">
-          <label class="field-label" for="diff_start_hour_utc">{% if is_de %}Run Between: Von (Std. UTC){% else %}Run Between: Start (UTC){% endif %}</label>
+          <label class="field-label" for="diff_start_hour_utc">{% if is_de %}Run Between: Von (Stunde, {{ schedule_clock }}){% else %}Run Between: Start ({{ schedule_clock }}){% endif %}</label>
           <input id="diff_start_hour_utc" type="number" name="diff_start_hour_utc" min="0" max="23" value="{{ editing.diff_start_hour_utc }}" />
         </div>
         <div class="field">
-          <label class="field-label" for="diff_end_hour_utc">{% if is_de %}Run Between: Bis (Std. UTC){% else %}Run Between: End (UTC){% endif %}</label>
+          <label class="field-label" for="diff_end_hour_utc">{% if is_de %}Run Between: Bis (Stunde, {{ schedule_clock }}){% else %}Run Between: End ({{ schedule_clock }}){% endif %}</label>
           <input id="diff_end_hour_utc" type="number" name="diff_end_hour_utc" min="0" max="23" value="{{ editing.diff_end_hour_utc }}" />
         </div>
       </div>
@@ -390,9 +394,10 @@
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="job_rt_hour">{% if is_de %}Restore-Test Stunde (UTC){% else %}Restore Test Hour (UTC){% endif %}</label>
-          <input id="job_rt_hour" type="number" name="restore_test_hour_utc" min="0" max="23" value="{{ editing.restore_test_hour_utc }}" />
-          <input type="hidden" name="restore_test_minute_utc" value="{{ editing.restore_test_minute_utc }}" />
+          <label class="field-label" for="job_rt_time">{% if is_de %}Restore-Test um{% else %}Restore Test at{% endif %} ({{ schedule_clock }})</label>
+          <input id="job_rt_time" type="time" class="js-time" data-hour="job_rt_hour" data-minute="job_rt_minute" value="{{ "{:02}:{:02}"|format(editing.restore_test_hour_utc, editing.restore_test_minute_utc) }}" required />
+          <input id="job_rt_hour" type="hidden" name="restore_test_hour_utc" value="{{ editing.restore_test_hour_utc }}" />
+          <input id="job_rt_minute" type="hidden" name="restore_test_minute_utc" value="{{ editing.restore_test_minute_utc }}" />
           <input type="hidden" name="diff_minute_utc" value="{{ editing.diff_minute_utc }}" />
         </div>
       </div>
@@ -817,7 +822,7 @@
         <table>
           <thead>
             <tr>
-              <th>{% if is_de %}Zeitpunkt (UTC){% else %}Timestamp (UTC){% endif %}</th>
+              <th>{% if is_de %}Zeitpunkt{% else %}Time{% endif %}</th>
               <th>7-Zip</th>
               <th>{% if is_de %}Stichprobe / Ziel-DB{% else %}Sample / Target DB{% endif %}</th>
               <th>{% if is_de %}Empfehlung{% else %}Recommended{% endif %}</th>
@@ -1077,8 +1082,7 @@
   }
 
   function fmtBenchDate(iso) {
-    if (!iso) return '';
-    return String(iso).slice(0, 16).replace('T', ' ') + ' UTC';
+    return window.db2wormFormatTime(iso);
   }
 
   function renderBenchBadge(cls, text) {
@@ -1212,8 +1216,8 @@
     const thead = document.createElement('thead');
     const hr = document.createElement('tr');
     (JOB_IS_DE
-      ? ['Zeitpunkt (UTC)', '7-Zip', 'Stichprobe / Ziel-DB', 'Empfehlung', 'Gewählt', 'Details']
-      : ['Timestamp (UTC)', '7-Zip', 'Sample / Target DB', 'Recommended', 'Chosen', 'Details']
+      ? ['Zeitpunkt', '7-Zip', 'Stichprobe / Ziel-DB', 'Empfehlung', 'Gewählt', 'Details']
+      : ['Time', '7-Zip', 'Sample / Target DB', 'Recommended', 'Chosen', 'Details']
     ).forEach(function (h) {
       const th = document.createElement('th');
       th.textContent = h;

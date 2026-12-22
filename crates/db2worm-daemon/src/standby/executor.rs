@@ -443,6 +443,7 @@ pub async fn execute_standby_task_with_executor_and_progress(
         archive_password,
         executor,
         force_verify,
+        ScheduleClock::Utc,
         op_id,
         progress,
     ))
@@ -463,6 +464,7 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
     archive_password: Option<&SecretString>,
     executor: &dyn StandbyTargetExecutor,
     force_verify: bool,
+    clock: ScheduleClock,
     op_id: OperationId,
     progress: Option<&crate::JobProgressHandle>,
 ) -> StandbyTaskRunSummary {
@@ -715,6 +717,7 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
                     archive_password,
                     executor,
                     force_verify,
+                    clock,
                     now_utc,
                     op_id,
                     progress,
@@ -740,6 +743,7 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
                     archive_password,
                     executor,
                     force_verify,
+                    clock,
                     now_utc,
                     op_id,
                     progress,
@@ -819,6 +823,7 @@ pub(super) async fn execute_single_mssql_standby_db(
         archive_password,
         executor,
         force_verify,
+        ScheduleClock::Utc,
         now_utc,
         op_id,
         None,
@@ -845,6 +850,7 @@ async fn execute_single_mssql_standby_db_with_progress(
     archive_password: Option<&SecretString>,
     executor: &dyn StandbyTargetExecutor,
     force_verify: bool,
+    clock: ScheduleClock,
     now_utc: DateTime<Utc>,
     op_id: OperationId,
     progress: Option<&crate::JobProgressHandle>,
@@ -1571,6 +1577,7 @@ async fn execute_single_mssql_standby_db_with_progress(
             prev_state.as_ref(),
             &full_step.backup_set_guid,
             force_verify,
+            clock,
             now_utc,
         )
     {
@@ -1854,6 +1861,7 @@ pub(super) async fn execute_single_postgres_standby_db(
         archive_password,
         executor,
         force_verify,
+        ScheduleClock::Utc,
         now_utc,
         op_id,
         None,
@@ -1880,6 +1888,7 @@ async fn execute_single_postgres_standby_db_with_progress(
     archive_password: Option<&SecretString>,
     executor: &dyn StandbyTargetExecutor,
     force_verify: bool,
+    clock: ScheduleClock,
     now_utc: DateTime<Utc>,
     op_id: OperationId,
     progress: Option<&crate::JobProgressHandle>,
@@ -2054,7 +2063,8 @@ async fn execute_single_postgres_standby_db_with_progress(
         };
     }
     let verify_prev = (!target_changed).then_some(prev_state.as_ref()).flatten();
-    let need_verify = should_run_checkdb(task, verify_prev, &latest_id, force_verify, now_utc);
+    let need_verify =
+        should_run_checkdb(task, verify_prev, &latest_id, force_verify, clock, now_utc);
 
     if up_to_date && !need_verify {
         cur_state.last_sync_utc = Some(now_utc);

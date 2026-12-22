@@ -495,14 +495,14 @@ pub fn plan_incremental_standby_sync(
 const CHECKDB_CATCH_UP_HOURS: i64 = 4;
 
 /// Start of the nightly CHECKDB slot that `now_utc` falls into, including the catch-up time.
-fn checkdb_slot_start(hour: u32, now_utc: DateTime<Utc>) -> Option<DateTime<Utc>> {
-    let today = now_utc.date_naive().and_hms_opt(hour, 0, 0)?.and_utc();
-    let slot = if today <= now_utc {
+fn checkdb_slot_start(hour: u32, now_wall: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let today = now_wall.date_naive().and_hms_opt(hour, 0, 0)?.and_utc();
+    let slot = if today <= now_wall {
         today
     } else {
         today - chrono::Duration::days(1)
     };
-    (now_utc - slot < chrono::Duration::hours(CHECKDB_CATCH_UP_HOURS)).then_some(slot)
+    (now_wall - slot < chrono::Duration::hours(CHECKDB_CATCH_UP_HOURS)).then_some(slot)
 }
 
 /// Whether a CHECKDB attempt at `attempted` already covers the nightly slot.
@@ -523,6 +523,7 @@ pub fn should_run_checkdb(
     prev_state: Option<&StandbyDbState>,
     current_full_id: &str,
     force_verify: bool,
+    clock: ScheduleClock,
     now_utc: DateTime<Utc>,
 ) -> bool {
     if force_verify {
@@ -532,14 +533,15 @@ pub fn should_run_checkdb(
         return false;
     }
     if let Some(hour) = task.checkdb_hour_utc {
-        let Some(slot) = checkdb_slot_start(hour, now_utc) else {
+        let now_wall = clock.to_wall(now_utc);
+        let Some(slot) = checkdb_slot_start(hour, now_wall) else {
             return false;
         };
         if let Some(prev) = prev_state {
             let done = prev
                 .last_attempted_checkdb_utc
                 .or(prev.last_checkdb_utc)
-                .is_some_and(|t| covers_checkdb_slot(t, slot));
+                .is_some_and(|t| covers_checkdb_slot(clock.to_wall(t), slot));
             let same_full =
                 opt_eq_ignore_ascii_case(prev.verified_full_guid.as_deref(), current_full_id)
                     || opt_eq_ignore_ascii_case(
@@ -547,7 +549,7 @@ pub fn should_run_checkdb(
                         current_full_id,
                     );
             // The catch-up time is only for a missed check, not for a second one after a new FULL.
-            if done && (same_full || now_utc.hour() != hour) {
+            if done && (same_full || now_wall.hour() != hour) {
                 return false;
             }
         }
@@ -577,6 +579,7 @@ pub fn standby_task_is_due(
     task: &RestoreMirrorTaskConfig,
     state: &StandbyStateStore,
     last_dispatched_utc: Option<DateTime<Utc>>,
+    clock: ScheduleClock,
     now_utc: DateTime<Utc>,
 ) -> bool {
     if !task.enabled {
@@ -605,7 +608,7 @@ pub fn standby_task_is_due(
 
     if task.verify_checkdb
         && let Some(hour) = task.checkdb_hour_utc
-        && let Some(slot) = checkdb_slot_start(hour, now_utc)
+        && let Some(slot) = checkdb_slot_start(hour, clock.to_wall(now_utc))
     {
         let recent_dispatch = last_dispatched_utc.is_some_and(|t| {
             now_utc.signed_duration_since(t).abs() < chrono::Duration::minutes(15)
@@ -616,7 +619,7 @@ pub fn standby_task_is_due(
                     e.promoted_at_utc.is_none()
                         && e.last_attempted_checkdb_utc
                             .or(e.last_checkdb_utc)
-                            .is_none_or(|t| !covers_checkdb_slot(t, slot))
+                            .is_none_or(|t| !covers_checkdb_slot(clock.to_wall(t), slot))
                 }))
         {
             return true;

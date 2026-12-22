@@ -36,6 +36,7 @@ use tracing::{info, warn};
 
 use crate::config::DaemonConfig;
 use crate::jobs::{DbmsConnectionConfig, RestoreMirrorMode, RestoreMirrorTaskConfig};
+use crate::schedule_clock::ScheduleClock;
 
 /// Host-level admin opt-in environment variable specifying the confined directory for OS scripts (#93).
 pub const SCRIPTS_DIR_ENV: &str = "DB2WORM_SCRIPTS_DIR";

@@ -1487,3 +1487,10 @@ progress.transfer-progress.is-relayed::-moz-progress-bar {
     border: 1px solid CanvasText;
   }
 }
+.page-foot {
+  max-width: 1180px;
+  margin: 0 auto;
+  padding: 0 20px 24px;
+  color: var(--muted);
+  font-size: 12px;
+}

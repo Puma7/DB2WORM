@@ -13,12 +13,14 @@ use serde::{Deserialize, Serialize};
 use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
 use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopback_bind};
 use crate::config_history::list_config_snapshots;
-use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space, next_job_action_after};
+use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space};
+use crate::local_time::DisplayClock;
 use crate::pipeline::{
     ObservedTailscaleLinkState, UploadBenchmarkStore, list_pending_uploads,
     load_observed_tailscale_link_state_for_config,
 };
-use crate::scheduler::{ScheduledAction, next_due_action_after};
+use crate::schedule_clock::{next_job_run, next_run};
+use crate::scheduler::ScheduledAction;
 use crate::secrets::{SecretSource, resolve_admin_token_with};
 use crate::standby::StandbyStateStore;
 use crate::{is_tailscale_bind, validate_bind_addr_for_profile};
@@ -514,7 +516,8 @@ pub fn compute_next_runs(cfg: &DaemonConfig, now_utc: DateTime<Utc>) -> Vec<Stat
             if let Some((ts, act)) = candidate_actions
                 .iter()
                 .filter_map(|&a| {
-                    next_job_action_after(&job.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
+                    next_job_run(&job.schedule, cfg.mode, a, cfg.schedule_clock(), now_utc)
+                        .map(|t| (t, a))
                 })
                 .min_by_key(|(t, _)| *t)
             {
@@ -530,7 +533,8 @@ pub fn compute_next_runs(cfg: &DaemonConfig, now_utc: DateTime<Utc>) -> Vec<Stat
             && let Some((ts, act)) = candidate_actions
                 .iter()
                 .filter_map(|&a| {
-                    next_due_action_after(&cfg.schedule, cfg.mode, a, now_utc).map(|t| (t, a))
+                    next_run(&cfg.schedule, cfg.mode, a, cfg.schedule_clock(), now_utc)
+                        .map(|t| (t, a))
                 })
                 .min_by_key(|(t, _)| *t)
         {
@@ -876,11 +880,8 @@ fn summary_to_status_row(s: DatabaseSummary, locale: Locale) -> StatusDbRow {
     }
 }
 
-fn fmt_opt_ts(ts: Option<DateTime<Utc>>) -> String {
-    ts.map_or_else(
-        || "-".to_string(),
-        |t| t.format("%Y-%m-%d %H:%M UTC").to_string(),
-    )
+fn fmt_opt_ts(clock: &DisplayClock, ts: Option<DateTime<Utc>>) -> String {
+    ts.map_or_else(|| "-".to_string(), |t| clock.minute(t))
 }
 
 /// Formats a byte count into a compact human-readable binary unit (`B`, `KiB`, `MiB`, `GiB`).
@@ -909,6 +910,7 @@ pub fn render_status_text(
     config_path: &Path,
     locale: Locale,
 ) -> String {
+    let clock = DisplayClock::for_zone(&report.timezone, locale);
     let is_de = locale == Locale::De;
     let mut out = String::with_capacity(1024);
     let _ = writeln!(
@@ -999,7 +1001,7 @@ pub fn render_status_text(
             } else {
                 "FAIL"
             },
-            rt.tested_at_utc.format("%Y-%m-%d %H:%M UTC")
+            clock.minute(rt.tested_at_utc)
         );
     }
     if report.worm_locked_estimate_bytes > 0 {
@@ -1100,7 +1102,7 @@ pub fn render_status_text(
             ub.profile_b_mbit_per_sec,
             ub.speedup_factor,
             ub.diagnosis_code.as_deref().unwrap_or("ok"),
-            ub.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+            clock.minute(ub.created_at_utc)
         );
     }
     if let Some(ref cb) = report.latest_compression_benchmark {
@@ -1113,7 +1115,7 @@ pub fn render_status_text(
                 "Pack Benchmark:"
             },
             cb.recommended_label,
-            cb.created_at_utc.format("%Y-%m-%d %H:%M UTC")
+            clock.minute(cb.created_at_utc)
         );
     }
     if let Some(ref ws) = report.watcher_status {
@@ -1139,7 +1141,7 @@ pub fn render_status_text(
             } else {
                 "degraded sidecars"
             },
-            ws.checked_at_utc.format("%Y-%m-%d %H:%M UTC")
+            clock.minute(ws.checked_at_utc)
         );
     }
     if report.enabled_standby_tasks > 0
@@ -1201,7 +1203,7 @@ pub fn render_status_text(
                     } else {
                         "locked until"
                     },
-                    until.format("%Y-%m-%d")
+                    clock.day(until)
                 ),
                 None => db.worm_level.clone(),
             };
@@ -1210,8 +1212,8 @@ pub fn render_status_text(
                 "{:<22} {:<10} {:<18} {:<18} {}",
                 display_name,
                 engine_col,
-                fmt_opt_ts(db.latest_full_utc),
-                fmt_opt_ts(db.recoverable_until_utc),
+                fmt_opt_ts(&clock, db.latest_full_utc),
+                fmt_opt_ts(&clock, db.recoverable_until_utc),
                 worm_col
             );
         }
@@ -1223,18 +1225,13 @@ pub fn render_status_text(
             out,
             "{}",
             if is_de {
-                "Nächste geplante Läufe (UTC):"
+                "Nächste geplante Läufe:"
             } else {
-                "Next Scheduled Runs (UTC):"
+                "Next Scheduled Runs:"
             }
         );
         for nr in report.next_runs.iter().take(5) {
-            let _ = writeln!(
-                out,
-                "  - {} -> {}",
-                nr.next_run_utc.format("%Y-%m-%d %H:%M UTC"),
-                nr.label
-            );
+            let _ = writeln!(out, "  - {} -> {}", clock.minute(nr.next_run_utc), nr.label);
         }
     }
 
@@ -1422,7 +1419,7 @@ mod tests {
 
         let de_text = render_status_text(&report, &dir.path().join("db2worm.toml"), Locale::De);
         assert!(de_text.contains("Konfiguration:"));
-        assert!(de_text.contains("Nächste geplante Läufe (UTC):"));
+        assert!(de_text.contains("Nächste geplante Läufe:"));
         assert!(de_text.contains("1 synchronisiert | 0 Fehler"));
         assert!(en_text.contains("1 synced | 0 errors"));
 
@@ -1526,7 +1523,10 @@ mod tests {
         assert_eq!(fmt_bytes(512), "512 B");
         assert_eq!(fmt_bytes(4096), "4.0 KiB");
         assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.0 MiB");
-        assert_eq!(fmt_opt_ts(None), "-");
+        assert_eq!(
+            fmt_opt_ts(&DisplayClock::new(chrono_tz::Tz::UTC, Locale::En), None),
+            "-"
+        );
 
         bad_cfg.bind_addr = "100.64.0.5:8742".to_string();
         bad_cfg.storage.s3_endpoint = None;

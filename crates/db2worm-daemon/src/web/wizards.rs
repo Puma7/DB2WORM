@@ -6,6 +6,8 @@ pub(super) fn clean_opt(v: Option<String>) -> Option<String> {
 
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct WizardRecoveryPoint {
+    /// Local time for the restore-time field.
+    pub(super) input_value: String,
     pub(super) timestamp_rfc3339: String,
     pub(super) short_label: String,
     pub(super) kind: String,
@@ -32,6 +34,8 @@ pub(super) struct SetupTemplate {
     pub(super) alt_theme: String,
     pub(super) theme_toggle_label: String,
     pub(super) mode_label: String,
+    pub(super) time_zone: String,
+    pub(super) schedule_clock: &'static str,
     pub(super) nav_overview: String,
     pub(super) nav_jobs: String,
     pub(super) nav_restore: String,
@@ -47,8 +51,9 @@ pub(super) struct SetupTemplate {
     pub(super) seven_zip_status: String,
     pub(super) cfg_server_name: String,
     pub(super) cfg_server_role: String,
-    pub(super) cfg_timezone: String,
-    pub(super) cfg_timezone_is_preset: bool,
+    pub(super) time_zone_options: Vec<&'static str>,
+    /// A new server still on UTC: preselect the zone of the browser.
+    pub(super) suggest_browser_zone: bool,
     pub(super) cfg_mode: String,
     pub(super) active_storage_type: String,
     pub(super) cfg_network_profile: String,
@@ -142,6 +147,7 @@ pub(super) fn rel_path_within_subdir(rel_path: &str, clean_subdir: &str) -> bool
 }
 
 pub(super) fn collect_wizard_catalog_dbs(
+    clock: &DisplayClock,
     catalog: &Mutex<CatalogStore>,
     scope_target_id: Option<&str>,
     scope_subdir: Option<&str>,
@@ -215,7 +221,8 @@ pub(super) fn collect_wizard_catalog_dbs(
                 let ts = manifest_recoverable_boundary_utc(&r.manifest);
                 WizardRecoveryPoint {
                     timestamp_rfc3339: ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
-                    short_label: ts.format("%m-%d %H:%M UTC").to_string(),
+                    input_value: clock.text_value(ts),
+                    short_label: clock.format(ts, "%m-%d %H:%M"),
                     kind: r.manifest.backup_kind.as_str().to_string(),
                     size_bytes: r.manifest.archive_size_bytes,
                     is_copy_only: r.manifest.is_copy_only,
@@ -241,7 +248,11 @@ pub(super) async fn setup_wizards_handler(
 ) -> impl IntoResponse {
     let cfg = state.config_arc();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    // What the wizard saves on a new server, so its fields show the right clock.
+    let mut planned = (*cfg).clone();
+    planned.use_local_schedules_if_unused();
+    let chrome = UiChrome::build(&planned, locale, theme);
+    let clock = cfg.display_clock(locale);
 
     let data_dir = cfg.data_dir.clone();
     let cfg_for_bg = Arc::clone(&cfg);
@@ -251,8 +262,12 @@ pub(super) async fn setup_wizards_handler(
     let scope_sub = normalize_rel_path(&cfg.storage.subdir).ok();
     let (vault_snap, catalog_dbs) = tokio::task::spawn_blocking(move || {
         let vault = SecretVault::load(&data_dir).unwrap_or_default();
-        let dbs =
-            collect_wizard_catalog_dbs(&st_bg.catalog, Some(&scope_tid), scope_sub.as_deref());
+        let dbs = collect_wizard_catalog_dbs(
+            &clock,
+            &st_bg.catalog,
+            Some(&scope_tid),
+            scope_sub.as_deref(),
+        );
         (vault, dbs)
     })
     .await
@@ -280,11 +295,6 @@ pub(super) async fn setup_wizards_handler(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_TELEGRAM_BOT_TOKEN_ENV)
         .to_string();
-
-    let cfg_timezone_is_preset = cfg_for_bg.server.timezone.trim().is_empty()
-        || PRESET_TIMEZONES
-            .iter()
-            .any(|z| z.eq_ignore_ascii_case(cfg_for_bg.server.timezone.trim()));
 
     let detected_os = format!(
         "{} ({})",
@@ -314,6 +324,8 @@ pub(super) async fn setup_wizards_handler(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
+        schedule_clock: chrome.schedule_clock,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
@@ -333,8 +345,8 @@ pub(super) async fn setup_wizards_handler(
         seven_zip_status: sz_info.1,
         cfg_server_name: cfg_for_bg.server.server_name.clone(),
         cfg_server_role: cfg_for_bg.server.role.as_str().to_string(),
-        cfg_timezone: cfg_for_bg.server.timezone.clone(),
-        cfg_timezone_is_preset,
+        time_zone_options: time_zone_options(&cfg_for_bg),
+        suggest_browser_zone: cfg.is_unused() && cfg.time_zone() == chrono_tz::Tz::UTC,
         cfg_mode: match cfg_for_bg.mode {
             OperatingMode::Test => "test",
             OperatingMode::Production => "production",
@@ -530,7 +542,7 @@ pub(super) async fn wizard_doctor_handler(
         draft.server.server_name = name;
     }
     if let Some(tz) = clean_opt(req.timezone) {
-        draft.server.timezone = tz;
+        let _ = apply_time_zone(&mut draft, &tz, ui_locale);
     }
     apply_wizard_storage_and_notify(
         &mut draft,
@@ -1117,6 +1129,8 @@ pub(super) async fn wizard_reconstruct_handler(
     }
     let op_id = OperationId::new();
     let saved_cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&saved_cfg, &headers, None);
+    let clock = saved_cfg.display_clock(ui_locale);
     let mut scan_cfg = saved_cfg.clone();
 
     apply_wizard_storage_override(
@@ -1285,7 +1299,7 @@ pub(super) async fn wizard_reconstruct_handler(
                     drop(cat);
                     Ok((
                         imported,
-                        collect_wizard_catalog_dbs(&st_bg.catalog, Some(&target_id), Some(&root)),
+                        collect_wizard_catalog_dbs(&clock, &st_bg.catalog, Some(&target_id), Some(&root)),
                     ))
                 })
                 .await
@@ -1658,13 +1672,24 @@ pub(super) async fn wizard_apply_backup_handler(
     let _cfg_guard = state.config_write_lock.lock().await;
     let op_id = OperationId::new();
     let current = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&current, &headers, None);
     let mut candidate = current.clone();
 
     if let Some(name) = clean_opt(req.server_name) {
         candidate.server.server_name = name;
     }
-    if let Some(tz) = clean_opt(req.timezone) {
-        candidate.server.timezone = tz;
+    if let Some(tz) = clean_opt(req.timezone)
+        && let Err(problem) = apply_time_zone(&mut candidate, &tz, ui_locale)
+    {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: problem,
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
     }
     candidate.server.role = match clean_opt(req.server_role).as_deref() {
         Some(r) => ServerRole::parse_or_default(r),
@@ -2481,6 +2506,8 @@ pub(super) async fn wizard_disaster_plan_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let clock = cfg.display_clock(ui_locale);
     let mut plan_cfg = cfg.clone();
     apply_wizard_storage_override(
         &mut plan_cfg,
@@ -2515,8 +2542,8 @@ pub(super) async fn wizard_disaster_plan_handler(
         .into_response();
     }
     let target_utc: Option<DateTime<Utc>> = match clean_opt(req.stop_at_utc) {
-        Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
-            Ok(dt) => Some(dt.with_timezone(&Utc)),
+        Some(raw) => match clock.parse(&raw) {
+            Ok(dt) => Some(dt),
             Err(err) => {
                 return Json(WizardDisasterPlanResponse {
                     ok: false,
@@ -2527,7 +2554,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                     limitation: None,
                     restore_script: String::new(),
                     cli_command: String::new(),
-                    error: Some(format!("Invalid RFC3339 UTC timestamp '{raw}': {err}")),
+                    error: Some(clock.explain(&raw, err)),
                     operation_id: op_id.to_string(),
                 })
                 .into_response();
@@ -2788,11 +2815,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                 total_archive_bytes = total_archive_bytes.saturating_add(base_bytes);
                 steps.push(WizardDisasterPlanStep {
                     kind: "FULL (pg_basebackup)".to_string(),
-                    finished_utc: plan
-                        .base_backup
-                        .finished_at_utc
-                        .format("%Y-%m-%d %H:%M:%S UTC")
-                        .to_string(),
+                    finished_utc: clock.second(plan.base_backup.finished_at_utc),
                     archive_file_name: plan.base_backup.path.clone(),
                     archive_size_bytes: base_bytes,
                     codec_badge: format_manifest_codec_badge(base_m),
@@ -2804,7 +2827,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                     let seg_ts = seg.last_commit_utc.unwrap_or(seg.archived_at_utc);
                     steps.push(WizardDisasterPlanStep {
                         kind: "WAL".to_string(),
-                        finished_utc: seg_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                        finished_utc: clock.second(seg_ts),
                         archive_file_name: seg.path.clone(),
                         archive_size_bytes: seg_bytes,
                         codec_badge: format_manifest_codec_badge(wm),
@@ -2817,10 +2840,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                     total_archive_bytes = total_archive_bytes.saturating_add(hm.archive_size_bytes);
                     steps.push(WizardDisasterPlanStep {
                         kind: "HISTORY".to_string(),
-                        finished_utc: hm
-                            .created_at_utc
-                            .format("%Y-%m-%d %H:%M:%S UTC")
-                            .to_string(),
+                        finished_utc: clock.second(hm.created_at_utc),
                         archive_file_name: hm.archive_file_name.clone(),
                         archive_size_bytes: hm.archive_size_bytes,
                         codec_badge: format_manifest_codec_badge(Some(hm)),
@@ -2881,7 +2901,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                 };
                 let steps = vec![WizardDisasterPlanStep {
                     kind: m.backup_kind.as_str().to_string(),
-                    finished_utc: m.created_at_utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                    finished_utc: clock.second(m.created_at_utc),
                     archive_file_name: m.archive_file_name.clone(),
                     archive_size_bytes: m.archive_size_bytes,
                     codec_badge: format_manifest_codec_badge(Some(m)),
@@ -2941,10 +2961,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                         .unwrap_or_else(|| h.backup_set_guid.clone());
                     steps.push(WizardDisasterPlanStep {
                         kind: h.backup_kind.as_str().to_string(),
-                        finished_utc: h
-                            .backup_finish_utc
-                            .format("%Y-%m-%d %H:%M:%S UTC")
-                            .to_string(),
+                        finished_utc: clock.second(h.backup_finish_utc),
                         archive_file_name: arch,
                         archive_size_bytes: size,
                         codec_badge: format_manifest_codec_badge(matched),
@@ -3118,6 +3135,8 @@ pub(super) async fn wizard_disaster_execute_handler(
     }
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let clock = cfg.display_clock(ui_locale);
     let conn_id = req.target_connection_id.trim().to_string();
     let source_db = req.source_database.trim().to_string();
     let target_db = req.target_database.trim().to_string();
@@ -3179,12 +3198,12 @@ pub(super) async fn wizard_disaster_execute_handler(
     }
 
     let stop_at_utc = match clean_opt(req.stop_at_utc) {
-        Some(raw) => match DateTime::parse_from_rfc3339(&raw) {
-            Ok(dt) => Some(dt.with_timezone(&Utc)),
+        Some(raw) => match clock.parse(&raw) {
+            Ok(dt) => Some(dt),
             Err(err) => {
                 return Json(WizardDisasterExecuteResponse {
                     ok: false,
-                    summary: format!("Invalid RFC3339 UTC timestamp '{raw}': {err}"),
+                    summary: clock.explain(&raw, err),
                     job_id: None,
                     operation_id: op_id.to_string(),
                 })

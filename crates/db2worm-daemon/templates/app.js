@@ -1,3 +1,28 @@
+// Shows a stored UTC time like the server does: `2026-12-20 14:30` in the server's time zone.
+window.db2wormFormatTime = function (iso) {
+  const time = new Date(iso || '');
+  if (isNaN(time)) return '—';
+  // The Swedish format is ISO-like, so tables stay sortable in both UI languages.
+  return new Intl.DateTimeFormat('sv-SE', {
+    timeZone: document.body.dataset.timeZone || 'UTC',
+    dateStyle: 'short',
+    timeStyle: 'short'
+  }).format(time);
+};
+
+// One time picker instead of separate hour and minute numbers; the form still sends both numbers.
+document.querySelectorAll('input.js-time').forEach(function (picker) {
+  const hour = document.getElementById(picker.dataset.hour);
+  const minute = document.getElementById(picker.dataset.minute);
+  picker.addEventListener('input', function () {
+    if (!picker.value) return;
+    const parts = picker.value.split(':');
+    hour.value = Number(parts[0]);
+    minute.value = Number(parts[1]);
+    hour.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+});
+
 (function () {
   const tip = document.getElementById('floating-tip');
   if (tip) {

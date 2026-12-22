@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use chrono_tz::Tz;
 use db2worm_core::{
     DatabaseEngine, Locale, NetworkProfile, validate_smb_transport_encryption_policy,
 };
@@ -12,6 +13,8 @@ use thiserror::Error;
 use crate::jobs::{
     BackupJobConfig, DbmsConnectionConfig, RestoreMirrorTaskConfig, ServerIdentityConfig,
 };
+use crate::local_time::{DisplayClock, parse_time_zone};
+use crate::schedule_clock::{ScheduleClock, ScheduleTimeBasis};
 
 pub const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8742";
 pub const DEFAULT_UPDATE_REPO: &str = "Puma7/DB2WORM";
@@ -580,6 +583,49 @@ impl DaemonConfig {
     pub fn runs_legacy_schedule(&self) -> bool {
         self.databases.iter().any(|d| d.enabled)
             || (self.jobs.is_empty() && self.restore_tasks.is_empty())
+    }
+
+    /// Time zone of this server; an unknown name counts as UTC and is reported by `doctor`.
+    #[must_use]
+    pub fn time_zone(&self) -> Tz {
+        parse_time_zone(&self.server.timezone).unwrap_or(Tz::UTC)
+    }
+
+    /// Shows and reads times in the server's time zone.
+    #[must_use]
+    pub fn display_clock(&self, locale: Locale) -> DisplayClock {
+        DisplayClock::new(self.time_zone(), locale)
+    }
+
+    /// Clock that the hours in all schedules refer to.
+    #[must_use]
+    pub fn schedule_clock(&self) -> ScheduleClock {
+        match self.server.schedule_time_basis {
+            ScheduleTimeBasis::Utc => ScheduleClock::Utc,
+            ScheduleTimeBasis::Local => ScheduleClock::Local(self.time_zone()),
+        }
+    }
+
+    /// Zone that the hours in all schedules refer to, e.g. `UTC` or `Europe/Berlin`.
+    #[must_use]
+    pub fn schedule_zone_name(&self) -> &'static str {
+        match self.schedule_clock() {
+            ScheduleClock::Utc => "UTC",
+            ScheduleClock::Local(tz) => tz.name(),
+        }
+    }
+
+    /// Whether nothing is backed up or mirrored yet.
+    #[must_use]
+    pub fn is_unused(&self) -> bool {
+        self.jobs.is_empty() && self.databases.is_empty() && self.restore_tasks.is_empty()
+    }
+
+    /// A server without any configured backup plans in local time from the start.
+    pub fn use_local_schedules_if_unused(&mut self) {
+        if self.is_unused() {
+            self.server.schedule_time_basis = ScheduleTimeBasis::Local;
+        }
     }
 
     /// Whether the vault entry `key` encrypts archives (the default key or one chosen in a job).

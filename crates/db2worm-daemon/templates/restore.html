@@ -56,7 +56,7 @@
             {% if is_de %}Neuester intakter Stand{% else %}Latest intact recovery point{% endif %}{% if !latest_utc.is_empty() %} ({{ latest_utc }}){% endif %}
           </option>
           {% if has_custom_stop_at %}
-          <option value="{{ stop_at }}" selected>[STOPAT] {{ stop_at }}</option>
+          <option value="{{ stop_at }}" selected>[STOPAT] {{ stop_at_label }}</option>
           {% endif %}
           {% for pt in recovery_points %}
           <option value="{{ pt.timestamp_rfc3339 }}"{% if pt.selected %} selected{% endif %}>{{ pt.display_label }}</option>
@@ -101,10 +101,10 @@
         <div class="field-grid-2">
           <div class="field">
             <label class="field-label" for="stop_at_custom">
-              {% if is_de %}Genauer Zeitpunkt (UTC, RFC3339){% else %}Exact Point in Time (UTC, RFC3339){% endif %}
+              {% if is_de %}Genauer Zeitpunkt ({{ time_zone }}){% else %}Exact Point in Time ({{ time_zone }}){% endif %}
               <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Für sekundengenaue Point-in-Time Recovery zwischen zwei MS-SQL-Transaktionsprotokollen oder PostgreSQL-WAL-Segmenten (z. B. 1 Minute vor versehentlichem DELETE).{% else %}For second-accurate Point-in-Time Recovery between two MS SQL transaction logs or PostgreSQL physical PITR WAL segments (e.g., 1 minute before an accidental DELETE).{% endif %}">?</span>
             </label>
-            <input id="stop_at_custom" type="text" value="{{ stop_at }}" placeholder="2026-12-17T13:42:00Z" />
+            <input id="stop_at_custom" type="{% if stop_at_input.is_empty() && !stop_at.is_empty() %}text{% else %}datetime-local{% endif %}" step="any" value="{% if stop_at_input.is_empty() %}{{ stop_at }}{% else %}{{ stop_at_input }}{% endif %}" placeholder="2026-12-17 14:42" />
           </div>
           <div class="field" style="justify-content:flex-end;">
             <button type="button" class="btn-secondary" onclick="applyCustomStopAt()">
@@ -142,7 +142,7 @@
           <tr>
             <th>#</th>
             <th>{% if is_de %}Typ{% else %}Type{% endif %}</th>
-            <th>{% if is_de %}Abgeschlossen (UTC){% else %}Finished (UTC){% endif %}</th>
+            <th>{% if is_de %}Abgeschlossen{% else %}Finished{% endif %}</th>
             <th>{% if is_de %}Format / Parität{% else %}Codec / Parity{% endif %}</th>
             <th>{% if is_de %}Archivdatei{% else %}Archive{% endif %}</th>
           </tr>
@@ -188,7 +188,7 @@
       <caption class="sr-only">{% if is_de %}Übersicht der FULL-Backup-Generationen mit DIFF/LOG-Anzahl, Speicheranteil, WORM-Sperrfrist und Kettenstatus{% else %}Overview of FULL backup generations with DIFF/LOG counts, storage share, WORM lock expiry, and chain integrity{% endif %}</caption>
       <thead>
         <tr>
-          <th scope="col">{% if is_de %}FULL-Anker (UTC){% else %}FULL Anchor (UTC){% endif %}</th>
+          <th scope="col">{% if is_de %}FULL-Anker{% else %}FULL Anchor{% endif %}</th>
           <th scope="col">{% if is_de %}Kette{% else %}Chain{% endif %}</th>
           <th scope="col">{% if is_de %}Abgedeckt bis{% else %}Covered Until{% endif %}</th>
           <th scope="col">{% if is_de %}Größe &amp; Anteil{% else %}Size &amp; Share{% endif %}</th>
@@ -455,8 +455,8 @@
         </div>
         <div class="field">
           <label class="field-label" for="rt_checkdb_hour">
-            {% if is_de %}CHECKDB-Stunde (UTC 0–23, leer = nach jedem FULL){% else %}CHECKDB Hour (UTC 0–23, blank = after every FULL){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer lassen, damit jeder neue nächtliche FULL-Stand automatisch in *_DB2WORM_Check wiederhergestellt und geprüft wird. Oder feste UTC-Stunde (z. B. 3 für 03:00 UTC) festlegen.{% else %}Leave blank to automatically restore and DBCC CHECKDB every new nightly FULL backup inside *_DB2WORM_Check, or pin a fixed UTC hour (e.g., 3 for 03:00 UTC).{% endif %}">?</span>
+            {% if is_de %}CHECKDB-Stunde ({{ schedule_clock }}, 0–23, leer = nach jedem FULL){% else %}CHECKDB Hour ({{ schedule_clock }}, 0–23, blank = after every FULL){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer lassen, damit jeder neue nächtliche FULL-Stand automatisch in *_DB2WORM_Check wiederhergestellt und geprüft wird. Oder eine feste Stunde festlegen (z. B. 3 für 03:00 Uhr).{% else %}Leave blank to automatically restore and DBCC CHECKDB every new nightly FULL backup inside *_DB2WORM_Check, or pin a fixed hour (e.g., 3 for 03:00).{% endif %}">?</span>
           </label>
           <input id="rt_checkdb_hour" type="number" name="checkdb_hour_utc" min="0" max="23" placeholder="{% if is_de %}Leer = nach jedem FULL{% else %}Blank = after every FULL{% endif %}" />
         </div>

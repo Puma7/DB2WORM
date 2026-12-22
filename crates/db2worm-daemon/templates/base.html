@@ -29,7 +29,7 @@
   <title>DB2WORM — {{ page_title }}</title>
   <link rel="stylesheet" href="/assets/app.css?v={{ css_version }}" />
 </head>
-<body data-path="{{ current_path }}">
+<body data-path="{{ current_path }}" data-time-zone="{{ time_zone }}">
   <header>
     <div class="header-inner">
       <div class="brand-group">
@@ -79,6 +79,7 @@
   <main>
     {% block content %}{% endblock %}
   </main>
+  <footer class="page-foot">{% if is_de %}Alle Uhrzeiten: {{ time_zone }}{% else %}All times: {{ time_zone }}{% endif %}</footer>
   <dialog id="db2worm-confirm-dialog" class="confirm-dialog" aria-labelledby="db2worm-confirm-title" aria-describedby="db2worm-confirm-msg">
     <h1 id="db2worm-confirm-title">{% if is_de %}Aktion bestätigen{% else %}Confirm Action{% endif %}</h1>
     <p id="db2worm-confirm-msg" class="small muted"></p>

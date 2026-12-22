@@ -25,7 +25,8 @@ pub(super) fn render_restore_page(
     status_message: String,
     status_is_error: bool,
 ) -> Html<String> {
-    let chrome = UiChrome::build(locale, theme, cfg.mode);
+    let chrome = UiChrome::build(cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
 
     // Gather all real databases from cached catalog summaries + configured targets.
     let summaries = state
@@ -49,7 +50,7 @@ pub(super) fn render_restore_page(
                 name: s.database_name,
                 engine: eng,
                 backup_count: s.backup_count,
-                recoverable_until: fmt_opt_time(s.recoverable_until_utc),
+                recoverable_until: fmt_opt_time(&clock, s.recoverable_until_utc),
                 selected: false,
             },
         );
@@ -120,6 +121,7 @@ pub(super) fn render_restore_page(
         .collect();
 
     let stop_at = params.stop_at.clone().unwrap_or_default();
+    let typed_stop = clock.parse(&stop_at).ok();
 
     let mut plan_error = String::new();
     let mut plan_steps = Vec::new();
@@ -156,16 +158,9 @@ pub(super) fn render_restore_page(
         if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
             let first_ts = first.manifest.created_at_utc;
             let last_ts = last.manifest.created_at_utc;
-            earliest_utc = first_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
-            latest_utc = last_ts.format("%Y-%m-%d %H:%M:%S UTC").to_string();
+            earliest_utc = clock.second(first_ts);
+            latest_utc = clock.second(last_ts);
         }
-        let parsed_stop_for_match = if stop_at.trim().is_empty() {
-            None
-        } else {
-            DateTime::parse_from_rfc3339(stop_at.trim())
-                .ok()
-                .map(|d| d.with_timezone(&Utc))
-        };
         let make_point = |r: &db2worm_catalog::CatalogBackupRow| -> Option<RecoveryPointOption> {
             // Skip PostgreSQL `.backup` / `.history` auxiliary archive files as clickable recovery
             // points — they carry no transaction commit boundary.
@@ -202,10 +197,10 @@ pub(super) fn render_restore_page(
                 ""
             };
             let is_selected = (!stop_at.trim().is_empty() && stop_at.trim() == rfc)
-                || parsed_stop_for_match.is_some_and(|p| p == ts);
+                || typed_stop.is_some_and(|p| p == ts);
             Some(RecoveryPointOption {
-                display_label: format!("[{kind}{copy_tag}] {} UTC", ts.format("%Y-%m-%d %H:%M:%S")),
-                short_time: ts.format("%m-%d %H:%M").to_string(),
+                display_label: format!("[{kind}{copy_tag}] {}", clock.second(ts)),
+                short_time: clock.format(ts, "%m-%d %H:%M"),
                 selected: is_selected,
                 timestamp_url_encoded: percent_encode_query_value(&rfc),
                 timestamp_rfc3339: rfc,
@@ -315,25 +310,19 @@ pub(super) fn render_restore_page(
                         ("badge-ok", lbl)
                     };
                     ChainGenerationView {
-                        full_created_utc: g
-                            .full_created_utc
-                            .format("%Y-%m-%d %H:%M UTC")
-                            .to_string(),
+                        full_created_utc: clock.minute(g.full_created_utc),
                         source_id: g.source_id.unwrap_or_default(),
                         is_copy_only: g.is_copy_only,
                         diff_count: g.diff_count,
                         log_count: g.log_count,
-                        covered_until_utc: g
-                            .covered_until_utc
-                            .format("%Y-%m-%d %H:%M UTC")
-                            .to_string(),
+                        covered_until_utc: clock.minute(g.covered_until_utc),
                         size_label: format_bytes_human(g.total_archive_bytes),
                         storage_share_pct: g.storage_share_pct,
                         worm_lock_expires_utc: if matches!(
                             g.worm_level,
                             WormProtectionLevel::Configured | WormProtectionLevel::Verified
                         ) {
-                            let date_str = g.worm_lock_expires_utc.format("%Y-%m-%d").to_string();
+                            let date_str = clock.day(g.worm_lock_expires_utc);
                             if g.worm_lock_is_estimated {
                                 format!("~{date_str}")
                             } else {
@@ -354,9 +343,10 @@ pub(super) fn render_restore_page(
         let parsed_stop: Result<Option<DateTime<Utc>>, String> = if stop_at.trim().is_empty() {
             Ok(None)
         } else {
-            DateTime::parse_from_rfc3339(stop_at.trim())
-                .map(|d| Some(d.with_timezone(&Utc)))
-                .map_err(|e| format!("Invalid RFC3339 UTC timestamp: {e}"))
+            clock
+                .parse(&stop_at)
+                .map(Some)
+                .map_err(|e| clock.explain(stop_at.trim(), e))
         };
 
         let manifests: Vec<_> = rows.into_iter().map(|r| r.manifest).collect();
@@ -373,11 +363,8 @@ pub(super) fn render_restore_page(
                                 .find(|m| m.archive_file_name == plan.base_backup.path);
                             plan_steps.push(PlanStepView {
                                 kind: "FULL (pg_basebackup)".to_string(),
-                                finished_utc: plan
-                                    .base_backup
-                                    .finished_at_utc
-                                    .format("%Y-%m-%d %H:%M:%S")
-                                    .to_string(),
+                                finished_utc: clock
+                                    .format(plan.base_backup.finished_at_utc, "%Y-%m-%d %H:%M:%S"),
                                 archive: plan.base_backup.path.clone(),
                                 codec_badge: format_manifest_codec_badge(base_matched),
                             });
@@ -397,7 +384,7 @@ pub(super) fn render_restore_page(
                                 let seg_ts = seg.last_commit_utc.unwrap_or(seg.archived_at_utc);
                                 plan_steps.push(PlanStepView {
                                     kind: "WAL".to_string(),
-                                    finished_utc: seg_ts.format("%Y-%m-%d %H:%M:%S").to_string(),
+                                    finished_utc: clock.format(seg_ts, "%Y-%m-%d %H:%M:%S"),
                                     archive: seg.path.clone(),
                                     codec_badge: format_manifest_codec_badge(matched),
                                 });
@@ -413,10 +400,8 @@ pub(super) fn render_restore_page(
                                 }
                                 plan_steps.push(PlanStepView {
                                     kind: "HISTORY".to_string(),
-                                    finished_utc: hm
-                                        .created_at_utc
-                                        .format("%Y-%m-%d %H:%M:%S")
-                                        .to_string(),
+                                    finished_utc: clock
+                                        .format(hm.created_at_utc, "%Y-%m-%d %H:%M:%S"),
                                     archive: hm.archive_file_name.clone(),
                                     codec_badge: format_manifest_codec_badge(Some(hm)),
                                 });
@@ -452,10 +437,8 @@ pub(super) fn render_restore_page(
                             covered_until = manifest.created_at_utc.to_rfc3339();
                             plan_steps.push(PlanStepView {
                                 kind: manifest.backup_kind.as_str().to_string(),
-                                finished_utc: manifest
-                                    .created_at_utc
-                                    .format("%Y-%m-%d %H:%M:%S")
-                                    .to_string(),
+                                finished_utc: clock
+                                    .format(manifest.created_at_utc, "%Y-%m-%d %H:%M:%S"),
                                 archive: manifest.archive_file_name.clone(),
                                 codec_badge: format_manifest_codec_badge(Some(manifest)),
                             });
@@ -534,10 +517,8 @@ pub(super) fn render_restore_page(
                                 }
                                 plan_steps.push(PlanStepView {
                                     kind: step.backup_kind.as_str().to_string(),
-                                    finished_utc: step
-                                        .backup_finish_utc
-                                        .format("%Y-%m-%d %H:%M:%S")
-                                        .to_string(),
+                                    finished_utc: clock
+                                        .format(step.backup_finish_utc, "%Y-%m-%d %H:%M:%S"),
                                     archive: step.file_path.clone(),
                                     codec_badge: format_manifest_codec_badge(matched),
                                 });
@@ -644,6 +625,8 @@ pub(super) fn render_restore_page(
         alt_theme: chrome.alt_theme,
         theme_toggle_label: chrome.theme_toggle_label,
         mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
+        schedule_clock: chrome.schedule_clock,
         nav_overview: chrome.nav_overview,
         nav_jobs: chrome.nav_jobs,
         nav_restore: chrome.nav_restore,
@@ -662,8 +645,12 @@ pub(super) fn render_restore_page(
         heading_chain: heading_chain.to_string(),
         selected_db_url: percent_encode_query_value(&selected_db),
         selected_engine: selected_engine.unwrap_or_default(),
-        stop_at,
+        stop_at_input: typed_stop
+            .map(|t| clock.picker_value(t))
+            .unwrap_or_default(),
+        stop_at_label: typed_stop.map_or_else(|| stop_at.clone(), |t| clock.second(t)),
         has_custom_stop_at,
+        stop_at,
         default_worm_subdir: cfg.storage.subdir.clone(),
         covered_until,
         plan_error,
@@ -956,6 +943,7 @@ pub(super) async fn reconstruct_action_handler(
 }
 
 pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTaskView> {
+    let clock = cfg.display_clock(locale);
     let sb_state = StandbyStateStore::load(&cfg.data_dir);
     cfg.restore_tasks
         .iter()
@@ -985,7 +973,7 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                     Locale::En => "Off".to_string(),
                 }
             } else if let Some(h) = t.checkdb_hour_utc {
-                format!("{h:02}:00 UTC")
+                format!("{h:02}:00 {}", schedule_clock_label(cfg, locale))
             } else {
                 match locale {
                     Locale::De => "Nach jedem FULL".to_string(),
@@ -994,9 +982,11 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
             };
             let entries = sb_state.entries_for_task(&t.id);
             let last_sync_label =
-                fmt_opt_time(entries.iter().filter_map(|e| e.last_sync_utc).max());
-            let covered_until_label =
-                fmt_opt_time(entries.iter().filter_map(|e| e.covered_until_utc).min());
+                fmt_opt_time(&clock, entries.iter().filter_map(|e| e.last_sync_utc).max());
+            let covered_until_label = fmt_opt_time(
+                &clock,
+                entries.iter().filter_map(|e| e.covered_until_utc).min(),
+            );
             let total_entries = entries.len();
             let passed_count = entries
                 .iter()
@@ -1018,17 +1008,23 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                     "badge-err".to_string(),
                     match locale {
                         Locale::De => {
-                            format!("CHECKDB FEHLER ({})", fmt_opt_time(last_checkdb_time))
+                            format!(
+                                "CHECKDB FEHLER ({})",
+                                fmt_opt_time(&clock, last_checkdb_time)
+                            )
                         }
                         Locale::En => {
-                            format!("CHECKDB FAILED ({})", fmt_opt_time(last_checkdb_time))
+                            format!(
+                                "CHECKDB FAILED ({})",
+                                fmt_opt_time(&clock, last_checkdb_time)
+                            )
                         }
                     },
                 )
             } else if all_checkdb_passed {
                 (
                     "badge-ok".to_string(),
-                    format!("CHECKDB OK ({})", fmt_opt_time(last_checkdb_time)),
+                    format!("CHECKDB OK ({})", fmt_opt_time(&clock, last_checkdb_time)),
                 )
             } else if passed_count > 0 {
                 (

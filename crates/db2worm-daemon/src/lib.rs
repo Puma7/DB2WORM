@@ -7,10 +7,12 @@ pub mod doctor;
 pub mod executor;
 pub mod jobs;
 pub mod lanes;
+pub mod local_time;
 pub mod metrics;
 pub mod pipeline;
 pub mod producers;
 pub mod recovery_sheet;
+pub mod schedule_clock;
 mod scheduled_runs;
 pub mod scheduler;
 pub mod secrets;
@@ -98,6 +100,7 @@ pub use jobs::{
     validate_multi_server_config, validate_multi_server_config_with_lzlab,
 };
 pub use lanes::{ExclusiveGuard, ExecutionLanes, Lane, LogDeferral};
+pub use local_time::{DisplayClock, LocalTimeError, parse_time_zone, system_time_zone_name};
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, escape_prometheus_label, render_prometheus_metrics};
 pub use pipeline::{
     BackupJobOutcome, BackupProducer, MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY,
@@ -128,6 +131,8 @@ pub use recovery_sheet::{
     default_recovery_sheet_filename, generate_recovery_sheet, generate_recovery_sheet_with_env,
     render_recovery_sheet_html, render_recovery_sheet_markdown,
 };
+pub use schedule_clock::{ScheduleClock, ScheduleTimeBasis, switch_schedules_to_local_time};
+use schedule_clock::{due_job_runs, due_schedule_runs};
 use scheduled_runs::{ScheduledRun, ScheduledRuns};
 pub use scheduler::{
     CutoverError, CutoverPhase, CutoverPreconditions, CutoverStateMachine,
@@ -2761,18 +2766,14 @@ pub async fn run_daemon_server_with_ready(
                         continue;
                     }
                     let cfg_snap = sched_state.config_snapshot();
+                    let clock = cfg_snap.schedule_clock();
 
                     // Dedicated Hotspare Server B pauses all backup-source schedules (`[[jobs]]` &
                     // legacy `schedule`) and runs exclusively Warm-Standby sync + nightly CHECKDB.
                     if cfg_snap.server.role != ServerRole::Hotspare {
                         // Evaluate every enabled named backup job (`[[jobs]]`, #88).
                         for job in cfg_snap.jobs.iter().filter(|j| j.enabled) {
-                            let job_actions = match last_evaluated {
-                                Some(prev) => {
-                                    due_job_actions_in_range(&job.schedule, cfg_snap.mode, prev, now)
-                                }
-                                None => due_job_actions_at(&job.schedule, cfg_snap.mode, now),
-                            };
+                            let job_actions = due_job_runs(&job.schedule, cfg_snap.mode, clock, last_evaluated, now);
                             for action in job_actions {
                                 info!(job_id = %job.id, job_name = %job.name, ?action, "Dispatching scheduled named backup job via JobCoordinator");
                                 dispatch_scheduled_run(
@@ -2789,12 +2790,7 @@ pub async fn run_daemon_server_with_ready(
                         // Evaluate legacy top-level `schedule` only when enabled legacy `[[databases]]`
                         // exist OR neither `[[jobs]]` nor `[[restore_tasks]]` exist (#67, #88, #124).
                         if cfg_snap.runs_legacy_schedule() {
-                            let actions = match last_evaluated {
-                                Some(prev) => {
-                                    due_actions_in_range(&cfg_snap.schedule, cfg_snap.mode, prev, now)
-                                }
-                                None => due_actions_at(&cfg_snap.schedule, cfg_snap.mode, now),
-                            };
+                            let actions = due_schedule_runs(&cfg_snap.schedule, cfg_snap.mode, clock, last_evaluated, now);
                             for action in actions {
                                 info!(?action, "Dispatching scheduled legacy backup action via JobCoordinator");
                                 dispatch_scheduled_run(
@@ -2825,7 +2821,7 @@ pub async fn run_daemon_server_with_ready(
                                     }
                                     let prev_disp =
                                         sched_state.coordinator.last_standby_dispatched(&rt.id);
-                                    if standby_task_is_due(rt, &sb_state, prev_disp, now) {
+                                    if standby_task_is_due(rt, &sb_state, prev_disp, clock, now) {
                                         info!(task_id = %rt.id, task_name = %rt.name, "Dispatching scheduled warm-standby sync / CHECKDB via JobCoordinator");
                                         let _ = sched_state.coordinator.spawn_standby_task(
                                             Arc::clone(&sched_state),
