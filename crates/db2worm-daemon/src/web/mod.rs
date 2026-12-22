@@ -135,9 +135,13 @@ mod settings;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
 mod wizards;
+mod worm_guard;
 
 pub(crate) use self::restore::spawn_catalog_reconstruction;
-use self::{auth::*, benchmarks::*, dashboard::*, jobs::*, restore::*, settings::*, wizards::*};
+use self::{
+    auth::*, benchmarks::*, dashboard::*, jobs::*, restore::*, settings::*, wizards::*,
+    worm_guard::*,
+};
 
 const SESSION_COOKIE_NAME: &str = "db2worm_session";
 const THEME_COOKIE_NAME: &str = "db2worm_theme";
@@ -989,6 +993,7 @@ pub struct SettingsForm {
     pub dead_man_switch_url: Option<String>,
     pub update_channel: Option<String>,
     pub confirm_worm_locked_space: Option<String>,
+    pub confirm_worm_lock_weakened: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -71,6 +71,9 @@ pub struct WatchConfig {
     pub orphan_archive_grace_minutes: i64,
     pub require_worm_locked: bool,
     pub worm_lock_grace_minutes: i64,
+    /// Shortest acceptable WORM lock in days, set here on the watcher and not by the backup server
+    /// (`0` = no minimum). A value above 0 also enables the `require_worm_locked` checks.
+    pub min_worm_lock_days: u32,
     pub verify_scrub_ttl_hours: i64,
     /// Longest time one audit spends on hashing archives (`None` = no limit). What is left over
     /// comes first in the next audit, so alerts, status file and ping never wait for a full scrub.
@@ -101,11 +104,40 @@ impl Default for WatchConfig {
             orphan_archive_grace_minutes: 30,
             require_worm_locked: false,
             worm_lock_grace_minutes: 15,
+            min_worm_lock_days: 0,
             verify_scrub_ttl_hours: 168,
             scrub_time_limit: None,
             allow_empty_inventory: false,
             reminder_hours: db2worm_notify::DEFAULT_REMINDER_HOURS,
         }
+    }
+}
+
+impl WatchConfig {
+    /// Whether the audit checks WORM locks at all.
+    pub(crate) const fn checks_worm_locks(&self) -> bool {
+        self.require_worm_locked || self.min_worm_lock_days > 0
+    }
+
+    /// When a lock that starts at `locked_from` may end at the earliest, if a minimum is set.
+    pub(crate) fn min_worm_lock_until(&self, locked_from: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.min_worm_lock_days == 0 {
+            return None;
+        }
+        locked_from.checked_add_signed(Duration::days(i64::from(self.min_worm_lock_days)))
+    }
+
+    /// Whether a file on the NAS must be locked now. With a minimum, the lock may end once both the
+    /// minimum and the date in the manifest have passed. Without one, a file must stay locked for as
+    /// long as it exists.
+    fn must_be_locked_on_nas(&self, manifest: &BackupManifest, now_utc: DateTime<Utc>) -> bool {
+        self.checks_worm_locks()
+            && now_utc - manifest.created_at_utc > Duration::minutes(self.worm_lock_grace_minutes)
+            && self
+                .min_worm_lock_until(manifest.created_at_utc)
+                .is_none_or(|min_until| {
+                    now_utc < min_until.max(manifest.worm_lock_until_utc.unwrap_or(min_until))
+                })
     }
 }
 
@@ -431,11 +463,14 @@ pub(crate) fn build_active_checks(cfg: &WatchConfig) -> Vec<String> {
     if cfg.check_logs {
         active_checks.push(format!("log_max_age={}m", cfg.max_log_age_minutes));
     }
-    if cfg.require_worm_locked {
+    if cfg.checks_worm_locks() {
         active_checks.push(format!(
             "require_worm_locked(grace={}m)",
             cfg.worm_lock_grace_minutes
         ));
+    }
+    if cfg.min_worm_lock_days > 0 {
+        active_checks.push(format!("min_worm_lock={}d", cfg.min_worm_lock_days));
     }
     if cfg.quota_bytes > 0 {
         active_checks.push(format!(
@@ -656,7 +691,7 @@ pub fn run_nas_audit_planned_with_cancel(
         // (`chattr +i/-i` always bumps `ctime`), avoiding both `lsattr` fork storms and stale `false`
         // results when `require_worm_locked` is enabled after an earlier disabled audit.
         let (is_immutable, cache_is_immutable, cache_immutable_checked) =
-            if !cfg.require_worm_locked {
+            if !cfg.checks_worm_locks() {
                 if still_fresh && let Some(entry) = cached_entry {
                     (false, entry.is_immutable, entry.immutable_checked)
                 } else {
@@ -681,10 +716,7 @@ pub fn run_nas_audit_planned_with_cancel(
         } else {
             is_immutable || is_readonly
         };
-        if cfg.require_worm_locked
-            && now_utc - manifest.created_at_utc > Duration::minutes(cfg.worm_lock_grace_minutes)
-            && !is_worm_locked
-        {
+        if cfg.must_be_locked_on_nas(&manifest, now_utc) && !is_worm_locked {
             problems.push(format!(
                 "Archive '{}' is NOT WORM-locked after {} min grace period",
                 manifest.archive_file_name, cfg.worm_lock_grace_minutes
@@ -812,7 +844,7 @@ pub fn run_nas_audit_planned_with_cancel(
                             && (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs
                     });
                     let (sc_is_immutable, sc_cache_immutable, sc_cache_immutable_checked) =
-                        if !cfg.require_worm_locked {
+                        if !cfg.checks_worm_locks() {
                             if sc_still_fresh && let Some(entry) = sc_cached_entry {
                                 (false, entry.is_immutable, entry.immutable_checked)
                             } else {
@@ -832,11 +864,7 @@ pub fn run_nas_audit_planned_with_cancel(
                     } else {
                         sc_is_immutable || sc_meta.permissions().readonly()
                     };
-                    if cfg.require_worm_locked
-                        && now_utc - manifest.created_at_utc
-                            > Duration::minutes(cfg.worm_lock_grace_minutes)
-                        && !sc_worm_locked
-                    {
+                    if cfg.must_be_locked_on_nas(&manifest, now_utc) && !sc_worm_locked {
                         sidecar_degraded = true;
                         problems.push(format!(
                             "Degraded parity protection for '{}': recovery sidecar '{}' is NOT WORM-locked after {} min grace period",

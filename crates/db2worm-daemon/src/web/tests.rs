@@ -3485,3 +3485,228 @@ async fn an_old_watcher_report_is_not_shown_as_ok() {
     }
     handle.abort();
 }
+
+fn stored_backup_manifest() -> db2worm_core::BackupManifest {
+    let now = Utc::now();
+    db2worm_core::BackupManifest {
+        schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+        backup_id: db2worm_core::BackupId::new(),
+        engine: DatabaseEngine::PostgreSql,
+        database_name: "shop".to_string(),
+        backup_kind: db2worm_core::BackupKind::Full,
+        is_copy_only: false,
+        created_at_utc: now,
+        created_at_epoch: now.timestamp(),
+        archive_file_name: "shop_FULL.7z".to_string(),
+        archive_size_bytes: 1024,
+        archive_sha256: "b".repeat(64),
+        original_file_name: "shop.dump".to_string(),
+        original_size_bytes: 2048,
+        encrypted: false,
+        header_encrypted: false,
+        compression_level: 1,
+        server_free_bytes: 100_000,
+        worm_level_at_upload: db2worm_core::WormProtectionLevel::Verified,
+        mssql_lsn: None,
+        tool_version: "1.0.0".to_string(),
+        source_id: None,
+        pg_globals_status: None,
+        archive_codec: Some(db2worm_core::ArchiveCodec::SevenZip),
+        original_sha256: None,
+        recovery_sidecar: None,
+        lzlab_variant: None,
+        worm_lock_until_utc: None,
+        pg_pitr: None,
+    }
+}
+
+/// Accepts webhook calls and hands over each complete request.
+async fn spawn_webhook_receiver() -> (String, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/alert", listener.local_addr().unwrap());
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !raw.ends_with(b"}") {
+                match sock.read(&mut chunk).await {
+                    Ok(n) if n > 0 => raw.extend_from_slice(&chunk[..n]),
+                    _ => break,
+                }
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+            let _ = tx.send(String::from_utf8_lossy(&raw).into_owned());
+        }
+    });
+    (url, rx)
+}
+
+async fn next_alert(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> String {
+    tokio::time::timeout(Duration::from_secs(10), rx.recv())
+        .await
+        .expect("alert within 10 s")
+        .unwrap()
+}
+
+#[tokio::test]
+async fn weaker_worm_lock_needs_confirmation_and_alerts_on_the_previous_channels() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let (webhook_url, mut alerts) = spawn_webhook_receiver().await;
+    let mut cfg = state.config_snapshot();
+    cfg.storage.worm_lock_days = 30;
+    cfg.notify.allow_insecure_local_urls = true;
+    cfg.notify.webhook_urls = vec![webhook_url.clone()];
+    cfg.save(&state.config_path).unwrap();
+    state.replace_config(cfg);
+
+    let client = reqwest::Client::new();
+    let save = |days: &'static str, extra: Vec<(&'static str, &'static str)>| {
+        let mut form = vec![
+            ("csrf_token", state.csrf_token.as_str()),
+            ("locale", "en"),
+            ("theme", "light"),
+            ("mode", "test"),
+            ("full_minute_utc", "5"),
+            ("quota_gb", "4096"),
+            ("retention_days", "35"),
+            ("worm_lock_days", days),
+            ("full_hour_utc", "1"),
+            ("log_interval_minutes", "10"),
+        ];
+        form.extend(extra);
+        let req = client.post(format!("{base}/settings/save")).form(&form);
+        async move {
+            let resp = req.send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            resp.text().await.unwrap()
+        }
+    };
+    let lock_days = || state.config_snapshot().storage.worm_lock_days;
+    let weakened_events = || {
+        let cat = state.catalog.lock().unwrap();
+        cat.list_audit_events(None, 200)
+            .unwrap()
+            .iter()
+            .filter(|e| e.action == "settings.worm_lock_weakened")
+            .count()
+    };
+
+    // Before the first backup, any lock period can be chosen freely.
+    save("20", vec![]).await;
+    assert_eq!(lock_days(), 20);
+    assert_eq!(weakened_events(), 0);
+
+    {
+        let target = state.config_snapshot().storage.target_id;
+        let cat = state.catalog.lock().unwrap();
+        cat.record_backup(
+            &target,
+            "DB2WORM/shop/FULL/shop_FULL.7z",
+            &stored_backup_manifest(),
+        )
+        .unwrap();
+    }
+
+    // With backups, lowering it is refused until it is confirmed.
+    let html = save("1", vec![]).await;
+    assert!(html.contains("WORM lock lowered from 20 to 1 days"));
+    assert_eq!(lock_days(), 20);
+    assert_eq!(weakened_events(), 0);
+
+    // The alert goes out although the same save removes the webhook.
+    save(
+        "1",
+        vec![("confirm_worm_lock_weakened", "true"), ("webhook_urls", "")],
+    )
+    .await;
+    assert_eq!(lock_days(), 1);
+    assert!(state.config_snapshot().notify.webhook_urls.is_empty());
+    assert_eq!(weakened_events(), 1);
+    let alert = next_alert(&mut alerts).await;
+    assert!(alert.contains("CRITICAL"), "{alert}");
+    assert!(
+        alert.contains("WORM lock lowered from 20 to 1 days"),
+        "{alert}"
+    );
+
+    // Raising it needs no confirmation of this kind and sends nothing.
+    save("30", vec![("confirm_worm_locked_space", "true")]).await;
+    assert_eq!(lock_days(), 30);
+    assert_eq!(weakened_events(), 1);
+
+    // The setup wizard asks as well.
+    let wizard = |confirmed: bool| {
+        client
+            .post(format!("{base}/api/wizard/backup/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": state.csrf_token,
+                "engine": "mssql",
+                "host": "sql-a",
+                "username": "backup",
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": "/tmp/db2worm-wizard-test",
+                "encrypt_archives": false,
+                "selection_mode": "all_non_system",
+                "confirm_worm_locked_space": true,
+                "worm_lock_days": 7,
+                "confirm_worm_lock_weakened": confirmed,
+                "webhook_urls": webhook_url,
+            }))
+            .send()
+    };
+    let refused: serde_json::Value = wizard(false).await.unwrap().json().await.unwrap();
+    assert_eq!(refused["ok"], false);
+    assert_eq!(refused["worm_lock_confirm_required"], true, "{refused}");
+    assert_eq!(lock_days(), 30);
+    let accepted: serde_json::Value = wizard(true).await.unwrap().json().await.unwrap();
+    assert_eq!(accepted["ok"], true, "{accepted}");
+    assert_eq!(lock_days(), 7);
+    // No channel existed before this change, so the new one is used.
+    let alert = next_alert(&mut alerts).await;
+    assert!(alert.contains("from 30 to 7 days"), "{alert}");
+
+    // Restoring an older configuration with a shorter lock is reported too.
+    save("30", vec![("confirm_worm_locked_space", "true")]).await;
+    let rolled_back: serde_json::Value = client
+        .post(format!("{base}/api/config/rollback"))
+        .json(&serde_json::json!({ "csrf_token": state.csrf_token }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(rolled_back["ok"], true, "{rolled_back}");
+    assert_eq!(lock_days(), 7);
+    let alert = next_alert(&mut alerts).await;
+    assert!(alert.contains("from 30 to 7 days"), "{alert}");
+    handle.abort();
+}
+
+#[test]
+fn worm_lock_weakening_covers_the_s3_mode() {
+    use db2worm_storage::S3ObjectLockMode::{Compliance, Governance};
+    let with_mode = |mode, s3: bool| {
+        let mut cfg = DaemonConfig::default();
+        cfg.storage.s3_endpoint = s3.then(|| "https://s3.example.test".to_string());
+        cfg.storage.s3_object_lock_mode = mode;
+        cfg
+    };
+    let weaker = |before, after, s3| {
+        WormLockWeakening::between(&with_mode(before, s3), &with_mode(after, s3))
+            .map(|w| (w.describe(Locale::En), w.describe(Locale::De)))
+    };
+    for before in [None, Some(Compliance)] {
+        let (en, de) = weaker(before, Some(Governance), true).unwrap();
+        assert!(en.contains("Governance") && de.contains("Governance"));
+        assert_eq!(weaker(before, Some(Governance), false), None);
+    }
+    assert_eq!(weaker(Some(Governance), Some(Governance), true), None);
+    assert_eq!(weaker(Some(Governance), Some(Compliance), true), None);
+    assert_eq!(weaker(None, Some(Compliance), true), None);
+}

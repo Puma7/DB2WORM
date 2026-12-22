@@ -103,6 +103,9 @@ struct Cli {
     /// Grace window (minutes) after backup upload before requiring WORM immutability (`--require-worm-locked`).
     #[arg(long, env = "DB2WORM_WORM_LOCK_GRACE_MINUTES", default_value_t = 60)]
     worm_lock_grace_minutes: i64,
+    /// Shortest acceptable WORM lock in days (0 = no minimum). Set it here, independent of the backup server: a server that was taken over cannot lower it. Implies `--require-worm-locked`.
+    #[arg(long, env = "DB2WORM_MIN_WORM_LOCK_DAYS", default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=36_500))]
+    min_worm_lock_days: u32,
     /// UTC hour (0..=23) when the daytime DIFF freshness window starts.
     #[arg(long, env = "DB2WORM_DIFF_DAYTIME_START_HOUR", default_value_t = 6)]
     diff_daytime_start_hour: u32,
@@ -533,6 +536,7 @@ async fn main() -> ExitCode {
         orphan_archive_grace_minutes: cli.orphan_grace_minutes,
         require_worm_locked: cli.require_worm_locked,
         worm_lock_grace_minutes: cli.worm_lock_grace_minutes.max(0),
+        min_worm_lock_days: cli.min_worm_lock_days,
         verify_scrub_ttl_hours: cli.scrub_ttl_hours.max(0),
         scrub_time_limit: scrub_time_limit(cli.scrub_max_minutes, interval_secs),
         diff_daytime_start_hour_utc: cli.diff_daytime_start_hour.min(23),
@@ -2087,6 +2091,19 @@ mod tests {
             "expected sidecar WORM-lock violation: {:?}",
             locked_check.problems
         );
+        // The watcher's own minimum enables the check by itself and ends with the minimum.
+        let mut min_cfg = cfg.clone();
+        min_cfg.min_worm_lock_days = 30;
+        min_cfg.worm_lock_grace_minutes = 5;
+        for (days, must_be_locked) in [(29, true), (31, false)] {
+            let rep = run_nas_audit(&min_cfg, now + chrono::Duration::days(days)).unwrap();
+            assert_eq!(
+                rep.problems.iter().any(|p| p.contains("NOT WORM-locked")),
+                must_be_locked,
+                "day {days}: {:?}",
+                rep.problems
+            );
+        }
         // Second run within scrub TTL hits cached `immutable_checked` branch cleanly.
         let locked_cached = run_nas_audit(&worm_cfg, now + chrono::Duration::minutes(31)).unwrap();
         assert!(!locked_cached.healthy);
