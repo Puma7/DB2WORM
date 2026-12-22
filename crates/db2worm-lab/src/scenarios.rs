@@ -1849,6 +1849,7 @@ fn seed_sample_upload_benchmark(data_dir: &Path, created_at: DateTime<Utc>) -> R
         speedup_factor,
         preflight_warnings: Vec::new(),
         diagnosis,
+        smb_encryption_baseline: Some(true),
         warmup_cleanup_warning: None,
         target_key: None,
     };

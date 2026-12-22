@@ -103,6 +103,9 @@ pub struct UploadAbBenchmarkReport {
     pub preflight_warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnosis: Option<UploadBenchmarkDiagnosis>,
+    /// SMB3 encryption of the baseline pass. `smb_encryption_enforced` is the optimized pass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb_encryption_baseline: Option<bool>,
     /// Set when the unmeasured warm-up file could not be deleted from the storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warmup_cleanup_warning: Option<String>,
@@ -482,48 +485,77 @@ pub(super) fn save_backup_upload_speed(
     }
 }
 
-/// Best known upload speed of `storage`: the newer of the latest large backup and the latest long enough
-/// benchmark. A short benchmark only counts while nothing better exists, a relayed one never.
+/// The pass of `run` that used the same connection settings as backups do now. The optimized pass
+/// may have tried settings that were never saved. S3 and local passes have no such settings.
+fn pass_matching_config<'a>(
+    run: &'a UploadAbBenchmarkReport,
+    cfg: &DaemonConfig,
+) -> Option<&'a UploadBenchmarkRunResult> {
+    if run.backend_kind != "smb3" {
+        return Some(&run.profile_b);
+    }
+    let encryption = Some(effective_smb_require_encryption(cfg));
+    let streams = cfg
+        .storage
+        .smb_parallel_streams
+        .clamp(1, SMB_MAX_PARALLEL_STREAMS);
+    [
+        (&run.profile_b, run.smb_encryption_enforced),
+        (&run.profile_a, run.smb_encryption_baseline),
+    ]
+    .into_iter()
+    .find(|(pass, pass_encryption)| {
+        pass.adaptive_large_mtu == cfg.storage.smb_adaptive_large_mtu
+            && pass.requested_streams == streams
+            && *pass_encryption == encryption
+    })
+    .map(|(pass, _)| pass)
+}
+
+/// Best known upload speed for backups with `cfg`: the newer of the latest large backup and the
+/// latest long enough benchmark. A short benchmark only counts while nothing better exists. One
+/// over a relay, to another storage, or with other connection settings never counts.
 #[must_use]
-pub fn latest_upload_speed(
-    data_dir: &Path,
-    storage: &StorageTargetConfig,
-) -> Option<UploadSpeedEstimate> {
-    let target_key = upload_target_key(storage);
-    let backup = std::fs::read_to_string(data_dir.join(UPLOAD_SPEED_FILE))
+pub fn latest_upload_speed(cfg: &DaemonConfig) -> Option<UploadSpeedEstimate> {
+    let target_key = upload_target_key(&cfg.storage);
+    let backup = std::fs::read_to_string(cfg.data_dir.join(UPLOAD_SPEED_FILE))
         .ok()
         .and_then(|raw| serde_json::from_str::<StoredUploadSpeed>(&raw).ok())
         .filter(|stored| stored.target_key == target_key)
         .map(|stored| stored.estimate)
         .filter(|speed| speed.mb_per_sec > 0.0);
-    let runs: Vec<UploadAbBenchmarkReport> = UploadBenchmarkStore::load_newest_first(data_dir)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|run| {
-            run.profile_b.mb_per_sec > 0.0
-                && run.target_key.as_ref() == Some(&target_key)
-                && run
-                    .diagnosis
-                    .as_ref()
-                    .is_none_or(|d| d.code != "derp_relay")
-        })
-        .collect();
-    let estimate = |run: &UploadAbBenchmarkReport| UploadSpeedEstimate {
-        mb_per_sec: run.profile_b.mb_per_sec,
-        source: UploadSpeedSource::Benchmark,
-        measured_at_utc: run.created_at_utc,
-    };
+    // Newest first, each with the information whether the run was long enough.
+    let runs: Vec<(bool, UploadSpeedEstimate)> =
+        UploadBenchmarkStore::load_newest_first(&cfg.data_dir)
+            .unwrap_or_default()
+            .iter()
+            .filter(|run| {
+                run.target_key.as_ref() == Some(&target_key)
+                    && run
+                        .diagnosis
+                        .as_ref()
+                        .is_none_or(|d| d.code != "derp_relay")
+            })
+            .filter_map(|run| {
+                let pass = pass_matching_config(run, cfg).filter(|p| p.mb_per_sec > 0.0)?;
+                let slower_ms = run.profile_a.elapsed_ms.max(run.profile_b.elapsed_ms);
+                let estimate = UploadSpeedEstimate {
+                    mb_per_sec: pass.mb_per_sec,
+                    source: UploadSpeedSource::Benchmark,
+                    measured_at_utc: run.created_at_utc,
+                };
+                Some((slower_ms >= UPLOAD_AB_MIN_CONCLUSIVE_MS, estimate))
+            })
+            .collect();
     let long_run = runs
         .iter()
-        .find(|run| {
-            run.profile_a.elapsed_ms.max(run.profile_b.elapsed_ms) >= UPLOAD_AB_MIN_CONCLUSIVE_MS
-        })
-        .map(estimate);
+        .find(|(long, _)| *long)
+        .map(|(_, estimate)| estimate.clone());
     backup
         .into_iter()
         .chain(long_run)
         .max_by_key(|speed| speed.measured_at_utc)
-        .or_else(|| runs.first().map(estimate))
+        .or_else(|| runs.into_iter().next().map(|(_, estimate)| estimate))
 }
 
 /// Renders a concise terminal summary of an A/B upload benchmark report for headless Linux/Windows CLI.
@@ -957,6 +989,7 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
             speedup_factor,
             preflight_warnings: preflight.warnings,
             diagnosis,
+            smb_encryption_baseline: Some(require_enc_a),
             warmup_cleanup_warning: warmup.cleanup_warning,
             target_key: Some(upload_target_key(&cfg.storage)),
         };
@@ -1062,6 +1095,7 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
         speedup_factor,
         preflight_warnings: preflight.warnings,
         diagnosis,
+        smb_encryption_baseline: None,
         warmup_cleanup_warning: None,
         target_key: Some(upload_target_key(&cfg.storage)),
     };

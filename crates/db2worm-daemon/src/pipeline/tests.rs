@@ -2627,8 +2627,13 @@ fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
     let dir = tempdir().unwrap();
     let data_dir = dir.path();
     let now = Utc::now();
+    let with_storage = |storage: &StorageTargetConfig| DaemonConfig {
+        data_dir: data_dir.to_path_buf(),
+        storage: storage.clone(),
+        ..Default::default()
+    };
     let nas = StorageTargetConfig::default();
-    assert_eq!(latest_upload_speed(data_dir, &nas), None);
+    assert_eq!(latest_upload_speed(&with_storage(&nas)), None);
 
     let run = |hours_ago: i64, elapsed_ms: u64, mb_per_sec: f64, code: &str| {
         let pass = UploadBenchmarkRunResult {
@@ -2654,7 +2659,12 @@ fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
             negotiated: None,
             tailscale_link_mode: None,
             smb_encryption_enforced: Some(true),
-            profile_a: pass.clone(),
+            profile_a: UploadBenchmarkRunResult {
+                adaptive_large_mtu: false,
+                requested_streams: 1,
+                mb_per_sec: mb_per_sec / 2.0,
+                ..pass.clone()
+            },
             profile_b: pass,
             speedup_factor: 1.0,
             preflight_warnings: Vec::new(),
@@ -2665,12 +2675,13 @@ fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
                 recommendation_en: String::new(),
                 recommendation_de: String::new(),
             }),
+            smb_encryption_baseline: Some(true),
             warmup_cleanup_warning: None,
             target_key: Some(upload_target_key(&nas)),
         };
         UploadBenchmarkStore::append(data_dir, &report).unwrap();
     };
-    let speed = || latest_upload_speed(data_dir, &nas).map(|s| (s.mb_per_sec, s.source));
+    let speed = || latest_upload_speed(&with_storage(&nas)).map(|s| (s.mb_per_sec, s.source));
 
     // A relayed run says nothing about the direct link; a short one is better than nothing.
     run(9, 20_000, 3.0, "derp_relay");
@@ -2703,7 +2714,7 @@ fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
         smb_unc: Some(r"\\100.64.0.11\sqlbackup".to_string()),
         ..nas.clone()
     };
-    assert_eq!(latest_upload_speed(data_dir, &other), None);
+    assert_eq!(latest_upload_speed(&with_storage(&other)), None);
     save_backup_upload_speed(
         data_dir,
         &other,
@@ -2713,7 +2724,7 @@ fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
     );
     assert_eq!(speed(), Some((55.0, UploadSpeedSource::Benchmark)));
     assert_eq!(
-        latest_upload_speed(data_dir, &other).map(|s| s.mb_per_sec),
+        latest_upload_speed(&with_storage(&other)).map(|s| s.mb_per_sec),
         Some(50.0)
     );
     let tuned = StorageTargetConfig {
@@ -2742,6 +2753,29 @@ fn upload_speed_prefers_long_measurements_and_ignores_relayed_ones() {
         folder,
     ]);
     assert_eq!(keys.len(), 6);
+
+    // Only the pass with the saved connection settings counts: here the baseline of the newest run.
+    let mut baseline = with_storage(&nas);
+    baseline.storage.smb_parallel_streams = 1;
+    baseline.storage.smb_adaptive_large_mtu = false;
+    assert_eq!(
+        latest_upload_speed(&baseline).map(|s| s.mb_per_sec),
+        Some(27.5)
+    );
+    // No pass ran with four streams or without encryption, so the older backup counts.
+    let mut four_streams = with_storage(&nas);
+    four_streams.storage.smb_parallel_streams = 4;
+    let mut unencrypted = with_storage(&nas);
+    unencrypted.network_profile = NetworkProfile::TailscaleStrict;
+    unencrypted.storage.smb_transport_encryption = SmbTransportEncryption::AutoInTailscale;
+    assert!(!effective_smb_require_encryption(&unencrypted));
+    for cfg in [&four_streams, &unencrypted] {
+        save_backup_upload_speed(data_dir, &nas, 340_000_000, Duration::from_secs(10), at(5));
+        assert_eq!(
+            latest_upload_speed(cfg).map(|s| (s.mb_per_sec, s.source)),
+            Some((34.0, UploadSpeedSource::Backup))
+        );
+    }
 
     // 60 GB at 100 MB/s take ten minutes.
     let estimate = UploadSpeedEstimate {
