@@ -1361,17 +1361,32 @@ jobs:
           shared-key: workspace-debug
           save-if: false
 
-      # Runs while SQL Server installs; both take about four minutes.
-      - name: Build Windows binaries & package real WiX v4 MSI
-        id: build-msi
+      # Compiles while SQL Server installs; both take about four minutes.
+      - name: Build Windows binaries
+        id: build-binaries
         background: true
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-          cargo build --locked -p db2worm-daemon
-          cargo build --locked -p db2worm-restore
-          cargo build --locked -p db2worm-watch
+          foreach ($pkg in @("db2worm-daemon", "db2worm-restore", "db2worm-watch")) {
+            cargo build --locked -p $pkg
+            if ($LASTEXITCODE -ne 0) { throw "cargo build -p $pkg failed" }
+          }
 
+      - name: Install SQL Server 2019 on Windows runner
+        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
+        with:
+          sqlserver-version: "2019"
+          sa-password: ${{ env.DB2WORM_MSSQL_PASSWORD }}
+          wait-for-ready: "true"
+
+      - name: Wait for the binaries
+        wait: build-binaries
+
+      # Not in the background: Windows Installer runs only one msiexec at a time, and SQL Server setup uses it.
+      - name: Package real WiX v4 MSI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path dist-win, tmp-7z | Out-Null
           Invoke-WebRequest -Uri $env:SEVENZIP_WIN_URL -OutFile tmp-7z\7z-x64.msi
           $actual = (Get-FileHash -Algorithm SHA256 tmp-7z\7z-x64.msi).Hash.ToLowerInvariant()
@@ -1416,16 +1431,6 @@ jobs:
             -d DistDir=dist-win `
             -d LicenseRtf=installer\wix\LICENSE.rtf `
             -o "db2worm-ci-windows-x64.msi"
-
-      - name: Install SQL Server 2019 on Windows runner
-        uses: tediousjs/setup-sqlserver@659e88bcc7b889d92b261372bc94e1cfae538a0f # v4.1.5
-        with:
-          sqlserver-version: "2019"
-          sa-password: ${{ env.DB2WORM_MSSQL_PASSWORD }}
-          wait-for-ready: "true"
-
-      - name: Wait for the MSI build
-        wait: build-msi
 
       - name: Install MSI, verify Windows Service (run-service), run SQL Server 2019 E2E backup + LiveDbRestoreVerifier & clean uninstall
         shell: pwsh
