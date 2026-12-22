@@ -748,6 +748,7 @@ where
             alerts: &AlertState::load(&cfg.data_dir.join("daemon_alert_state.json"))
                 .unwrap_or_default(),
             standby: &sb_state,
+            known_databases: &crate::coverage::KnownDatabases::load(&cfg.data_dir),
             last_restore_test: last_restore_test.as_ref(),
             watcher: watcher_status.as_ref(),
             pending_uploads,

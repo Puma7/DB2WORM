@@ -21,6 +21,7 @@ use crate::benchmark::CompressionBenchmarkStore;
 use crate::config::{
     DaemonConfig, DatabaseTargetConfig, OperatingMode, RemoteVerifyMode, SmbTransportEncryption,
 };
+use crate::coverage::{KnownDatabases, server_key, unsaved_databases, watched_connections};
 use crate::executor::{
     RestoreTestTargetKind, describe_restore_test_target, format_restore_test_target_label,
 };
@@ -1423,6 +1424,7 @@ pub async fn run_doctor_with_options(
             }
         }
     }
+    checks.extend(check_backup_coverage(cfg).await);
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
         let cid = task.target_connection_id.trim().to_ascii_lowercase();
         let target_conn = cfg
@@ -1636,6 +1638,63 @@ fn pg_archiver_problem(state: &PgArchiverState, locale: Locale) -> Option<(Check
             ),
         )),
     }
+}
+
+/// Names databases without a backup job. `None` while the service has not listed any yet.
+async fn check_backup_coverage(cfg: &DaemonConfig) -> Option<DoctorCheck> {
+    let data_dir = cfg.data_dir.clone();
+    let (known, standby) = tokio::task::spawn_blocking(move || {
+        (
+            KnownDatabases::load(&data_dir),
+            crate::standby::StandbyStateStore::load(&data_dir),
+        )
+    })
+    .await
+    .ok()?;
+    let servers = watched_connections(cfg)
+        .into_iter()
+        .filter(|c| known.servers.contains_key(&server_key(c)))
+        .count();
+    if servers == 0 {
+        return None;
+    }
+    let unsaved = unsaved_databases(cfg, &known, &standby);
+    let (ignored, open): (Vec<_>, Vec<_>) = unsaved.iter().partition(|d| d.is_ignored);
+    let ignored_note = if ignored.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} deliberately left out)", ignored.len())
+    };
+    let (status, detail) = if open.is_empty() {
+        (
+            CheckStatus::Ok,
+            format!(
+                "Every database on {servers} server(s) belongs to an enabled backup job{ignored_note}"
+            ),
+        )
+    } else {
+        let names: Vec<String> = open
+            .iter()
+            .map(|d| format!("'{}' on '{}'", d.name, d.server_name))
+            .collect();
+        let system_note = if open.iter().any(|d| d.is_system) {
+            " SQL Server keeps logins in 'master' and Agent jobs in 'msdb'."
+        } else {
+            ""
+        };
+        (
+            CheckStatus::Warn,
+            format!(
+                "No enabled job backs up {}{ignored_note}.{system_note} Next step: select them in a backup job, or mark them under Settings -> Databases without backup",
+                names.join(", ")
+            ),
+        )
+    };
+    Some(DoctorCheck {
+        name: "backup_coverage".to_string(),
+        status,
+        detail,
+    })
 }
 
 async fn check_database_target(

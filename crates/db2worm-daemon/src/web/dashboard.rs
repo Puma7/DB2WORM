@@ -23,6 +23,7 @@ pub(super) async fn dashboard_handler(
         worm_proj,
         host,
         sb_state,
+        known_databases,
         connections,
         watcher_snap,
         ts_link_state,
@@ -60,6 +61,7 @@ pub(super) async fn dashboard_handler(
             };
         let host = st_bg.cached_host_health_snapshot(&cfg_bg);
         let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
+        let known_databases = KnownDatabases::load(&cfg_bg.data_dir);
         let connections = build_connection_views(&cfg_bg);
         let watcher_snap = load_watcher_status_snapshot(&cfg_bg);
         let ts_link_state = load_observed_tailscale_link_state_for_config(&cfg_bg);
@@ -75,6 +77,7 @@ pub(super) async fn dashboard_handler(
             worm_proj,
             host,
             sb_state,
+            known_databases,
             connections,
             watcher_snap,
             ts_link_state,
@@ -93,6 +96,7 @@ pub(super) async fn dashboard_handler(
             estimate_daemon_worm_locked_space(&cfg, None, None, &[]),
             state.cached_host_health_snapshot(&cfg),
             StandbyStateStore::default(),
+            KnownDatabases::default(),
             Vec::new(),
             None,
             None,
@@ -118,6 +122,7 @@ pub(super) async fn dashboard_handler(
             summaries: &summaries,
             alerts: &alerts,
             standby: &sb_state,
+            known_databases: &known_databases,
             last_restore_test: last_test.as_ref(),
             watcher: watcher_snap.as_ref(),
             pending_uploads,

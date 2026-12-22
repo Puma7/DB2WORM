@@ -1351,6 +1351,34 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 </div>
 
 <!-- DATABASES — LIVE CONNECTION TEST & SERVER DISCOVERY -->
+{% if !unsaved_databases.is_empty() %}
+<div class="card" id="section-unsaved-databases" data-area="databases">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Datenbanken ohne Sicherung{% else %}Databases without backup{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Diese Datenbanken gibt es auf deinen Servern, aber kein aktiver Job sichert sie. Nimm sie in einen Backup-Job auf, oder hake an, was bewusst ohne Sicherung bleibt.{% else %}These databases exist on your servers, but no enabled job backs them up. Add them to a backup job, or tick those that stay without a backup on purpose.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Zu den Backup-Jobs{% else %}Open the backup jobs{% endif %}</a>
+  </div>
+  <form method="post" action="/actions/ignored-databases?lang={{ lang }}&theme={{ theme }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    {% for db in unsaved_databases %}
+    <input type="hidden" name="shown" value="{{ db.key }}" />
+    <label class="check-row" style="margin-top:8px;">
+      <input type="checkbox" name="ignored" value="{{ db.key }}"{% if db.is_ignored %} checked{% endif %} autocomplete="off" />
+      <span><strong>{{ db.name }}</strong> ({{ db.server_name }}){% if db.is_system %} {% if is_de %}– Anmeldungen und Agent-Jobs des SQL Servers{% else %}– logins and Agent jobs of the SQL Server{% endif %}{% endif %}</span>
+    </label>
+    {% endfor %}
+    <div class="field-hint" style="margin-top:8px;">{% if is_de %}Angehakt heißt: bewusst nicht gesichert. Die Liste wird einmal am Tag aktualisiert.{% else %}Ticked means: not backed up on purpose. The list is updated once a day.{% endif %}</div>
+    <div style="margin-top:12px;">
+      <button type="submit" class="btn-secondary">{% if is_de %}Auswahl speichern{% else %}Save selection{% endif %}</button>
+    </div>
+  </form>
+</div>
+{% endif %}
+
 <div class="card" id="section-databases" data-area="databases">
   <div class="card-header">
     <div>

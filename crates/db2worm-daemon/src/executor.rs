@@ -2106,75 +2106,22 @@ pub async fn execute_named_backup_job_with_override(
     }
     let mut discovered_all_offline = false;
     let db_names = if job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem {
-        let probe_target = conn.to_database_target("master", &job.options);
-        let prod_opts = ProducerExecutionOptions {
-            encrypt_connection: conn.encrypt_connection,
-            secrets_data_dir: Some(cfg.data_dir.clone()),
-            ..ProducerExecutionOptions::from_legacy_target(&probe_target)
-        };
-        let discovered: Result<(Vec<String>, bool), String> = match conn.engine {
-            DatabaseEngine::MsSql => {
-                async {
-                    let ms_cfg = crate::producers::MsSqlBackupProducer::with_options(
-                        probe_target,
-                        prod_opts,
-                    )
-                    .build_client_config()
-                    .map_err(|e| e.to_string())?;
-                    let mut client = db2worm_db_mssql::MsSqlClient::connect(&ms_cfg)
-                        .await
-                        .map_err(|e| format!("MS SQL connect failed during discovery: {e}"))?;
-                    let found = client
-                        .discover_databases()
-                        .await
-                        .map_err(|e| format!("MS SQL database discovery failed: {e}"))?;
+        let discovered: Result<(Vec<String>, bool), String> =
+            crate::coverage::list_server_databases(&conn, &cfg.data_dir)
+                .await
+                .map(|found| {
                     let user_dbs: Vec<_> = found
                         .into_iter()
-                        .filter(|d| {
-                            !matches!(
-                                d.name.to_ascii_lowercase().as_str(),
-                                "master" | "model" | "msdb" | "tempdb"
-                            )
-                        })
+                        .filter(|d| !db2worm_core::is_system_database(conn.engine, &d.name))
                         .collect();
                     let online: Vec<String> = user_dbs
                         .iter()
-                        .filter(|d| {
-                            !job.options.ignore_offline_databases
-                                || d.state.eq_ignore_ascii_case("ONLINE")
-                        })
+                        .filter(|d| !job.options.ignore_offline_databases || d.is_online)
                         .map(|d| d.name.clone())
                         .collect();
-                    let all_off = !user_dbs.is_empty()
-                        && online.is_empty()
-                        && job.options.ignore_offline_databases;
-                    Ok((online, all_off))
-                }
-                .await
-            }
-            DatabaseEngine::PostgreSql => {
-                async {
-                    let pg_cfg = crate::producers::PostgresBackupProducer::with_options(
-                        probe_target,
-                        prod_opts,
-                    )
-                    .build_pg_config()
-                    .map_err(|e| e.to_string())?;
-                    let found = db2worm_db_postgres::discover_postgres_databases(&pg_cfg)
-                        .await
-                        .map_err(|e| format!("PostgreSQL database discovery failed: {e}"))?;
-                    Ok((
-                        found
-                            .into_iter()
-                            .filter(|d| d.name != "postgres")
-                            .map(|d| d.name)
-                            .collect(),
-                        false,
-                    ))
-                }
-                .await
-            }
-        };
+                    let all_offline = !user_dbs.is_empty() && online.is_empty();
+                    (online, all_offline)
+                });
         match discovered {
             Ok((list, all_off)) => {
                 discovered_all_offline = all_off;

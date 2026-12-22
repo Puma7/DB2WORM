@@ -2,6 +2,7 @@ mod alert_scopes;
 pub mod benchmark;
 pub mod config;
 pub mod config_history;
+pub mod coverage;
 pub mod discovery;
 pub mod doctor;
 pub mod executor;
@@ -3012,6 +3013,11 @@ pub async fn run_daemon_server_with_ready(
             }
         }
     });
+
+    tokio::spawn(coverage::watch_server_databases(
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+    ));
 
     info!(operation_id = %op_id, addr = %bind_addr, "DB2WORM local Web UI listening");
     println!("DB2WORM Web UI listening at http://{bind_addr}");

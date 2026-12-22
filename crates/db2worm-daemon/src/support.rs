@@ -2396,6 +2396,16 @@ pub async fn generate_support_bundle(
         Ok(s) => (Some(s), None),
         Err(e) => (None, Some(e)),
     };
+    for entry in &cfg.ignored_databases {
+        let name = entry.split_once('/').map_or(entry.as_str(), |(_, db)| db);
+        let _ = redactor.alias_db(name.trim());
+    }
+    let known_databases = crate::coverage::KnownDatabases::load(&cfg.data_dir);
+    for name in known_databases.servers.values().flat_map(|s| &s.databases) {
+        if !["master", "model", "msdb", "postgres"].contains(&name.as_str()) {
+            let _ = redactor.alias_db(name);
+        }
+    }
     if let Some(ref s) = sb_store {
         for entry in s.entries.values() {
             let _ = redactor.alias_task(&entry.task_id);

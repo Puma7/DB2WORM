@@ -73,6 +73,65 @@ pub(super) fn leave_production_message(locale: Locale, op_id: OperationId) -> St
     )
 }
 
+/// Saves which databases deliberately have no backup.
+pub(super) async fn save_ignored_databases_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let mut candidate = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&candidate, &headers, Some(&params));
+    let shown = extract_all_urlencoded_fields(&body, "shown");
+    let ignored = extract_all_urlencoded_fields(&body, "ignored");
+    candidate.ignored_databases =
+        crate::coverage::updated_ignore_list(&candidate, &shown, &ignored);
+    let saved = save_config_async(candidate.clone(), state.config_path.clone()).await;
+    let (event, msg) = match &saved {
+        Ok(()) => {
+            let list = candidate.ignored_databases.join(", ");
+            state.replace_config(candidate);
+            (
+                AuditEvent::success(
+                    op_id,
+                    "settings.ignored_databases",
+                    format!("Databases without backup on purpose: [{list}]"),
+                ),
+                say!(
+                    locale,
+                    "Gespeichert. Angehakte Datenbanken meldet DB2WORM nicht mehr (op={op_id}).",
+                    "Saved. DB2WORM no longer points out the ticked databases (op={op_id})."
+                ),
+            )
+        }
+        Err(err) => (
+            AuditEvent::failure(
+                op_id,
+                "settings.ignored_databases",
+                "E_CONFIG_SAVE",
+                err.to_string(),
+            ),
+            say!(
+                locale,
+                "Nicht gespeichert: {err} (op={op_id})",
+                "Failed to save: {err} (op={op_id})"
+            ),
+        ),
+    };
+    {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cat.record_audit_event(&event);
+    }
+    let flash_id = state.push_flash(msg, saved.is_err());
+    build_prg_redirect("/settings", locale, theme, &flash_id, None)
+}
+
 pub(super) async fn save_settings_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -5487,7 +5546,14 @@ pub(super) fn render_settings_page(
         NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UbiquitiUniFiEnas
     ) && observed_worm == WormProtectionLevel::Standard;
 
+    let unsaved_databases = crate::coverage::unsaved_databases(
+        cfg,
+        &crate::coverage::KnownDatabases::load(&cfg.data_dir),
+        &StandbyStateStore::load(&cfg.data_dir),
+    );
+
     render_template(SettingsTemplate {
+        unsaved_databases,
         is_de: locale == Locale::De,
         lang: chrome.lang,
         theme: chrome.theme,

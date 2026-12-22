@@ -73,6 +73,8 @@ Choose what a server should do and verify every credential, WORM share, and push
 
 The status light on top answers one question: *is everything backed up, and until when?* Green shows the time up to which every database can be restored and when the next backup runs. Yellow and red name the most important problem and offer one button that leads to its solution. Below it are the databases, the running jobs, the storage forecast and the verified WORM status. The page adapts to `server.role` (`backup`, `hotspare`, or `combined`).
 
+Once a day DB2WORM also lists the databases on your servers and points out those that no enabled job backs up, including `master` and `msdb`, where SQL Server keeps logins and Agent jobs. Add them to a job, or mark them as left out on purpose under *Settings → Databases without backup* (`ignored_databases`).
+
 <p align="center">
   <img src="docs/assets/ui-dashboard-overview.png" alt="DB2WORM Overview Dashboard with Protected Databases and Verified WORM Badges" width="100%" />
 </p>

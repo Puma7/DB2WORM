@@ -3408,3 +3408,56 @@ async fn saving_the_settings_leaves_production_only_when_confirmed() {
     assert!(body.contains("In test mode DB2WORM no longer makes DIFF and LOG backups"));
     assert_eq!(save(Some("production"), true).await.0, OperatingMode::Test);
 }
+
+#[tokio::test]
+async fn a_database_can_stay_without_a_backup_on_purpose() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let known = crate::coverage::KnownDatabases {
+        servers: [(
+            crate::coverage::server_key(&state.config_snapshot().connections[0]),
+            crate::coverage::KnownServer {
+                checked_at_utc: Utc::now(),
+                databases: vec!["shop".to_string(), "old & <dusty>".to_string()],
+            },
+        )]
+        .into(),
+    };
+    known.save(dir.path()).unwrap();
+    let page = |state: Arc<AppState>| async move {
+        let cfg = state.config_snapshot();
+        render_settings_page_async(cfg, state, Locale::En, Theme::Light, String::new(), false)
+            .await
+            .0
+    };
+    let html = page(Arc::clone(&state)).await;
+    assert!(html.contains("id=\"section-unsaved-databases\""));
+    assert!(!html.contains("<dusty>"));
+
+    let form = format!(
+        "csrf_token={}&shown=sql%2Fold+%26+%3Cdusty%3E&ignored=sql%2Fold+%26+%3Cdusty%3E",
+        state.csrf_token
+    );
+    let resp = save_ignored_databases_handler(
+        State(Arc::clone(&state)),
+        csrf_headers(&state),
+        Query(UiParams::default()),
+        form,
+    )
+    .await;
+    assert!(resp.status().is_redirection());
+    let saved = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+    assert_eq!(saved.ignored_databases, ["sql/old & <dusty>"]);
+    // The card stays, so that the decision can be taken back.
+    let html = page(Arc::clone(&state)).await;
+    assert!(html.contains("id=\"section-unsaved-databases\""));
+
+    let refused = save_ignored_databases_handler(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Query(UiParams::default()),
+        "shown=sql%2Fshop".to_string(),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+}

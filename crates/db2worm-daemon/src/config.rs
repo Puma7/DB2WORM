@@ -338,6 +338,10 @@ pub struct DaemonConfig {
     pub jobs: Vec<BackupJobConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
+    /// Databases that deliberately have no backup, so nothing points them out:
+    /// `connection-id/database`, or just the name for every server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_databases: Vec<String>,
     #[serde(default)]
     pub updates: UpdateConfig,
     /// Overrides for the bundled LZLab program (`.lzl` archives and `.lzf` repair data).
@@ -533,6 +537,7 @@ impl Default for DaemonConfig {
             connections: Vec::new(),
             jobs: Vec::new(),
             restore_tasks: Vec::new(),
+            ignored_databases: Vec::new(),
             updates: UpdateConfig::default(),
             lzlab: LzLabDaemonConfig::default(),
             watcher_status_path: None,

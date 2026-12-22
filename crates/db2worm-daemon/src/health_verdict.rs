@@ -5,7 +5,9 @@
 
 use chrono::{DateTime, Duration, Utc};
 use db2worm_catalog::{ChainBreak, DatabaseSummary, RestoreTestRecord};
-use db2worm_core::{DatabaseEngine, Locale, NetworkProfile, WormProtectionLevel};
+use db2worm_core::{
+    DatabaseEngine, Locale, NetworkProfile, WormProtectionLevel, is_system_database,
+};
 use db2worm_notify::{AlertState, Notifier};
 use db2worm_storage::NasVendorProfile;
 use serde::{Deserialize, Serialize};
@@ -62,6 +64,7 @@ pub struct HealthFacts<'a> {
     pub summaries: &'a [DatabaseSummary],
     pub alerts: &'a AlertState,
     pub standby: &'a StandbyStateStore,
+    pub known_databases: &'a crate::coverage::KnownDatabases,
     pub last_restore_test: Option<&'a RestoreTestRecord>,
     pub watcher: Option<&'a WatcherStatusSnapshot>,
     pub pending_uploads: usize,
@@ -339,6 +342,7 @@ fn spoken_time(
 /// A database that an enabled job (or the plain schedule) is responsible for.
 struct Covered<'a> {
     name: String,
+    is_system: bool,
     summary: Option<&'a DatabaseSummary>,
     next_full: Box<dyn Fn(DateTime<Utc>) -> Option<DateTime<Utc>> + 'a>,
     next_log: Box<dyn Fn(DateTime<Utc>) -> Option<DateTime<Utc>> + 'a>,
@@ -354,13 +358,17 @@ fn judge_databases(
     found: &mut Findings,
 ) -> Option<DateTime<Utc>> {
     let mut reach: Option<DateTime<Utc>> = None;
+    // System databases only get a daily FULL. They must not hide how far the others reach.
+    let mut system_reach: Option<DateTime<Utc>> = None;
     let mut without_backup = Vec::new();
     let mut unrecoverable = Vec::new();
     // Databases with an overdue FULL or LOG, with the oldest backup of each group.
     let mut late_full = LateGroup::default();
     let mut late_log = LateGroup::default();
     let covered = covered_databases(cfg, facts, clock, found);
-    note_uncovered(cfg, facts, &covered, found);
+    let unsaved = crate::coverage::unsaved_databases(cfg, facts.known_databases, facts.standby);
+    note_unsaved(&unsaved, found);
+    note_uncovered(cfg, facts, &covered, &unsaved, found);
     note_broken_chains(&covered, found);
     for db in covered {
         let Some(last_full) = db.summary.and_then(|s| s.latest_full_utc) else {
@@ -372,7 +380,12 @@ fn judge_databases(
             unrecoverable.push(db.name);
             continue;
         };
-        reach = Some(reach.map_or(until, |r| r.min(until)));
+        let so_far = if db.is_system {
+            &mut system_reach
+        } else {
+            &mut reach
+        };
+        *so_far = Some(so_far.map_or(until, |r| r.min(until)));
 
         let full_grace = Duration::hours(FULL_GRACE_HOURS);
         if (db.next_full)(last_full).is_some_and(|due| due + full_grace < now_utc) {
@@ -459,7 +472,40 @@ fn judge_databases(
             path,
         );
     }
-    reach.filter(|_| all_covered)
+    reach.or(system_reach).filter(|_| all_covered)
+}
+
+/// Points out databases of the configured servers that no enabled job covers.
+fn note_unsaved(unsaved: &[crate::coverage::UnsavedDatabase], found: &mut Findings) {
+    let names = |is_system: bool| -> Vec<String> {
+        unsaved
+            .iter()
+            .filter(|d| !d.is_ignored && d.is_system == is_system)
+            .map(|d| d.name.clone())
+            .collect()
+    };
+    for (names, note_de, note_en) in [
+        (names(false), "", ""),
+        (
+            names(true),
+            " Dort speichert der SQL Server Anmeldungen und Agent-Jobs.",
+            " SQL Server keeps logins and Agent jobs there.",
+        ),
+    ] {
+        if names.is_empty() {
+            continue;
+        }
+        let (names_de, names_en) = name_list(&names);
+        found.add(
+            HealthLevel::Hint,
+            (
+                format!("Kein aktiver Job sichert {names_de}.{note_de}"),
+                format!("No enabled job backs up {names_en}.{note_en}"),
+            ),
+            ("Ansehen und entscheiden", "Review and decide"),
+            "/settings#section-unsaved-databases",
+        );
+    }
 }
 
 /// Points out databases whose newest backups are stored but cannot be restored, because something
@@ -510,6 +556,7 @@ fn note_uncovered(
     cfg: &DaemonConfig,
     facts: &HealthFacts<'_>,
     covered: &[Covered<'_>],
+    unsaved: &[crate::coverage::UnsavedDatabase],
     found: &mut Findings,
 ) {
     let takes_all = |engine: DatabaseEngine| {
@@ -526,7 +573,16 @@ fn note_uncovered(
         .summaries
         .iter()
         .filter(|s| {
+            let is_noted = unsaved
+                .iter()
+                .any(|d| !d.is_ignored && d.name.eq_ignore_ascii_case(&s.database_name));
             !takes_all(s.engine)
+                && !is_noted
+                && !crate::coverage::is_source_ignored(
+                    cfg,
+                    s.source_id.as_deref(),
+                    &s.database_name,
+                )
                 && !covered.iter().any(|c| {
                     db2worm_core::db_names_match(s.engine, &c.name, &s.database_name)
                         && c.summary.is_none_or(|known| known.engine == s.engine)
@@ -634,6 +690,7 @@ fn covered_databases<'a>(
         let mut cover = |name: &str, summary: Option<&'a DatabaseSummary>| {
             out.push(Covered {
                 name: name.to_string(),
+                is_system: is_system_database(conn.engine, name),
                 summary,
                 next_full: Box::new(move |after| {
                     next_job_run(sched, mode, full, schedule_clock, after)
@@ -654,7 +711,11 @@ fn covered_databases<'a>(
             }
             DatabaseSelectionMode::AllNonSystem => {
                 let server = conn.to_database_target("", &job.options);
-                let of_server = || facts.summaries.iter().filter(|s| from_source(s, &server));
+                let of_server = || {
+                    facts.summaries.iter().filter(|s| {
+                        from_source(s, &server) && !is_system_database(s.engine, &s.database_name)
+                    })
+                };
                 let Some(newest) = of_server().filter_map(|s| s.latest_full_utc).max() else {
                     cover(&job.name, None);
                     continue;
@@ -696,6 +757,7 @@ fn covered_databases<'a>(
         for db in cfg.databases.iter().filter(|d| d.enabled) {
             out.push(Covered {
                 name: db.name.clone(),
+                is_system: is_system_database(db.engine, &db.name),
                 summary: find(db),
                 next_full: Box::new(move |after| {
                     next_run(sched, mode, full, schedule_clock, after)
@@ -1077,6 +1139,7 @@ mod tests {
         summaries: Vec<DatabaseSummary>,
         alerts: AlertState,
         standby: StandbyStateStore,
+        known: crate::coverage::KnownDatabases,
         test: Option<RestoreTestRecord>,
         watcher: Option<WatcherStatusSnapshot>,
     }
@@ -1097,6 +1160,7 @@ mod tests {
                 summaries: &self.summaries,
                 alerts: &self.alerts,
                 standby: &self.standby,
+                known_databases: &self.known,
                 last_restore_test: self.test.as_ref(),
                 watcher: self.watcher.as_ref(),
                 pending_uploads: 0,
@@ -1508,6 +1572,51 @@ mod tests {
             watcher.checked_at_utc = at(7, 11, 0);
             assert_eq!(level(fx.facts()), warning);
         }
+    }
+
+    #[test]
+    fn databases_without_a_job_are_hints_until_the_operator_decides() {
+        let mut cfg = config(&["shop"]);
+        let mut fx = Fixture::healthy(&["shop"]);
+        fx.known.servers.insert(
+            crate::coverage::server_key(&cfg.connections[0]),
+            crate::coverage::KnownServer {
+                checked_at_utc: noon(),
+                databases: ["master", "msdb", "shop", "erp"].map(String::from).to_vec(),
+            },
+        );
+        // An old backup of `erp` does not repeat the finding.
+        fx.summaries.push(summary("erp", Some(at(1, 1, 9)), None));
+        let verdict = fx.judge(&cfg);
+        assert_eq!(verdict.level, HealthLevel::Hint);
+        assert_eq!(verdict.headline, "Alles gesichert bis 11:55 Uhr");
+        let texts: Vec<&str> = verdict.findings.iter().map(|f| f.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "Kein aktiver Job sichert „erp“.",
+                "Kein aktiver Job sichert „master“, „msdb“. Dort speichert der SQL Server Anmeldungen und Agent-Jobs.",
+            ]
+        );
+        cfg.ignored_databases = ["main/erp", "master", "msdb"].map(String::from).to_vec();
+        assert_eq!(fx.judge(&cfg).level, HealthLevel::Ok);
+    }
+
+    #[test]
+    fn system_databases_do_not_hide_how_far_the_others_reach() {
+        let mut cfg = config(&["shop", "msdb"]);
+        let mut fx = Fixture::healthy(&["shop"]);
+        fx.summaries.push(summary("msdb", Some(at(10, 1, 6)), None));
+        let verdict = fx.judge(&cfg);
+        assert_eq!(verdict.level, HealthLevel::Ok, "{verdict:?}");
+        assert_eq!(verdict.headline, "Alles gesichert bis 11:55 Uhr");
+
+        // A job for all user databases is not responsible for an old backup of `msdb`.
+        cfg.jobs[0].selection_mode = DatabaseSelectionMode::AllNonSystem;
+        fx.summaries[1].latest_full_utc = Some(at(9, 1, 6));
+        fx.summaries[1].recoverable_until_utc = Some(at(9, 1, 6));
+        assert_eq!(fx.judge(&cfg).headline, "Alles gesichert bis 11:55 Uhr");
+        assert!(!format!("{:?}", fx.judge(&cfg).findings).contains("msdb"));
     }
 
     #[test]

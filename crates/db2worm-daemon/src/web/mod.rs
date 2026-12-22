@@ -67,6 +67,7 @@ use crate::config_history::{
     ConfigDiffLine, build_redacted_rollback_diff, capture_config_snapshot_if_changed,
     list_config_snapshots, redact_config_for_display, rollback_config_to_snapshot,
 };
+use crate::coverage::KnownDatabases;
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
 use crate::doctor::{
     CheckStatus, DoctorCheck, DoctorRunOptions, run_doctor, run_doctor_with_options,
@@ -1853,6 +1854,7 @@ struct HistoryTemplate {
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsTemplate {
+    unsaved_databases: Vec<crate::coverage::UnsavedDatabase>,
     is_de: bool,
     lang: String,
     theme: String,
@@ -2136,6 +2138,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/databases/discover", post(discover_databases_handler))
         .route("/api/worm/estimate", post(worm_estimate_api_handler))
         .route("/actions/backup-now", post(backup_now_action_handler))
+        .route(
+            "/actions/ignored-databases",
+            post(save_ignored_databases_handler),
+        )
         .route("/actions/restore-test", post(restore_test_action_handler))
         .route("/actions/reconstruct", post(reconstruct_action_handler))
         .route("/actions/worm-probe", post(worm_probe_action_handler))

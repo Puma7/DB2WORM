@@ -73,6 +73,8 @@ Wähle die Aufgabe des Servers und teste Zugangsdaten, WORM-Speicher und Push-Al
 
 Die Ampel ganz oben beantwortet eine Frage: *Ist alles gesichert, und bis wann?* Grün nennt den Zeitpunkt, bis zu dem sich jede Datenbank wiederherstellen lässt, und die nächste Sicherung. Gelb und Rot nennen das wichtigste Problem und bieten eine Schaltfläche, die zur Lösung führt. Darunter stehen die Datenbanken, laufende Jobs, die Speicherprognose und der geprüfte WORM-Status. Die Seite passt sich an `server.role` an (`backup`, `hotspare` oder `combined`).
 
+Einmal am Tag listet DB2WORM außerdem die Datenbanken auf deinen Servern auf und zeigt, welche kein aktiver Job sichert, auch `master` und `msdb`, in denen der SQL Server Anmeldungen und Agent-Jobs speichert. Nimm sie in einen Job auf, oder hake unter *Einstellungen → Datenbanken ohne Sicherung* an, was bewusst ohne Sicherung bleibt (`ignored_databases`).
+
 <p align="center">
   <img src="docs/assets/ui-dashboard-overview.png" alt="DB2WORM Übersichts-Dashboard mit geschützten Datenbanken und verifizierten WORM-Badges" width="100%" />
 </p>
