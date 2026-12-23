@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use db2worm_core::{
@@ -9,8 +10,9 @@ use db2worm_core::{
     LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_RECOMMEND_BLOCKS, LZLAB_MIN_ZSTD_LEVEL, LzLabArchiveVariant,
     LzLabCodec, LzLabProfile, OperationId, SecretString, Sha256StreamHasher, atomic_replace_file,
     available_space_bytes, is_valid_lzlab_parity_k, is_valid_sha256_hex, sha256_file,
-    sha256_file_with_cancel,
+    sha256_file_until, sha256_file_with_cancel,
 };
+use futures_util::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -847,8 +849,33 @@ pub struct LzLabSidecarOutcome {
     pub audit_duration_ms: u64,
 }
 
-/// Sizes and SHA-256 of a `.lzl` + `.lzr` pair, as printed by `lzlab pack-verified` after it verified
-/// the pair on disk.
+/// The value of `key` in the `key=value` output of LZLab. A missing or repeated key is an error.
+fn output_field<'a>(stdout: &'a str, key: &str) -> Result<&'a str, LzLabError> {
+    let mut values = stdout
+        .split_whitespace()
+        .filter_map(|token| token.split_once('='))
+        .filter_map(|(k, value)| (k == key).then_some(value));
+    match (values.next(), values.next()) {
+        (Some(value), None) => Ok(value),
+        _ => Err(LzLabError::VerificationFailed(format!(
+            "LZLab did not report exactly one '{key}': {}",
+            stdout.trim()
+        ))),
+    }
+}
+
+fn output_sha256(stdout: &str, key: &str) -> Result<String, LzLabError> {
+    let value = output_field(stdout, key)?;
+    if !is_valid_sha256_hex(value) {
+        return Err(LzLabError::VerificationFailed(format!(
+            "LZLab reported an invalid {key} '{value}'"
+        )));
+    }
+    Ok(value.to_ascii_lowercase())
+}
+
+/// Sizes and SHA-256 of a `.lzl` + `.lzr` pair, as printed by `lzlab pack-protected` after it wrote
+/// the pair and by `lzlab pack-verified` after it also verified the pair on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LzLabPackReceipt {
     archive_sha256: String,
@@ -859,65 +886,83 @@ struct LzLabPackReceipt {
 }
 
 impl LzLabPackReceipt {
-    /// Parses the `key=value` output. A missing, repeated or malformed field is an error.
-    fn parse(stdout: &str) -> Result<Self, LzLabError> {
-        let field = |key: &str| {
-            let mut values = stdout
-                .split_whitespace()
-                .filter_map(|token| token.split_once('='))
-                .filter_map(|(k, value)| (k == key).then_some(value));
-            match (values.next(), values.next()) {
-                (Some(value), None) => Ok(value),
-                _ => Err(LzLabError::VerificationFailed(format!(
-                    "LZLab pack-verified did not report exactly one '{key}': {}",
-                    stdout.trim()
-                ))),
-            }
-        };
-        let sha256 = |key: &str| {
-            let value = field(key)?;
-            if !is_valid_sha256_hex(value) {
-                return Err(LzLabError::VerificationFailed(format!(
-                    "LZLab pack-verified reported an invalid {key} '{value}'"
-                )));
-            }
-            Ok(value.to_ascii_lowercase())
-        };
-        let bytes = |key: &str| {
-            let value = field(key)?;
-            value.parse::<u64>().map_err(|_| {
-                LzLabError::VerificationFailed(format!(
-                    "LZLab pack-verified reported an invalid {key} '{value}'"
-                ))
-            })
-        };
-        if field("verified_pair")? != "true" {
+    /// Parses the output of `pack-verified`, which must confirm the verification.
+    fn parse_verified(stdout: &str) -> Result<Self, LzLabError> {
+        if output_field(stdout, "verified_pair")? != "true" {
             return Err(LzLabError::VerificationFailed(
-                "LZLab pack-verified did not confirm the .lzl/.lzr pair".to_string(),
+                "LZLab did not confirm the .lzl/.lzr pair".to_string(),
             ));
         }
+        Self::parse(stdout)
+    }
+
+    /// Parses the `key=value` output. A missing, repeated or malformed field is an error.
+    fn parse(stdout: &str) -> Result<Self, LzLabError> {
+        let bytes = |key: &str| {
+            let value = output_field(stdout, key)?;
+            value.parse::<u64>().map_err(|_| {
+                LzLabError::VerificationFailed(format!("LZLab reported an invalid {key} '{value}'"))
+            })
+        };
         // Both fields are printed only for encrypted archives. A single one is never valid.
         let encrypted = stdout.contains("encryption=") || stdout.contains("kdf=");
         if encrypted
-            && (!LZLAB_ACCEPTED_CIPHERS.contains(&field("encryption")?)
-                || field("kdf")? != LZLAB_KDF)
+            && (!LZLAB_ACCEPTED_CIPHERS.contains(&output_field(stdout, "encryption")?)
+                || output_field(stdout, "kdf")? != LZLAB_KDF)
         {
             return Err(LzLabError::VerificationFailed(format!(
-                "LZLab pack-verified used an unexpected encryption: {}",
+                "LZLab used an unexpected encryption: {}",
                 stdout.trim()
             )));
         }
         Ok(Self {
             encrypted,
-            archive_sha256: sha256("archive_sha256")?,
+            archive_sha256: output_sha256(stdout, "archive_sha256")?,
             archive_bytes: bytes("archive_bytes")?,
-            sidecar_sha256: sha256("sidecar_sha256")?,
+            sidecar_sha256: output_sha256(stdout, "sidecar_sha256")?,
             sidecar_bytes: bytes("sidecar_bytes")?,
         })
     }
 }
 
-/// Result of `pack-verified` + Rust SHA-256 verification of `.lzl` + `.lzr`.
+/// Input, target files and settings of one pack run.
+struct PackJob<'a> {
+    source: &'a Path,
+    source_bytes: u64,
+    lzl: &'a Path,
+    lzr: &'a Path,
+    profile: LzLabProfile,
+    codec_token: &'a str,
+    parity_k: u8,
+    password: Option<&'a SecretString>,
+    threads: u8,
+    audit_threads: u8,
+}
+
+/// A `.lzl` + `.lzr` pair that passed every check but does not have its final name yet.
+struct CheckedPair {
+    original_sha256: String,
+    on_disk: LzLabPackReceipt,
+    pack_duration_ms: u64,
+    audit_duration_ms: u64,
+    reopen_duration_ms: u64,
+}
+
+/// Tells a hash on a blocking thread to stop once nobody waits for it any more.
+#[derive(Default)]
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn elapsed_ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Result of packing and verifying a `.lzl` + `.lzr` pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LzLabPackOutcome {
     pub archive_path: PathBuf,
@@ -937,8 +982,12 @@ pub struct LzLabPackOutcome {
     pub tool_version: String,
     pub tool_sha256: String,
     pub pack_duration_ms: u64,
-    /// Time after `pack-verified`: hashing the pair, plus the separate audit on CLI 3.
+    /// Time after the command that wrote the pair: the separate audit where there is one, hashing
+    /// the pair and opening the archive again.
     pub audit_duration_ms: u64,
+    /// Part of `audit_duration_ms` that only waited for the archive to be opened again. Large backups
+    /// are opened in a fixed number of parts, so this time does not grow with them.
+    pub reopen_duration_ms: u64,
 }
 
 /// Result of repairing a damaged archive via `repair-file` (`.lzf`) or `repair` (`.lzr`).
@@ -1473,11 +1522,14 @@ impl LzLabArchiver {
         .await
     }
 
-    /// Compresses a single input file into `.lzl` + paired `.lzr` using `pack-verified`
+    /// Compresses a single input file into `.lzl` + paired `.lzr` and verifies the pair
     /// (supporting `Zstd`, `ZstdFast1`, and `Lz4`). With a `password` the archive is encrypted
-    /// (`LZLAB02` + `LZLR02`), otherwise it is not (`LZLAB01` + `LZLR01`). Before publishing, the files are
-    /// hashed independently in Rust and compared with the hashes LZLab verified (CLI 4). Programs
-    /// with CLI 3 run a separate `audit --source-sha256` instead.
+    /// (`LZLAB02` + `LZLR02`), otherwise it is not (`LZLAB01` + `LZLR01`).
+    ///
+    /// With more than one thread the backup is hashed here while `pack-protected` packs it, and
+    /// `audit` then compares the decoded archive with that hash. With one thread `pack-verified` does
+    /// both after the hash is known. Before publishing, the files are hashed independently in Rust and
+    /// compared with the hashes LZLab reported (CLI 4), and the archive is opened again.
     #[allow(clippy::too_many_arguments)]
     pub async fn pack_verified_with_codec(
         &self,
@@ -1519,18 +1571,14 @@ impl LzLabArchiver {
         }
         validate_lzlab_codec_and_profile(profile, codec, zstd_level)?;
         validate_parity_k(parity_k)?;
-        ensure_regular_input(input_file).await?;
+        let original_size_bytes = ensure_regular_input(input_file).await?;
         let (binary_sha256, caps) = self.probe_capabilities().await?;
         check_pack_capabilities(profile, codec, &caps)?;
         check_password(password, &caps)?;
         self.audit_threads_for_caps(&caps)?;
-
-        hooks.report_phase("hashing_source");
-        let (original_sha256, original_size_bytes) =
-            hash_file_with_cancel(input_file, hooks).await?;
         if original_size_bytes == 0 {
             return Err(LzLabError::InvalidConfig(
-                "LZLab pack-verified requires a non-empty backup file".to_string(),
+                "LZLab needs a non-empty backup file".to_string(),
             ));
         }
 
@@ -1550,145 +1598,40 @@ impl LzLabArchiver {
                 password.is_some(),
             )
             .await?;
-        let pack_started = Instant::now();
-        hooks.report_phase("compressing_and_verifying");
-        let mut cmd = self.build_base_command();
-        cmd.arg("pack-verified");
-        if password.is_some() {
-            cmd.arg("--passphrase-stdin")
-                .arg("--cipher")
-                .arg(caps.archive_cipher());
-        }
-        self.push_global_options(&mut cmd, audit_threads);
-        cmd.arg(profile.as_str())
-            .arg(&codec_token)
-            .arg(threads.to_string())
-            .arg(input_file)
-            .arg(&tmp_lzl)
-            .arg(&tmp_lzr)
-            .arg(parity_k.to_string())
-            .arg(&original_sha256);
-
-        let output = match self
-            .run_command_with_password(
-                cmd,
-                password,
-                self.config.command_timeout,
-                hooks,
-                true,
-                MAX_LZLAB_STDOUT_BYTES,
-            )
-            .await
-        {
-            Ok(out) => out,
+        let job = PackJob {
+            source: input_file,
+            source_bytes: original_size_bytes,
+            lzl: &tmp_lzl,
+            lzr: &tmp_lzr,
+            profile,
+            codec_token: &codec_token,
+            parity_k,
+            password,
+            threads,
+            audit_threads,
+        };
+        let checked = match self.write_checked_pair(&job, &caps, hooks).await {
+            Ok(checked) => checked,
             Err(err) => {
                 remove_file_with_retry(&tmp_lzl).await;
                 remove_file_with_retry(&tmp_lzr).await;
                 return Err(err);
             }
         };
-        if !output.status.success() {
-            remove_file_with_retry(&tmp_lzl).await;
-            remove_file_with_retry(&tmp_lzr).await;
-            return Err(LzLabError::CommandFailed {
-                command: "pack-verified".to_string(),
-                code: output.status.code(),
-                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
-            });
-        }
-        let pack_duration_ms =
-            u64::try_from(pack_started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        if hooks.is_cancelled() {
-            remove_file_with_retry(&tmp_lzl).await;
-            remove_file_with_retry(&tmp_lzr).await;
-            return Err(LzLabError::Cancelled);
-        }
-
-        // `pack-verified` reads the pair back, decodes every block and compares the content with
-        // `original_sha256` before it publishes the files. CLI 4 also prints the hashes of the pair
-        // it verified; comparing them with our own hashes below binds that result to these files.
-        // Older programs do not have to report them, so they run a separate audit instead.
-        let audit_started = Instant::now();
-        hooks.report_phase("verifying");
-        let receipt = if caps.reports_pack_receipt() {
-            LzLabPackReceipt::parse(&String::from_utf8_lossy(&output.stdout)).map(Some)
-        } else {
-            self.audit_archive_verified(&tmp_lzl, &tmp_lzr, &original_sha256, audit_threads, hooks)
-                .await
-                .map(|()| None)
-        };
-        let receipt = match receipt {
-            Ok(receipt) => receipt,
-            Err(err) => {
-                remove_file_with_retry(&tmp_lzl).await;
-                remove_file_with_retry(&tmp_lzr).await;
-                return Err(err);
-            }
-        };
-
-        let (archive_sha256, archive_size_bytes) =
-            match hash_file_with_cancel(&tmp_lzl, hooks).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    remove_file_with_retry(&tmp_lzl).await;
-                    remove_file_with_retry(&tmp_lzr).await;
-                    return Err(err);
-                }
-            };
-        let (sidecar_sha256, sidecar_size_bytes) =
-            match hash_file_with_cancel(&tmp_lzr, hooks).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    remove_file_with_retry(&tmp_lzl).await;
-                    remove_file_with_retry(&tmp_lzr).await;
-                    return Err(err);
-                }
-            };
-        if archive_size_bytes == 0 || sidecar_size_bytes == 0 {
-            remove_file_with_retry(&tmp_lzl).await;
-            remove_file_with_retry(&tmp_lzr).await;
-            return Err(LzLabError::VerificationFailed(
-                "LZLab pack-verified produced an empty .lzl or .lzr file".to_string(),
-            ));
-        }
-        let on_disk = LzLabPackReceipt {
-            archive_sha256: archive_sha256.clone(),
-            archive_bytes: archive_size_bytes,
-            sidecar_sha256: sidecar_sha256.clone(),
-            sidecar_bytes: sidecar_size_bytes,
-            encrypted: password.is_some(),
-        };
-        if let Some(verified) = receipt
-            && verified != on_disk
-        {
-            remove_file_with_retry(&tmp_lzl).await;
-            remove_file_with_retry(&tmp_lzr).await;
-            return Err(LzLabError::VerificationFailed(format!(
-                "the .lzl/.lzr files changed after LZLab verified them: verified {verified:?}, on disk {on_disk:?}; check the staging disk and run the backup again"
-            )));
-        }
-        // The checks above come from the run that wrote the pair. A restore starts from nothing but
-        // the file and the password, so the archive is opened once more in the same way.
-        if caps.reports_pack_receipt()
-            && let Err(err) = self
-                .compare_with_source(
-                    &caps,
-                    &tmp_lzl,
-                    input_file,
-                    &on_disk,
-                    original_size_bytes,
-                    password,
-                    hooks,
-                )
-                .await
-        {
-            remove_file_with_retry(&tmp_lzl).await;
-            remove_file_with_retry(&tmp_lzr).await;
-            return Err(err);
-        }
-        let audit_duration_ms =
-            u64::try_from(audit_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let CheckedPair {
+            original_sha256,
+            on_disk:
+                LzLabPackReceipt {
+                    archive_sha256,
+                    archive_bytes: archive_size_bytes,
+                    sidecar_sha256,
+                    sidecar_bytes: sidecar_size_bytes,
+                    encrypted,
+                },
+            pack_duration_ms,
+            audit_duration_ms,
+            reopen_duration_ms,
+        } = checked;
 
         if let Err(err) = atomic_replace_file(&tmp_lzl, output_lzl) {
             remove_file_with_retry(&tmp_lzl).await;
@@ -1713,6 +1656,7 @@ impl LzLabArchiver {
             sidecar_size_bytes,
             pack_duration_ms,
             audit_duration_ms,
+            reopen_duration_ms,
             "LZLab .lzl + .lzr pair packed and verified"
         );
 
@@ -1729,48 +1673,210 @@ impl LzLabArchiver {
             codec,
             zstd_level,
             parity_k,
-            encrypted: password.is_some(),
+            encrypted,
             tool_version: caps.version,
             tool_sha256: binary_sha256,
             pack_duration_ms,
             audit_duration_ms,
+            reopen_duration_ms,
         })
+    }
+
+    /// Writes the pair of `job` and checks it. The caller removes the files after an error.
+    async fn write_checked_pair(
+        &self,
+        job: &PackJob<'_>,
+        caps: &LzLabCapabilities,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<CheckedPair, LzLabError> {
+        let has_receipt = caps.reports_pack_receipt();
+        // With one thread the server is meant to stay free, so nothing runs side by side.
+        let side_by_side = job.threads > 1;
+        let (original_sha256, receipt, pack_duration_ms, audit_started);
+        if has_receipt && side_by_side {
+            hooks.report_phase("compressing");
+            let pack_started = Instant::now();
+            let stop = StopOnDrop::default();
+            let (sha256, written) = tokio::try_join!(
+                hash_source(job, hooks, &stop),
+                self.write_pair(job, caps, "pack-protected", None, hooks),
+            )?;
+            pack_duration_ms = elapsed_ms(pack_started);
+            let written = LzLabPackReceipt::parse(&written)?;
+
+            // `audit` reads the pair back, checks every sector and all repair data, decodes every
+            // block and compares the content with the hash that was taken here.
+            audit_started = Instant::now();
+            hooks.report_phase("verifying");
+            let report = self
+                .audit_archive_verified(
+                    job.lzl,
+                    job.lzr,
+                    &sha256,
+                    job.audit_threads,
+                    job.password,
+                    hooks,
+                )
+                .await?;
+            check_audit_report(&report, &written)?;
+            (original_sha256, receipt) = (sha256, Some(written));
+        } else {
+            hooks.report_phase("hashing_source");
+            let sha256 = hash_source(job, hooks, &StopOnDrop::default()).await?;
+            hooks.report_phase("compressing_and_verifying");
+            let pack_started = Instant::now();
+            // `pack-verified` does the same checks as `audit` before it publishes the files.
+            let written = self
+                .write_pair(job, caps, "pack-verified", Some(&sha256), hooks)
+                .await?;
+            pack_duration_ms = elapsed_ms(pack_started);
+
+            audit_started = Instant::now();
+            hooks.report_phase("verifying");
+            // CLI 4 prints the hashes of the pair it verified. Older programs do not have to report
+            // them, so they run a separate audit.
+            receipt = if has_receipt {
+                Some(LzLabPackReceipt::parse_verified(&written)?)
+            } else {
+                self.audit_archive_verified(
+                    job.lzl,
+                    job.lzr,
+                    &sha256,
+                    job.audit_threads,
+                    None,
+                    hooks,
+                )
+                .await?;
+                None
+            };
+            original_sha256 = sha256;
+        }
+
+        // Comparing the reported hashes with our own binds the result of LZLab to these files.
+        let hash_pair = async {
+            let archive = hash_file_with_cancel(job.lzl, hooks);
+            let sidecar = hash_file_with_cancel(job.lzr, hooks);
+            let ((archive_sha256, archive_bytes), (sidecar_sha256, sidecar_bytes)) = if side_by_side
+            {
+                tokio::try_join!(archive, sidecar)?
+            } else {
+                (archive.await?, sidecar.await?)
+            };
+            let on_disk = LzLabPackReceipt {
+                archive_sha256,
+                archive_bytes,
+                sidecar_sha256,
+                sidecar_bytes,
+                encrypted: job.password.is_some(),
+            };
+            check_pair_on_disk(&on_disk, receipt.as_ref())?;
+            Ok::<_, LzLabError>((on_disk, Instant::now()))
+        };
+        // The checks above come from the run that wrote the pair, or need its repair data. A restore
+        // starts from nothing but the file and the password, so the archive is opened once more in
+        // the same way.
+        let reopen = async {
+            match &receipt {
+                Some(packed) => self.compare_with_source(job, caps, packed, hooks).await,
+                None => Ok(()),
+            }
+        };
+        let (on_disk, hashed_at) = if side_by_side {
+            tokio::try_join!(hash_pair, reopen)?.0
+        } else {
+            let hashed = hash_pair.await?;
+            reopen.await?;
+            hashed
+        };
+        Ok(CheckedPair {
+            original_sha256,
+            on_disk,
+            pack_duration_ms,
+            audit_duration_ms: elapsed_ms(audit_started),
+            reopen_duration_ms: elapsed_ms(hashed_at),
+        })
+    }
+
+    /// Runs `pack-protected`, or `pack-verified` with the hash of the source, and returns its output.
+    async fn write_pair(
+        &self,
+        job: &PackJob<'_>,
+        caps: &LzLabCapabilities,
+        command: &str,
+        source_sha256: Option<&str>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<String, LzLabError> {
+        let mut cmd = self.build_base_command();
+        cmd.arg(command);
+        if job.password.is_some() {
+            cmd.arg("--passphrase-stdin")
+                .arg("--cipher")
+                .arg(caps.archive_cipher());
+        }
+        self.push_global_options(&mut cmd, job.audit_threads);
+        cmd.arg(job.profile.as_str())
+            .arg(job.codec_token)
+            .arg(job.threads.to_string())
+            .arg(job.source)
+            .arg(job.lzl)
+            .arg(job.lzr)
+            .arg(job.parity_k.to_string())
+            .args(source_sha256);
+        let output = self
+            .run_command_with_password(
+                cmd,
+                job.password,
+                self.config.command_timeout,
+                hooks,
+                true,
+                MAX_LZLAB_STDOUT_BYTES,
+            )
+            .await?;
+        if !output.status.success() {
+            return Err(LzLabError::CommandFailed {
+                command: command.to_string(),
+                code: output.status.code(),
+                stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
+            });
+        }
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Opens a new archive in processes of their own and compares what comes out with the original
     /// file: small backups completely, large ones in parts spread over the whole file.
-    #[allow(clippy::too_many_arguments)]
     async fn compare_with_source(
         &self,
+        job: &PackJob<'_>,
         caps: &LzLabCapabilities,
-        archive_lzl: &Path,
-        source: &Path,
         packed: &LzLabPackReceipt,
-        source_bytes: u64,
-        password: Option<&SecretString>,
         hooks: &ArchiveProgressHooks<'_>,
     ) -> Result<(), LzLabError> {
-        let part = build_temp_lzlab_path(archive_lzl, "part");
-        let mut result = Ok(());
-        for (offset, length) in reopened_ranges(source_bytes, &packed.archive_sha256) {
-            result = self
-                .compare_range(
-                    caps,
-                    archive_lzl,
-                    source,
-                    &part,
-                    offset,
-                    length,
-                    password,
-                    hooks,
-                )
-                .await;
-            remove_file_with_retry(&part).await;
-            if result.is_err() {
-                break;
-            }
-        }
-        result
+        // Each part is a process with its own working set, so a memory limit allows only one.
+        let at_once = if self.config.max_memory_mib.is_some() {
+            1
+        } else {
+            usize::from(job.threads)
+        };
+        futures_util::stream::iter(reopened_ranges(job.source_bytes, &packed.archive_sha256))
+            .map(Ok)
+            .try_for_each_concurrent(at_once, |(offset, length)| async move {
+                let part = build_temp_lzlab_path(job.lzl, "part");
+                let result = self
+                    .compare_range(
+                        caps,
+                        job.lzl,
+                        job.source,
+                        &part,
+                        offset,
+                        length,
+                        job.password,
+                        hooks,
+                    )
+                    .await;
+                remove_file_with_retry(&part).await;
+                result
+            })
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1859,9 +1965,11 @@ impl LzLabArchiver {
             sidecar_lzr,
             &expected_sha,
             audit_threads,
+            None,
             hooks,
         )
         .await
+        .map(|_| ())
     }
 
     /// Streams a known-length payload directly into `lzlab pack-stream` (`0.7.5+`) without
@@ -2199,10 +2307,14 @@ impl LzLabArchiver {
         sidecar_lzr: &Path,
         expected_source_sha256: &str,
         audit_threads: u8,
+        password: Option<&SecretString>,
         hooks: &ArchiveProgressHooks<'_>,
-    ) -> Result<(), LzLabError> {
+    ) -> Result<String, LzLabError> {
         let mut cmd = self.build_base_command();
         cmd.arg("audit");
+        if password.is_some() {
+            cmd.arg("--passphrase-stdin");
+        }
         self.push_global_options_before_separator(&mut cmd, audit_threads);
         // LZLab 0.7.2 (CLI 3) parses all options before `--` and treats everything after `--` as positional.
         cmd.arg("--source-sha256")
@@ -2211,8 +2323,9 @@ impl LzLabArchiver {
             .arg(archive_lzl)
             .arg(sidecar_lzr);
         let output = self
-            .run_command_with_stdout_cap(
+            .run_command_with_password(
                 cmd,
+                password,
                 self.config.command_timeout,
                 hooks,
                 false,
@@ -2226,7 +2339,7 @@ impl LzLabArchiver {
                 stderr: String::from_utf8_lossy(&output.stderr).trim().to_string(),
             });
         }
-        Ok(())
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     /// Unpacks an `.lzl` (`LZLAB01`) archive via `unpack-verified` and independently verifies
@@ -3448,6 +3561,68 @@ async fn ensure_regular_input(path: &Path) -> Result<u64, LzLabError> {
         return Err(LzLabError::InputNotFound(path.display().to_string()));
     }
     Ok(meta.len())
+}
+
+/// SHA-256 of the backup file. Stops early when the job is cancelled or `stop` is dropped.
+async fn hash_source(
+    job: &PackJob<'_>,
+    hooks: &ArchiveProgressHooks<'_>,
+    stop: &StopOnDrop,
+) -> Result<String, LzLabError> {
+    let path = job.source.to_path_buf();
+    let (cancel, stop) = (hooks.cancel_flag.clone(), Arc::clone(&stop.0));
+    let is_stopped = move || {
+        stop.load(Ordering::Acquire) || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+    };
+    let (sha256, bytes) = tokio::task::spawn_blocking(move || sha256_file_until(&path, is_stopped))
+        .await
+        .map_err(|e| LzLabError::ProcessIo(std::io::Error::other(e.to_string())))??
+        .ok_or(LzLabError::Cancelled)?;
+    if bytes != job.source_bytes {
+        return Err(LzLabError::VerificationFailed(format!(
+            "the backup file changed while it was packed: {} bytes at the start, {bytes} bytes read",
+            job.source_bytes
+        )));
+    }
+    Ok(sha256)
+}
+
+/// Whether `audit` compared the decoded content with the source and read the archive that was written.
+fn check_audit_report(report: &str, written: &LzLabPackReceipt) -> Result<(), LzLabError> {
+    let compared = output_field(report, "external_hash")? == "true"
+        && (!written.encrypted || output_field(report, "authenticated")? == "true");
+    if !compared {
+        return Err(LzLabError::VerificationFailed(format!(
+            "LZLab did not compare the archive with the backup file: {}",
+            report.trim()
+        )));
+    }
+    let audited = output_sha256(report, "archive_sha256")?;
+    if audited != written.archive_sha256 {
+        return Err(LzLabError::VerificationFailed(format!(
+            "the .lzl file changed after LZLab wrote it: written {}, read back {audited}; check the staging disk and run the backup again",
+            written.archive_sha256
+        )));
+    }
+    Ok(())
+}
+
+/// Compares the files with what LZLab reported about them.
+fn check_pair_on_disk(
+    on_disk: &LzLabPackReceipt,
+    reported: Option<&LzLabPackReceipt>,
+) -> Result<(), LzLabError> {
+    if on_disk.archive_bytes == 0 || on_disk.sidecar_bytes == 0 {
+        return Err(LzLabError::VerificationFailed(
+            "LZLab produced an empty .lzl or .lzr file".to_string(),
+        ));
+    }
+    match reported {
+        Some(verified) if verified != on_disk => Err(LzLabError::VerificationFailed(format!(
+            "the .lzl/.lzr files changed after LZLab verified them: verified {verified:?}, on disk {on_disk:?}; check the staging disk and run the backup again"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 async fn hash_file_with_cancel(
@@ -5877,7 +6052,7 @@ fn main() {
             "bypass=1 codec=zstd:2 verified_pair=true archive_sha256={a} archive_bytes=10 sidecar_sha256={b} sidecar_bytes=4\n"
         );
         assert_eq!(
-            LzLabPackReceipt::parse(&good).unwrap(),
+            LzLabPackReceipt::parse_verified(&good).unwrap(),
             LzLabPackReceipt {
                 encrypted: false,
                 archive_sha256: "ab".repeat(32),
@@ -5891,7 +6066,7 @@ fn main() {
         };
         for cipher in LZLAB_ACCEPTED_CIPHERS {
             assert!(
-                LzLabPackReceipt::parse(&sealed(cipher, LZLAB_KDF))
+                LzLabPackReceipt::parse_verified(&sealed(cipher, LZLAB_KDF))
                     .unwrap()
                     .encrypted
             );
@@ -5912,7 +6087,7 @@ fn main() {
         ] {
             assert!(
                 matches!(
-                    LzLabPackReceipt::parse(&bad),
+                    LzLabPackReceipt::parse_verified(&bad),
                     Err(LzLabError::VerificationFailed(_))
                 ),
                 "{bad}"

@@ -18,7 +18,7 @@ Built from LZLab commit `4de0a8254459e306b125cec7be2cd4d7694c71e9`.
 1. Verify the checksums of the LZLab release and replace the files above.
 2. Run `sha256sum LICENSE.md LICENSE.de.md THIRD-PARTY-NOTICES.txt linux-x64/lzlab windows-x64/lzlab.exe > SHA256SUMS` in this directory.
 3. Add the new version to `LZLAB_SUPPORTED_CONTRACTS` in `crates/db2worm-archiver/src/lzlab.rs`. Keep the old entries: older backups must stay restorable with a pinned older program.
-4. `pack-verified` must print `verified_pair`, `archive_sha256`, `archive_bytes`, `sidecar_sha256` and `sidecar_bytes`. DB2WORM relies on them instead of a second audit.
+4. `pack-verified` and `pack-protected` must print `archive_sha256`, `archive_bytes`, `sidecar_sha256` and `sidecar_bytes`, `pack-verified` also `verified_pair=true`. `audit --source-sha256` must print `external_hash=true` and `archive_sha256`, for encrypted archives also `authenticated=true`. DB2WORM compares these values with its own hashes of the files.
 5. Record the reference archives of the new version on x64 Linux and add the version to `REFERENCE_ARCHIVES` in `crates/db2worm-archiver/src/lzlab_reference.rs`. Never change or remove those of older versions: they prove that backups made with them can still be unpacked.
 
    ```sh
