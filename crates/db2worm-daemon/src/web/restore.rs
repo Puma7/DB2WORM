@@ -1149,6 +1149,7 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                 run_after_backup: t.run_after_backup,
                 poll_interval_minutes: t.poll_interval_minutes,
                 verify_checkdb: t.verify_checkdb,
+                pause_on_corruption: t.pause_on_corruption,
                 checkdb_hour_input: t
                     .checkdb_hour_utc
                     .map(|h| h.to_string())
@@ -1167,7 +1168,6 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                     .into_iter()
                     .collect(),
                 can_promote: can_promote && conn.is_some(),
-                is_mssql,
             }
         })
         .collect()
@@ -1303,6 +1303,7 @@ pub(super) async fn save_restore_task_handler(
         poll_interval_minutes,
         verify_checkdb: get_b("verify_checkdb"),
         checkdb_hour_utc,
+        pause_on_corruption: get_b("pause_on_corruption"),
     };
     if task.enabled
         && let Some(target_conn) = current
@@ -1664,12 +1665,33 @@ pub(super) async fn promote_restore_task_handler(
     // sync polls. task.enabled is automatically disabled upon successful promotion (#113, #126).
     let task_id_bg = id.clone();
     let target_db_bg = target_db.clone();
+    let catches_up = extract_urlencoded_field(&body, "catch_up").as_deref() == Some("true");
     let promo_op_id = state.coordinator.spawn_urgent_task(
         Arc::clone(&state),
         ScheduledAction::RestoreTest,
         format!("promote:{}", id.trim().to_ascii_lowercase()),
         move |bg_state, bg_op_id| async move {
             let snap = bg_state.config_snapshot();
+            if catches_up
+                && let Err(err) = crate::executor::catch_up_before_failover(
+                    &snap,
+                    &bg_state.catalog,
+                    &task_id_bg,
+                    target_db_bg.as_deref(),
+                    bg_op_id,
+                )
+                .await
+            {
+                return ActionRunSummary {
+                    operation_id: bg_op_id,
+                    action: ScheduledAction::RestoreTest,
+                    succeeded_dbs: Vec::new(),
+                    failed_dbs: vec![(target_db_bg.unwrap_or(task_id_bg), err)],
+                    preflight_warnings: Vec::new(),
+                    alert_decision: "standby_promote_failed".to_string(),
+                    dead_man_pinged: false,
+                };
+            }
             let summary = promote_standby_mirror_task(
                 &snap,
                 &bg_state.catalog,
@@ -1747,18 +1769,7 @@ pub(super) async fn promote_restore_task_handler(
         },
     );
 
-    let msg = match ui_locale {
-        Locale::De => format!(
-            "Notfall-Failover für '{}' im Hintergrund gestartet (op={promo_op_id}). Eine laufende Prüfung bricht er ab. Nur eine laufende Übertragung derselben Datenbank hält ihn auf; sie lässt sich unter Backup-Jobs abbrechen. Status unter /jobs/{promo_op_id} oder Verlauf.",
-            id
-        ),
-        Locale::En => format!(
-            "Emergency Failover for '{}' started in background (op={promo_op_id}). It stops a running check. Only a running sync of the same database can delay it; cancel that sync under Backup Jobs if needed. Track progress at /jobs/{promo_op_id} or History.",
-            id
-        ),
-    };
-    let flash_id = state.push_flash(msg, false);
-    build_prg_redirect("/standby", ui_locale, ui_theme, &flash_id, None)
+    redirect_to_takeover(&id, Some(promo_op_id), None, ui_locale, ui_theme)
 }
 
 /// Lifts the failover fence, so that this server follows the main server again. The next sync builds

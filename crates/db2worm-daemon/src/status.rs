@@ -1420,6 +1420,7 @@ mod tests {
                 newer_backup_expected_by_utc: None,
                 seed_failure: None,
                 requires_absent_target: false,
+                takeover_candidate_since_utc: None,
             },
         );
         sb.save(&data_dir).unwrap();
@@ -1580,6 +1581,7 @@ mod tests {
             newer_backup_expected_by_utc: None,
             seed_failure: None,
             requires_absent_target: false,
+            takeover_candidate_since_utc: None,
         });
         sb.save(&test_mode_cfg.data_dir).unwrap();
         let sb_rep =

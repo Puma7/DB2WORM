@@ -1670,3 +1670,52 @@ html[data-theme="dark"] .run-chart {
 .run-back { margin: 0 0 14px; }
 .run-table th, .run-table td { padding-left: 9px; padding-right: 9px; }
 .run-table th { letter-spacing: 0; text-transform: none; font-size: 0.8rem; }
+
+/* Points in time on the emergency page */
+.timeline { margin: 12px 0; max-height: 420px; overflow-y: auto; }
+.timeline-day {
+  display: grid;
+  grid-template-columns: 92px minmax(0, 1fr);
+  gap: 4px 12px;
+  align-items: center;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+.timeline-name { font-size: 0.82rem; font-weight: 600; }
+.timeline-track {
+  position: relative;
+  height: 12px;
+  margin: 0 8px;
+  border-radius: 6px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+.timeline-track.is-free { cursor: pointer; }
+.timeline-logs { position: absolute; top: 0; bottom: 0; border-radius: 6px; background: var(--accent-border); }
+.timeline-dot {
+  position: absolute;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  transform: translate(-50%, -50%);
+  border-radius: 50%;
+  background: var(--accent);
+  border: 2px solid var(--surface);
+  pointer-events: none;
+}
+.timeline-dot.is-ok { background: var(--ok); }
+.timeline-dot.is-failed { background: var(--err); }
+.timeline-chips { grid-column: 2; display: flex; flex-wrap: wrap; gap: 6px; }
+.timeline-chip {
+  padding: 3px 9px;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  cursor: pointer;
+}
+.timeline-chip.is-ok { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
+.timeline-chip.is-failed { color: var(--err); border-color: var(--err-border); background: var(--err-bg); }
+.timeline-chip[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }

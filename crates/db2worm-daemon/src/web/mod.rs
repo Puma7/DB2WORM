@@ -134,6 +134,7 @@ mod jobs;
 mod restore;
 mod runs;
 mod settings;
+mod takeover;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
@@ -141,9 +142,10 @@ mod wizards;
 mod worm_guard;
 
 pub(crate) use self::restore::spawn_catalog_reconstruction;
+pub(crate) use self::takeover::pause_mirror_after_corruption;
 use self::{
-    auth::*, benchmarks::*, dashboard::*, jobs::*, restore::*, settings::*, wizards::*,
-    worm_guard::*,
+    auth::*, benchmarks::*, dashboard::*, jobs::*, restore::*, settings::*, takeover::*,
+    wizards::*, worm_guard::*,
 };
 
 const SESSION_COOKIE_NAME: &str = "db2worm_session";
@@ -1340,6 +1342,7 @@ struct RestoreTaskView {
     run_after_backup: bool,
     poll_interval_minutes: u32,
     verify_checkdb: bool,
+    pause_on_corruption: bool,
     checkdb_hour_input: String,
     checkdb_hour_label: String,
     last_sync_label: String,
@@ -1350,7 +1353,6 @@ struct RestoreTaskView {
     /// Databases behind the failover fence. They are not mirrored until "Mirror again".
     promoted_databases: Vec<String>,
     can_promote: bool,
-    is_mssql: bool,
 }
 
 /// Shown in the header of every page.
@@ -2074,6 +2076,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/restore", get(restore_handler))
         .route("/standby", get(standby_handler))
+        .route("/standby/takeover", get(takeover_page_handler))
+        .route("/standby/takeover/stop", post(stop_mirror_handler))
+        .route("/standby/takeover/resume", post(resume_mirror_handler))
+        .route("/standby/takeover/point", post(takeover_from_point_handler))
+        .route(
+            "/standby/takeover/enable-backups",
+            post(enable_backups_after_takeover_handler),
+        )
+        .route(
+            "/api/standby/takeover/points",
+            post(takeover_points_handler),
+        )
         .route("/restore/tasks/save", post(save_restore_task_handler))
         .route("/restore/tasks/toggle", post(toggle_restore_task_handler))
         .route("/restore/tasks/delete", post(delete_restore_task_handler))

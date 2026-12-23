@@ -74,6 +74,11 @@ pub(super) fn is_waiting_elsewhere(
         })
 }
 
+/// Whether a failover waits for exactly this database.
+pub(super) fn is_waiting_for(data_dir: &Path, task_id: &str, target_db: &str) -> bool {
+    is_waiting(data_dir) && !is_waiting_elsewhere(data_dir, task_id, Some(target_db))
+}
+
 async fn wait_until(is_true: impl Fn() -> bool) {
     while !is_true() {
         tokio::time::sleep(Duration::from_millis(200)).await;

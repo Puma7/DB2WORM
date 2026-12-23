@@ -36,8 +36,8 @@ use crate::producers::{
 };
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 use crate::standby::{
-    DisasterRestoreOutcome, DisasterRestoreRequest, StandbyPromoteSummary, StandbyTaskRunSummary,
-    execute_one_time_disaster_restore_with_executor_and_lzlab,
+    DisasterRestoreOutcome, DisasterRestoreRequest, StandbyDbRunResult, StandbyPromoteSummary,
+    StandbyTaskRunSummary, execute_one_time_disaster_restore_with_executor_and_lzlab,
     execute_standby_task_with_executor_and_lzlab, promote_standby_task_with_executor,
 };
 
@@ -3266,7 +3266,11 @@ async fn finalize_standby_alerts(
                         "DB2WORM Standby CHECKDB FAILED: '{}' ({checkdb_failed_count} error(s))",
                         summary.task_name
                     ),
-                    body: checkdb_failed_bodies.join("\n"),
+                    body: format!(
+                        "{}\n{}",
+                        checkdb_failed_bodies.join("\n"),
+                        failed_check_next_step(cfg, &summary)
+                    ),
                 },
             ));
         }
@@ -3330,6 +3334,23 @@ fn skip_promoted_mirrors(summary: &mut StandbyTaskRunSummary, promoted: &[String
         {
             summary.failed_dbs.remove(at);
         }
+    }
+}
+
+/// Tells the operator what the mirror does after a failed check and where to act.
+fn failed_check_next_step(cfg: &DaemonConfig, summary: &StandbyTaskRunSummary) -> &'static str {
+    let pauses = cfg
+        .restore_tasks
+        .iter()
+        .any(|t| t.id.eq_ignore_ascii_case(summary.task_id.trim()) && t.pause_on_corruption)
+        && summary
+            .results
+            .iter()
+            .any(StandbyDbRunResult::found_corruption);
+    if pauses {
+        "The mirror is paused and applies no more backups. Next step: run DBCC CHECKDB on the main server, then open Standby Server > Emergency to resume or to go back to an earlier point."
+    } else {
+        "The mirror keeps applying new backups. Next step: run DBCC CHECKDB on the main server. To stop the mirror or to go back to an earlier point, open Standby Server > Emergency."
     }
 }
 
@@ -3514,19 +3535,7 @@ pub async fn execute_standby_mirror_task_with_progress(
         .ok();
 
     let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
-    let pw_env_key = task
-        .source_job_id
-        .as_deref()
-        .and_then(|jid| {
-            cfg.jobs
-                .iter()
-                .find(|j| j.id.eq_ignore_ascii_case(jid))
-                .map(|j| j.compression.password_env.as_str())
-        })
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("DB2WORM_7Z_PASSWORD");
-    let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, pw_env_key)
-        .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
+    let archive_pw = standby_archive_password(cfg, &task);
 
     let opened = crate::standby::unless_failover_waits(
         &cfg.data_dir,
@@ -3602,6 +3611,229 @@ pub async fn execute_standby_mirror_task_with_progress(
     finalize_standby_alerts(cfg, catalog, summary).await
 }
 
+fn standby_archive_password(
+    cfg: &DaemonConfig,
+    task: &crate::jobs::RestoreMirrorTaskConfig,
+) -> Option<db2worm_core::SecretString> {
+    let pw_env_key = task
+        .source_job_id
+        .as_deref()
+        .and_then(|jid| {
+            cfg.jobs
+                .iter()
+                .find(|j| j.id.eq_ignore_ascii_case(jid))
+                .map(|j| j.compression.password_env.as_str())
+        })
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("DB2WORM_7Z_PASSWORD");
+    crate::secrets::resolve_secret(&cfg.data_dir, pw_env_key)
+        .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"))
+}
+
+/// Applies the backups that arrived since the last sync, right before a failover.
+///
+/// Never rebuilds the mirror and never starts a check. On `Err` the mirror is still usable, but it
+/// may lack the newest backups, so the operator has to decide whether to go on without them.
+pub async fn catch_up_before_failover(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    task_id: &str,
+    target_db: Option<&str>,
+    op_id: OperationId,
+) -> Result<(), String> {
+    let _request =
+        crate::standby::PromotionRequest::announce(op_id, &cfg.data_dir, task_id, target_db);
+    let summary =
+        execute_standby_mirror_task_with_progress(cfg, catalog, task_id, false, op_id, None).await;
+    catch_up_result(&summary, target_db)
+}
+
+fn catch_up_result(summary: &StandbyTaskRunSummary, target_db: Option<&str>) -> Result<(), String> {
+    let target = target_db.map(str::trim).filter(|t| !t.is_empty());
+    let mut wanted = summary
+        .results
+        .iter()
+        .filter(|r| target.is_none_or(|t| r.target_database.trim().eq_ignore_ascii_case(t)))
+        .peekable();
+    if wanted.peek().is_none() {
+        return Err(summary.failed_dbs.first().map_or_else(
+            || "the backup storage did not answer in time".to_string(),
+            |(_, err)| err.clone(),
+        ));
+    }
+    let problems: Vec<String> = wanted
+        // An online database takes no more backups, so there is nothing to catch up on.
+        .filter(|r| r.sync_action != "refused_promoted")
+        .filter_map(|r| {
+            let reason = match &r.error {
+                Some(err) => err.clone(),
+                None if r.sync_action == "cancelled" => "the transfer was cut off".to_string(),
+                None => return None,
+            };
+            Some(format!("[{}] {reason}", r.target_database))
+        })
+        .collect();
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems.join("; "))
+    }
+}
+
+/// Goes back to an earlier point on the standby server and makes the result the main database.
+pub async fn take_over_from_point(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    task_id: &str,
+    request: &crate::standby::TakeoverRequest,
+    op_id: OperationId,
+    progress: Option<crate::JobProgressHandle>,
+) -> DisasterRestoreOutcome {
+    let failed = |msg: String| DisasterRestoreOutcome {
+        operation_id: op_id,
+        source_database: request.target_database.clone(),
+        target_database: request.target_database.clone(),
+        passed: false,
+        cancelled: false,
+        files_restored: 0,
+        duration_secs: 0,
+        covered_until_utc: None,
+        checkdb_passed: None,
+        summary: msg.clone(),
+        error: Some(msg),
+        target_touched: false,
+    };
+    let cancelled = || DisasterRestoreOutcome {
+        cancelled: true,
+        error: None,
+        ..failed("Cancelled before the database was changed.".to_string())
+    };
+    let Some(task) = cfg
+        .restore_tasks
+        .iter()
+        .find(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+    else {
+        return failed(format!("Standby task '{task_id}' not found."));
+    };
+    let Some(target_conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&task.target_connection_id))
+    else {
+        return failed(format!(
+            "Target DBMS connection '{}' not found.",
+            task.target_connection_id
+        ));
+    };
+
+    // A sync that still runs stops its check and all work on other databases.
+    let _request = crate::standby::PromotionRequest::announce(
+        op_id,
+        &cfg.data_dir,
+        &task.id,
+        Some(&request.target_database),
+    );
+    let _standby_guard = tokio::select! {
+        biased;
+        () = wait_for_operator_cancel(progress.as_ref()) => return cancelled(),
+        guard = crate::standby::STANDBY_LOCK.lock() => guard,
+    };
+    let target_lock = {
+        let target =
+            target_conn.to_database_target(&request.target_database, &JobOptionsConfig::default());
+        let source_id = build_source_id(&target, &request.target_database);
+        crate::lanes::database_lock(&cfg.data_dir, &source_id)
+    };
+    let _isolation = tokio::select! {
+        biased;
+        () = wait_for_operator_cancel(progress.as_ref()) => return cancelled(),
+        guards = async { (crate::lanes::RETENTION_GATE.read().await, target_lock.lock_owned().await) } => guards,
+    };
+    match check_network_gate_with_outage_retry(
+        cfg,
+        executor_outage_policy(cfg),
+        progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(PipelineError::Cancelled) => return cancelled(),
+        Err(err) => return failed(format!("The backup storage cannot be reached: {err}")),
+    }
+    let archiver = SevenZipConfig::discover()
+        .and_then(SevenZipArchiver::new)
+        .ok();
+    let smb_pw = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD");
+    let archive_pw = standby_archive_password(cfg, task);
+    let backend = match open_configured_storage_with_outage_retry(
+        cfg,
+        executor_outage_policy(cfg),
+        smb_pw.as_ref(),
+        None,
+        progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(PipelineError::Cancelled) => return cancelled(),
+        Err(err) => return failed(format!("The backup storage cannot be opened: {err}")),
+    };
+    let lzlab = match crate::config::resolve_verified_lzlab_for_restore(cfg).await {
+        Ok(lz) => lz,
+        Err(err) => {
+            let _ = backend.close().await;
+            return failed(format!("LZLab verification failed: {err}"));
+        }
+    };
+    let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
+        .with_min_free_disk_gb(cfg.server.min_free_disk_gb);
+    let outcome = Box::pin(crate::standby::restore_point_and_take_over(
+        task,
+        target_conn,
+        backend.as_ref(),
+        archiver.as_ref(),
+        lzlab.as_ref(),
+        catalog,
+        &cfg.data_dir,
+        archive_pw.as_ref(),
+        &executor,
+        request,
+        op_id,
+        progress.as_ref(),
+    ))
+    .await;
+    let _ = backend.close().await;
+    if outcome.cancelled {
+        return outcome;
+    }
+    let promoted = if outcome.passed {
+        vec![outcome.target_database.clone()]
+    } else {
+        Vec::new()
+    };
+    let failed_dbs = outcome
+        .error
+        .iter()
+        .map(|err| (outcome.target_database.clone(), err.clone()))
+        .collect();
+    report_promotion(
+        cfg,
+        catalog,
+        &task.name,
+        &target_conn.name,
+        &StandbyPromoteSummary {
+            operation_id: op_id,
+            task_id: task.id.clone(),
+            promoted_dbs: promoted,
+            failed_dbs,
+        },
+    )
+    .await;
+    outcome
+}
+
 /// Executes Emergency Disaster-Recovery Failover (`RESTORE DATABASE [db] WITH RECOVERY`)
 /// for a configured warm-standby task (PostgreSQL mirrors only get the fence against further syncs), writes an audit event, and notifies operators.
 pub async fn promote_standby_mirror_task(
@@ -3666,14 +3898,27 @@ pub async fn promote_standby_mirror_task(
     )
     .await;
 
+    report_promotion(cfg, catalog, &task.name, &target_conn.name, &summary).await;
+
+    summary
+}
+
+/// Writes the result of a takeover to the history and sends it to the operators.
+async fn report_promotion(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    task_name: &str,
+    target_name: &str,
+    summary: &StandbyPromoteSummary,
+) {
     if let Ok(cat) = catalog.lock() {
         let ev = if summary.failed_dbs.is_empty() {
             AuditEvent::success(
-                op_id,
+                summary.operation_id,
                 "standby.promote.complete",
                 format!(
                     "Promoted warm-standby DB(s) ONLINE on '{}': {}",
-                    target_conn.name,
+                    target_name,
                     summary.promoted_dbs.join(", ")
                 ),
             )
@@ -3684,7 +3929,12 @@ pub async fn promote_standby_mirror_task(
                 .map(|(db, e)| format!("[{db}] {e}"))
                 .collect::<Vec<_>>()
                 .join("; ");
-            AuditEvent::failure(op_id, "standby.promote.failed", "E_STANDBY_PROMOTE", detail)
+            AuditEvent::failure(
+                summary.operation_id,
+                "standby.promote.failed",
+                "E_STANDBY_PROMOTE",
+                detail,
+            )
         };
         let _ = cat.record_audit_event(&ev);
     }
@@ -3695,7 +3945,7 @@ pub async fn promote_standby_mirror_task(
                 "WARNING",
                 format!(
                     "DB2WORM FAILOVER PROMOTED ONLINE: '{}' ({})",
-                    task.name, target_conn.name
+                    task_name, target_name
                 ),
                 format!(
                     "Hotspare database(s) promoted to read-write ONLINE, syncs into them have stopped: {}",
@@ -3705,7 +3955,7 @@ pub async fn promote_standby_mirror_task(
         } else {
             (
                 "CRITICAL",
-                format!("DB2WORM FAILOVER PROMOTE FAILED: '{}'", task.name),
+                format!("DB2WORM FAILOVER PROMOTE FAILED: '{}'", task_name),
                 summary
                     .failed_dbs
                     .iter()
@@ -3716,15 +3966,13 @@ pub async fn promote_standby_mirror_task(
         };
         let _ = notifier
             .dispatch_report(&NotificationMessage {
-                operation_id: op_id,
+                operation_id: summary.operation_id,
                 severity: severity.to_string(),
                 title,
                 body,
             })
             .await;
     }
-
-    summary
 }
 
 /// Executes a guided one-time Disaster Recovery restore (Wizard 3) onto a saved DBMS connection
@@ -3808,6 +4056,7 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         summary: "Disaster restore cancelled by operator before database commit (staging cleaned)."
             .to_string(),
         error: None,
+        target_touched: false,
     };
     let make_err = |msg: String| DisasterRestoreOutcome {
         operation_id: op_id,
@@ -3821,6 +4070,7 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         checkdb_passed: None,
         summary: msg.clone(),
         error: Some(msg),
+        target_touched: false,
     };
 
     if progress

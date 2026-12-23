@@ -62,6 +62,10 @@ pub struct StandbyDbState {
     /// the mirror is only rebuilt once no database with that name exists.
     #[serde(default)]
     pub requires_absent_target: bool,
+    /// Started when an operator went back to an earlier point on this server. Until the takeover
+    /// succeeds, the online database is only such a candidate, so another point may replace it.
+    #[serde(default)]
+    pub takeover_candidate_since_utc: Option<DateTime<Utc>>,
 }
 
 impl StandbyDbState {
@@ -100,6 +104,7 @@ impl StandbyDbState {
             newer_backup_expected_by_utc: None,
             seed_failure: None,
             requires_absent_target: false,
+            takeover_candidate_since_utc: None,
         }
     }
 

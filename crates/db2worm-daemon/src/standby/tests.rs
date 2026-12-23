@@ -214,6 +214,7 @@ async fn health_snapshot_custom_scripts_and_standby_plans_work() {
         poll_interval_minutes: 10,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
 
     let norec =
@@ -1276,6 +1277,7 @@ async fn live_standby_sync_checkdb_corruption_and_failover_promote_work_e2e() {
         poll_interval_minutes: 10,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
 
     // Empty WORM folder surfaces clear error
@@ -2020,6 +2022,7 @@ async fn standby_wildcard_records_distinct_restore_tests_persists_partial_lsn_an
         poll_interval_minutes: 10,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
 
     // Run with `archiver = None`! Both DBs sync, CHECKDB runs with NO `CHECKSUM` (avoiding Msg 3187),
@@ -3725,6 +3728,7 @@ async fn standby_fails_closed_on_worm_read_error_lsn_regression_and_wildcard_pro
         poll_interval_minutes: 10,
         verify_checkdb: false,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
     let conn = DbmsConnectionConfig {
         id: "c1".to_string(),
@@ -3873,6 +3877,7 @@ async fn legacy_incremental_move_fallback_and_checkdb_recovery_clear_last_error(
         poll_interval_minutes: 0,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
 
     // 1) Legacy upgrade: manifests AND pre-upgrade state both lack logical_files ->
@@ -4175,6 +4180,7 @@ async fn legacy_incremental_move_fallback_and_checkdb_recovery_clear_last_error(
         poll_interval_minutes: 0,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
     let mut pg_store = StandbyStateStore::default();
     let mut pg_pre = StandbyDbState::empty(
@@ -4880,6 +4886,7 @@ async fn restore_and_standby_precommit_cancel_cleans_staging_and_leaves_target_u
         poll_interval_minutes: 10,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
     let sb_out = execute_standby_task_with_executor_and_progress(
         &task,
@@ -5409,6 +5416,7 @@ async fn standby_mssql_progress_spur1_commit_then_spur2_checkdb_cancel() {
         poll_interval_minutes: 10,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
     let coord = crate::JobCoordinator::new();
 
@@ -5669,6 +5677,7 @@ async fn standby_postgres_progress_and_wildcard_between_dbs_cancel() {
         poll_interval_minutes: 10,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
     let mock1 = MockStandbyExecutor::new();
     let op1 = OperationId::new();
@@ -7018,6 +7027,7 @@ async fn disaster_restore_error_paths_and_rollback_safety() {
         poll_interval_minutes: 15,
         verify_checkdb: false,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
     let pg_prom = promote_standby_task_with_executor(
         &bad_task,
@@ -7242,6 +7252,7 @@ async fn postgres_standby_and_promote_edge_branches() {
         poll_interval_minutes: 15,
         verify_checkdb: true,
         checkdb_hour_utc: None,
+        pause_on_corruption: false,
     };
 
     // 1. Promoted failover fence blocks PostgreSQL overwrite.
@@ -8757,4 +8768,163 @@ async fn mirror_again_never_overwrites_the_promoted_database() {
         }
         assert_eq!(bench.sync().await.sync_action, "up_to_date");
     }
+}
+
+impl StandbyBench {
+    async fn go_back_to(&self, minute: Option<i64>) -> DisasterRestoreOutcome {
+        restore_point_and_take_over(
+            &self.task,
+            &self.conn,
+            &self.backend,
+            Some(&self.archiver),
+            None,
+            &self.catalog,
+            &self.data_dir(),
+            Some(&self.pw),
+            &self.executor,
+            &TakeoverRequest {
+                target_database: "ERP".to_string(),
+                stop_at_utc: minute.map(|m| self.t0 + chrono::Duration::minutes(m)),
+            },
+            OperationId::new(),
+            None,
+        )
+        .await
+    }
+
+    /// A mirror of `erp` that applied a FULL and two LOGs, 20 minutes in total.
+    async fn with_logs() -> Option<Self> {
+        let bench = Self::new(DatabaseEngine::MsSql, "erp", RestoreMirrorMode::NoRecovery)?;
+        bench.publish("erp", BackupKind::Full, 0, 100, 200).await;
+        bench.publish("erp", BackupKind::Log, 10, 200, 300).await;
+        bench.publish("erp", BackupKind::Log, 20, 300, 400).await;
+        assert_eq!(bench.sync().await.sync_action, "full_reseed");
+        Some(bench)
+    }
+}
+
+#[tokio::test]
+async fn going_back_takes_over_only_after_a_clean_check() {
+    let Some(bench) = StandbyBench::with_logs().await else {
+        return;
+    };
+
+    // The chosen state is damaged, too: this server does not take over, another point may be tried.
+    *bench.executor.inject_checkdb_corruption.lock().unwrap() = true;
+    let damaged = bench.go_back_to(Some(15)).await;
+    assert!(!damaged.passed && damaged.target_touched);
+    let state = bench.state("erp");
+    assert_eq!(state.promoted_at_utc, None);
+    assert!(state.takeover_candidate_since_utc.is_some());
+    assert_eq!(state.last_checkdb_passed, Some(false));
+    assert_eq!(
+        state.applied_last_lsn, None,
+        "no sync goes on from the old position"
+    );
+    let refused = bench.sync().await;
+    assert!(refused.error.is_some(), "{}", refused.sync_action);
+    assert!(
+        bench
+            .catalog
+            .lock()
+            .unwrap()
+            .list_restore_tests(10)
+            .unwrap()
+            .iter()
+            .any(check_found_errors)
+    );
+
+    *bench.executor.inject_checkdb_corruption.lock().unwrap() = false;
+    let done = bench.go_back_to(Some(5)).await;
+    assert!(done.passed, "{:?}", done.error);
+    let state = bench.state("erp");
+    assert!(state.promoted_at_utc.is_some());
+    let chosen = bench.t0 + chrono::Duration::minutes(5);
+    assert_eq!(state.covered_until_utc, Some(chosen));
+    let tests = bench
+        .catalog
+        .lock()
+        .unwrap()
+        .list_restore_tests(10)
+        .unwrap();
+    assert!(
+        tests
+            .iter()
+            .any(|t| t.passed && t.target_point_in_time_utc == chosen),
+        "the check counts for the chosen time, not for the end of the log"
+    );
+    assert!(
+        bench
+            .executor
+            .executed_sql
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|sql| sql.contains("STOPAT"))
+    );
+
+    // From now on it is the main database.
+    let sql_count = bench.executor.executed_sql.lock().unwrap().len();
+    let again = bench.go_back_to(None).await;
+    assert!(again.error.unwrap().contains("is not overwritten"));
+    assert_eq!(
+        bench.executor.executed_sql.lock().unwrap().len(),
+        sql_count,
+        "nothing was touched"
+    );
+}
+
+#[tokio::test]
+async fn going_back_leaves_the_mirror_alone_when_it_cannot_start() {
+    let Some(mut bench) = StandbyBench::with_logs().await else {
+        return;
+    };
+    let before = bench.state("erp");
+
+    // No chain reaches this time.
+    let early = bench.go_back_to(Some(-30)).await;
+    assert!(!early.passed && !early.target_touched);
+    assert_eq!(bench.state("erp"), before);
+
+    bench.set_db("erp", TargetDbState::Online);
+    let foreign = bench.go_back_to(None).await;
+    assert!(foreign.error.unwrap().contains("not a mirror any more"));
+    *bench.executor.fail_query_state.lock().unwrap() = true;
+    let offline = bench.go_back_to(None).await;
+    assert!(offline.error.unwrap().contains("nothing was changed"));
+    *bench.executor.fail_query_state.lock().unwrap() = false;
+
+    bench.task.id = "other".to_string();
+    let unknown = bench.go_back_to(None).await;
+    assert!(unknown.error.unwrap().contains("has no database"));
+    bench.task.id = "mirror".to_string();
+    bench.conn.engine = DatabaseEngine::PostgreSql;
+    let postgres = bench.go_back_to(None).await;
+    assert!(postgres.error.unwrap().contains("restore wizard"));
+    bench.conn.engine = DatabaseEngine::MsSql;
+    assert_eq!(bench.state("erp"), before);
+    std::fs::write(bench.data_dir().join(STANDBY_STATE_FILE), "{").unwrap();
+    let unreadable = bench.go_back_to(None).await;
+    assert!(unreadable.error.unwrap().contains("could not be loaded"));
+}
+
+#[tokio::test]
+async fn a_waiting_failover_gets_new_logs_but_never_a_rebuild() {
+    let Some(bench) = StandbyBench::with_logs().await else {
+        return;
+    };
+    let data_dir = bench.data_dir();
+    let _request = PromotionRequest::announce(OperationId::new(), &data_dir, "mirror", Some("erp"));
+    bench.publish("erp", BackupKind::Log, 30, 400, 500).await;
+    assert_eq!(bench.sync().await.error, None);
+    assert_eq!(bench.state("erp").applied_last_lsn.as_deref(), Some("500"));
+
+    // Only a new FULL reaches further, so the copy stays as it is.
+    let sql_count = bench.executor.executed_sql.lock().unwrap().len();
+    bench.publish("erp", BackupKind::Full, 40, 900, 950).await;
+    let kept = bench.sync().await;
+    assert_eq!(kept.sync_action, "kept_for_failover");
+    assert!(kept.error.unwrap().starts_with(NEEDS_REBUILD));
+    assert_eq!(bench.executor.executed_sql.lock().unwrap().len(), sql_count);
+    assert_eq!(bench.state("erp").applied_last_lsn.as_deref(), Some("500"));
 }

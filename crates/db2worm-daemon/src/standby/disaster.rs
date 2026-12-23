@@ -29,6 +29,9 @@ pub struct DisasterRestoreOutcome {
     pub checkdb_passed: Option<bool>,
     pub summary: String,
     pub error: Option<String>,
+    /// The restore began to change the target database, so whatever was there before is gone.
+    #[serde(default)]
+    pub target_touched: bool,
 }
 
 pub(super) fn attach_mssql_stopat_clause(
@@ -150,6 +153,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
         checkdb_passed: None,
         summary: "Disaster restore cancelled by operator before database commit (temporary staging files cleaned).".to_string(),
         error: None,
+        target_touched: false,
     }
     };
     let fail = |msg: String| -> DisasterRestoreOutcome {
@@ -174,6 +178,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
             checkdb_passed: None,
             summary: msg.clone(),
             error: Some(msg),
+            target_touched: progress.is_some_and(|p| p.cancel_handle().protected_phase().is_some()),
         }
     };
 
@@ -780,7 +785,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 ""
             };
             let summary_text = format!(
-                "Disaster Recovery restored '{source_db}' -> '{target_db}' ({executed_steps} file(s), covered until {covered_iso}, RTO {dur}s): {checkdb_note}{dst_note}",
+                "{RESTORED_AND_CHECKED} '{source_db}' -> '{target_db}' ({executed_steps} file(s), covered until {covered_iso}, RTO {dur}s): {checkdb_note}{dst_note}",
             );
             // Only record a verified restore-test entry when DBCC CHECKDB actually ran;
             // skipping CHECKDB restores the DB without claiming verified integrity.
@@ -789,7 +794,9 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                     catalog,
                     op_id,
                     source_db,
-                    plan.covered_until_utc,
+                    // A log can reach further than the state that was checked.
+                    req.stop_at_utc
+                        .map_or(plan.covered_until_utc, |t| t.min(plan.covered_until_utc)),
                     dur,
                     executed_steps,
                     chk_ok,
@@ -821,6 +828,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 checkdb_passed,
                 summary: summary_text.clone(),
                 error: if passed { None } else { Some(summary_text) },
+                target_touched: true,
             }
         }
         DatabaseEngine::PostgreSql => {
@@ -917,6 +925,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                         checkdb_passed: Some(true),
                         summary: summary_text,
                         error: None,
+                        target_touched: true,
                     }
                 }
                 Err(err) => {

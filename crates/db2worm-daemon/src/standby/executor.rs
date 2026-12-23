@@ -351,7 +351,7 @@ pub(super) async fn resolve_mssql_relocate_dirs(
     Ok((data_clean, log_clean))
 }
 
-fn save_standby_state_logged(state_store: &StandbyStateStore, data_dir: &Path) {
+pub(super) fn save_standby_state_logged(state_store: &StandbyStateStore, data_dir: &Path) {
     if let Err(err) = state_store.save(data_dir) {
         warn!(error = %err, "Failed persisting standby_state.json (#113)");
     }
@@ -1436,6 +1436,14 @@ async fn execute_single_mssql_standby_db_with_progress(
                 Err(PreCommitError::Failed(format!(
                     "Target database '{target_db}' already exists ({db_state:?}) and overwrite_existing = false"
                 )))
+            } else if db_state != TargetDbState::NotFound
+                && is_waiting_for(data_dir, &task.id, target_db)
+            {
+                // A rebuild would destroy the copy that is about to take over.
+                sync_action = "kept_for_failover".to_string();
+                Err(PreCommitError::Failed(format!(
+                    "{NEEDS_REBUILD} '{target_db}' ({reason}). It was not started, so the copy stays as it is."
+                )))
             } else if !force_verify
                 && let Some(prev) = prev_state.as_ref()
                 && let Some(last_error) = prev.last_error.clone()
@@ -1737,6 +1745,7 @@ async fn execute_single_mssql_standby_db_with_progress(
         cur_state.applied_backup_id = latest_backup_id;
         cur_state.covered_until_utc = Some(plan.covered_until_utc);
         cur_state.applied_restore_mode = Some(task.restore_mode);
+        cur_state.takeover_candidate_since_utc = None;
     }
     let covered_until_utc = plan.covered_until_utc;
     let plan = &newest_plan;
@@ -1764,6 +1773,7 @@ async fn execute_single_mssql_standby_db_with_progress(
     let mut final_error = None;
 
     if !progress.is_some_and(crate::JobProgressHandle::is_cancelled)
+        && !is_waiting_for(data_dir, &task.id, target_db)
         && should_run_checkdb(
             task,
             prev_state.as_ref(),
@@ -1973,7 +1983,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                     )
                 } else {
                     format!(
-                        "DBCC CHECKDB CORRUPTION DETECTED on '{source_db}' ({} issue(s)): {}",
+                        "{CORRUPTION_FOUND} on '{source_db}' ({} issue(s)): {}",
                         report.issues.len(),
                         report.summary
                     )
@@ -2720,6 +2730,38 @@ pub(super) fn record_standby_restore_test(
             )
         };
         let _ = cat.record_audit_event(&ev);
+    }
+}
+
+/// Start of the result when a check ran to the end and found errors, unlike a check that could not
+/// run, for example for lack of space.
+pub(crate) const CORRUPTION_FOUND: &str = "DBCC CHECKDB CORRUPTION DETECTED";
+
+/// Start of the error when only a rebuild would bring the newest backups into a mirror that is about
+/// to take over.
+pub(crate) const NEEDS_REBUILD: &str =
+    "The newest backups can only be applied by rebuilding the mirror";
+
+/// Start of the result of a point-in-time restore whose check ran to the end.
+pub(super) const RESTORED_AND_CHECKED: &str = "Disaster Recovery restored";
+
+/// Whether a recorded check found errors in the database itself.
+pub(crate) fn check_found_errors(test: &RestoreTestRecord) -> bool {
+    !test.passed
+        && [CORRUPTION_FOUND, RESTORED_AND_CHECKED]
+            .iter()
+            .any(|start| test.summary.starts_with(start))
+}
+
+impl StandbyDbRunResult {
+    /// Whether the check of this run found errors in the database itself.
+    #[must_use]
+    pub fn found_corruption(&self) -> bool {
+        self.checkdb_passed == Some(false)
+            && self
+                .checkdb_summary
+                .as_deref()
+                .is_some_and(|s| s.starts_with(CORRUPTION_FOUND))
     }
 }
 

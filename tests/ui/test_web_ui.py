@@ -329,9 +329,10 @@ class StandbyTests(PageChecks, LabTestCase):
 
     def test_takeover_needs_a_deliberate_second_step(self):
         page = self.open("/standby", "de")
-        takeover = page.locator("details", has_text="Hauptserver ausgefallen").first
-        expect(takeover).to_be_visible()
-        self.assertIsNone(takeover.get_attribute("open"))
+        page.get_by_role("button", name="Hauptserver ausgefallen").click()
+        expect(page.locator("#takeover-newest")).to_be_visible()
+        expect(page.locator("[name=confirm_promote]")).not_to_be_checked()
+        expect(page.locator("#takeover-submit")).to_be_disabled()
 
     def test_wizard_checks_every_new_full_backup_unless_an_hour_is_given(self):
         page = self.open("/setup?wizard=hotspare", "en")
