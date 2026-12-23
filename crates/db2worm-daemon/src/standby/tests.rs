@@ -8923,8 +8923,26 @@ async fn a_waiting_failover_gets_new_logs_but_never_a_rebuild() {
     let sql_count = bench.executor.executed_sql.lock().unwrap().len();
     bench.publish("erp", BackupKind::Full, 40, 900, 950).await;
     let kept = bench.sync().await;
-    assert_eq!(kept.sync_action, "kept_for_failover");
+    assert_eq!(kept.sync_action, "up_to_date");
     assert!(kept.error.unwrap().starts_with(NEEDS_REBUILD));
     assert_eq!(bench.executor.executed_sql.lock().unwrap().len(), sql_count);
     assert_eq!(bench.state("erp").applied_last_lsn.as_deref(), Some("500"));
+
+    // Without LOGs every new FULL means a rebuild.
+    let Some(bench) =
+        StandbyBench::new(DatabaseEngine::MsSql, "erp", RestoreMirrorMode::NoRecovery)
+    else {
+        return;
+    };
+    bench.publish("erp", BackupKind::Full, 0, 100, 200).await;
+    assert_eq!(bench.sync().await.sync_action, "full_reseed");
+    bench.publish("erp", BackupKind::Full, 40, 900, 950).await;
+    let data_dir = bench.data_dir();
+    let request = PromotionRequest::announce(OperationId::new(), &data_dir, "mirror", Some("erp"));
+    let kept = bench.sync().await;
+    assert_eq!(kept.sync_action, "kept_for_failover");
+    assert!(kept.error.unwrap().starts_with(NEEDS_REBUILD));
+    assert_eq!(bench.state("erp").applied_last_lsn.as_deref(), Some("200"));
+    drop(request);
+    assert_eq!(bench.sync().await.sync_action, "full_reseed");
 }

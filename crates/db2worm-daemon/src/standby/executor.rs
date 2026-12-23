@@ -1748,6 +1748,12 @@ async fn execute_single_mssql_standby_db_with_progress(
         cur_state.takeover_candidate_since_utc = None;
     }
     let covered_until_utc = plan.covered_until_utc;
+    // Otherwise the mirror waits for the next LOG, which never comes from a lost main server.
+    let misses_newest = is_waiting_for(data_dir, &task.id, target_db)
+        && newest_plan
+            .steps
+            .last()
+            .is_some_and(|newest| newest.last_lsn > latest_step.last_lsn);
     let plan = &newest_plan;
     let full_step = &plan.steps[0];
     cur_state.last_sync_utc = Some(now_utc);
@@ -1770,7 +1776,11 @@ async fn execute_single_mssql_standby_db_with_progress(
     let mut checkdb_ran = false;
     let mut checkdb_passed = None;
     let mut checkdb_summary = None;
-    let mut final_error = None;
+    let mut final_error = misses_newest.then(|| {
+        format!(
+            "{NEEDS_REBUILD} '{target_db}', because the storage holds a newer FULL or DIFF without the LOGs before it. The rebuild was not started, so the copy stays as it is."
+        )
+    });
 
     if !progress.is_some_and(crate::JobProgressHandle::is_cancelled)
         && !is_waiting_for(data_dir, &task.id, target_db)
