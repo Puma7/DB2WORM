@@ -1108,6 +1108,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_jobs_count_for_lzlab_encryption_and_the_legacy_schedule() {
+        use crate::jobs::ArchiveFormat;
+        let with = |change: fn(&mut crate::file_jobs::FileJobConfig)| {
+            let mut job = crate::file_jobs::FileJobConfig {
+                id: "images".to_string(),
+                name: "Images".to_string(),
+                folders: vec![std::env::temp_dir()],
+                ..Default::default()
+            };
+            change(&mut job);
+            DaemonConfig {
+                encrypt_archives: false,
+                file_jobs: vec![job],
+                ..DaemonConfig::default()
+            }
+        };
+        assert!(DaemonConfig::default().runs_legacy_schedule());
+        assert!(!with(|_| {}).runs_legacy_schedule());
+        assert!(!with(|_| {}).uses_lzlab());
+        assert!(with(|j| j.format = ArchiveFormat::LzLab).uses_lzlab());
+
+        // Production needs the exported key as soon as one active job encrypts.
+        let is_valid = |mut cfg: DaemonConfig| {
+            cfg.mode = OperatingMode::Production;
+            cfg.validate().is_ok()
+        };
+        assert!(!is_valid(with(|_| {})));
+        assert!(is_valid(with(|j| j.encrypt = false)));
+        assert!(is_valid(with(|j| j.enabled = false)));
+    }
+
+    #[test]
     fn only_an_unused_server_gets_the_time_zone_of_the_machine() {
         let mut cfg = DaemonConfig::default();
         cfg.server.timezone = "Europe/Berlin".to_string();
