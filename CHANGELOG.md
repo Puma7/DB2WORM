@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.29] - 2026-12-23
+
 ### Added
 - **Minimum Lock Period in the Watcher (`db2worm-watch`):** `--min-worm-lock-days` / `DB2WORM_MIN_WORM_LOCK_DAYS` sets the shortest acceptable WORM lock on the watcher itself. On S3 it compares the live lock with the upload time recorded by the storage and raises an alarm if new backups are locked for a shorter time, even if the manifest says the same. On a NAS, backups must stay locked until the minimum and the date in the manifest have passed; the watcher cannot read the end date there. Existing S3 backups with a shorter lock are reported until they are older than the minimum.
 - **Confirmation and Alert for a Weaker WORM Lock (`db2worm-daemon`):** Lowering the lock period, or changing S3 from Compliance to Governance, now needs a confirmation in the settings and the setup wizard once backups exist. A critical alert goes out over the channels configured before the change, also when an older configuration is restored in the web UI. Changes made directly in `db2worm.toml` or with `db2wormd config rollback` are not reported.
