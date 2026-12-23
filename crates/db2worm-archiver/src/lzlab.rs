@@ -59,8 +59,13 @@ pub const LZLAB_EXPECTED_RECOVERY_FORMAT: &str = "LZLR01";
 pub const LZLAB_ENCRYPTED_ARCHIVE_FORMAT: &str = "LZLAB02";
 /// Recovery format of encrypted archives. Checking and repairing work without the password.
 pub const LZLAB_ENCRYPTED_RECOVERY_FORMAT: &str = "LZLR02";
-/// Cipher of encrypted archives (the default of LZLab, named explicitly in every call).
+/// Cipher that is named for programs without an automatic choice (LZLab 0.9.0).
 pub const LZLAB_CIPHER: &str = "aes-256-gcm";
+/// Lets LZLab take the faster cipher on this machine: AES-256-GCM with AES instructions,
+/// XChaCha20-Poly1305 without. Only programs that report `cipher_auto` know this value.
+pub const LZLAB_CIPHER_AUTO: &str = "auto";
+/// Ciphers that an encrypted archive may use. LZLab reads both since 0.9.0.
+pub const LZLAB_ACCEPTED_CIPHERS: [&str; 2] = [LZLAB_CIPHER, "xchacha20-poly1305"];
 /// Turns the archive password into the key that protects the random data key of each archive.
 pub const LZLAB_KDF: &str = "argon2id";
 /// Longest password in bytes that LZLab reads.
@@ -315,6 +320,9 @@ pub struct LzLabCapabilities {
     /// Ciphers for encrypted archives (CLI 4).
     #[serde(default)]
     pub ciphers: Vec<String>,
+    /// Cipher that `--cipher auto` takes on this machine. Missing in programs without that choice.
+    #[serde(default)]
+    pub cipher_auto: Option<String>,
     /// Key derivations for encrypted archives (CLI 4).
     #[serde(default)]
     pub kdf: Vec<String>,
@@ -464,6 +472,15 @@ impl LzLabCapabilities {
             && has(&self.recovery, LZLAB_ENCRYPTED_RECOVERY_FORMAT)
             && has(&self.ciphers, LZLAB_CIPHER)
             && has(&self.kdf, LZLAB_KDF)
+    }
+
+    /// Value for `--cipher` when an archive is encrypted.
+    #[must_use]
+    pub fn archive_cipher(&self) -> &'static str {
+        match self.cipher_auto.as_deref() {
+            Some(cipher) if LZLAB_ACCEPTED_CIPHERS.contains(&cipher) => LZLAB_CIPHER_AUTO,
+            _ => LZLAB_CIPHER,
+        }
     }
 
     /// Returns `true` iff this LZLab binary supports LZ4 packing and decoding (`codecs` includes
@@ -826,7 +843,10 @@ impl LzLabPackReceipt {
         }
         // Both fields are printed only for encrypted archives. A single one is never valid.
         let encrypted = stdout.contains("encryption=") || stdout.contains("kdf=");
-        if encrypted && (field("encryption")? != LZLAB_CIPHER || field("kdf")? != LZLAB_KDF) {
+        if encrypted
+            && (!LZLAB_ACCEPTED_CIPHERS.contains(&field("encryption")?)
+                || field("kdf")? != LZLAB_KDF)
+        {
             return Err(LzLabError::VerificationFailed(format!(
                 "LZLab pack-verified used an unexpected encryption: {}",
                 stdout.trim()
@@ -1429,7 +1449,7 @@ impl LzLabArchiver {
         if password.is_some() {
             cmd.arg("--passphrase-stdin")
                 .arg("--cipher")
-                .arg(LZLAB_CIPHER);
+                .arg(caps.archive_cipher());
         }
         self.push_global_options(&mut cmd, audit_threads);
         cmd.arg(profile.as_str())
@@ -4185,6 +4205,7 @@ mod tests {
             archive: "LZLAB01".to_string(),
             archives: Vec::new(),
             ciphers: Vec::new(),
+            cipher_auto: None,
             kdf: Vec::new(),
             adaptive: false,
             hybrid: false,
@@ -4930,6 +4951,7 @@ fn main() {
             archive: LZLAB_EXPECTED_ARCHIVE_FORMAT.to_string(),
             archives: Vec::new(),
             ciphers: Vec::new(),
+            cipher_auto: None,
             kdf: Vec::new(),
             adaptive: false,
             hybrid: false,
@@ -5380,6 +5402,18 @@ fn main() {
         assert_eq!(caps.recovery, ["LZLR01", "LZLR02"]);
         caps.validate_contract().unwrap();
 
+        // 0.9.0 does not know `--cipher auto`. A choice that nobody reviewed is not used.
+        assert_eq!(caps.archive_cipher(), "aes-256-gcm");
+        for (reported, expected) in [
+            ("aes-256-gcm", "auto"),
+            ("xchacha20-poly1305", "auto"),
+            ("aes-128-gcm", "aes-256-gcm"),
+        ] {
+            let mut newer = caps.clone();
+            newer.cipher_auto = Some(reported.to_string());
+            assert_eq!(newer.archive_cipher(), expected);
+        }
+
         for change in [
             |c: &mut LzLabCapabilities| c.cli = 3,
             |c: &mut LzLabCapabilities| c.exit_codes = 1,
@@ -5461,7 +5495,20 @@ fn main() {
                 sidecar_bytes: 4,
             }
         );
+        let sealed = |cipher: &str, kdf: &str| {
+            format!("{good} encryption={cipher} kdf={kdf}").replace('\n', "")
+        };
+        for cipher in LZLAB_ACCEPTED_CIPHERS {
+            assert!(
+                LzLabPackReceipt::parse(&sealed(cipher, LZLAB_KDF))
+                    .unwrap()
+                    .encrypted
+            );
+        }
         for bad in [
+            sealed("aes-128-gcm", LZLAB_KDF),
+            sealed("auto", LZLAB_KDF),
+            sealed(LZLAB_CIPHER, "hkdf-sha256"),
             String::new(),
             good.replace("verified_pair=true", "verified_pair=false"),
             good.replace("verified_pair=true ", ""),
