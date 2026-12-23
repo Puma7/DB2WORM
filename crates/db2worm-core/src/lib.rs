@@ -1,6 +1,7 @@
 pub mod disk;
 pub mod error;
 pub mod file_index;
+pub mod file_job;
 pub mod hash;
 pub mod i18n;
 pub mod manifest;
@@ -2019,10 +2020,16 @@ mod tests {
             ..file_backup.clone()
         };
         assert!(log_of_files.validate().is_err());
-        let files_with_lsn = BackupManifest {
-            mssql_lsn: Some(MsSqlLsnMetadata::default()),
+        let mssql_with_lsn = BackupManifest {
+            engine: DatabaseEngine::MsSql,
+            mssql_lsn: valid_manifest().mssql_lsn,
             ..file_backup
         };
+        let files_with_lsn = BackupManifest {
+            engine: DatabaseEngine::Files,
+            ..mssql_with_lsn.clone()
+        };
+        assert!(mssql_with_lsn.validate().is_ok());
         assert!(files_with_lsn.validate().is_err());
 
         let mut ok_hybrid = v2_lzl.clone();

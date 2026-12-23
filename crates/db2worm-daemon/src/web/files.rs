@@ -210,7 +210,9 @@ fn job_views(
                 last_backup: fmt_opt_time(clock, last),
                 next_run: fmt_opt_time(
                     clock,
-                    job.enabled.then(|| job.next_run(cfg, Utc::now())).flatten(),
+                    job.enabled
+                        .then(|| crate::file_jobs::next_run(job, cfg, Utc::now()))
+                        .flatten(),
                 ),
                 stored: format_bytes_human(
                     rows_of(rows, &job.id)

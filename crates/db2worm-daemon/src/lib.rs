@@ -3544,7 +3544,7 @@ pub async fn run_daemon_server_with_ready(
 
                     if cfg_snap.server.role != ServerRole::Hotspare {
                         for job in cfg_snap.file_jobs.iter().filter(|j| j.enabled) {
-                            if job.is_due(&cfg_snap, last_evaluated, now) {
+                            if file_jobs::is_due(job, &cfg_snap, last_evaluated, now) {
                                 info!(job_id = %job.id, "Dispatching scheduled file backup");
                                 dispatch_scheduled_run(
                                     &sched_state,
