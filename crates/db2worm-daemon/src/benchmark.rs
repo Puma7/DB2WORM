@@ -1482,7 +1482,14 @@ pub(crate) struct PackBench {
     lzlab_can_encrypt: bool,
     seven_zip: Option<SevenZipConfig>,
     /// Time in ms that a program needs whatever the size: process start, self-check, key derivation.
-    startup_ms: Vec<(PackFamily, u64)>,
+    startup_ms: Vec<(StartupKind, u64)>,
+}
+
+/// Runs with the same fixed cost: the archive format, and whether LZLab adds repair data to it.
+type StartupKind = (ArchiveFormat, bool);
+
+const fn startup_kind(spec: &BenchmarkProfileSpec) -> StartupKind {
+    (spec.format, spec.parity_k.is_some())
 }
 
 impl PackBench {
@@ -1498,20 +1505,28 @@ impl PackBench {
         fs::write(&tiny_path, [0u8; SAMPLE_PAGE_BYTES])
             .map_err(|e| format!("create startup sample: {e}"))?;
         let sample_path = std::mem::replace(&mut self.sample_path, tiny_path);
-        for family in PackFamily::ALL {
-            if !specs.iter().any(|s| PackFamily::of(s.format) == family) {
+        for spec in specs {
+            let kind = startup_kind(spec);
+            if self.startup_ms.iter().any(|(known, _)| *known == kind) {
                 continue;
             }
+            let probe = BenchmarkProfileSpec {
+                parity_k: spec.parity_k,
+                format: spec.format,
+                ..PackFamily::of(spec.format).test_spec()
+            };
             let mut fastest = u64::MAX;
             for _ in 0..2 {
                 // A program that fails here fails again below, where the error is reported.
-                if let Ok(run) = self.pack_once(&family.test_spec(), threads, control).await {
+                if let Ok(run) = self.pack_once(&probe, threads, control).await {
                     fastest = fastest.min(run.duration_ms);
                 }
             }
-            if fastest != u64::MAX {
-                self.startup_ms.push((family, fastest));
+            if control.is_cancelled() {
+                break;
             }
+            self.startup_ms
+                .push((kind, if fastest == u64::MAX { 0 } else { fastest }));
         }
         self.sample_path = sample_path;
         Ok(())
@@ -1528,7 +1543,7 @@ impl PackBench {
         let startup_ms = self
             .startup_ms
             .iter()
-            .find(|(family, _)| *family == PackFamily::of(spec.format))
+            .find(|(kind, _)| *kind == startup_kind(spec))
             .map_or(0, |(_, ms)| *ms);
         result.set_duration(
             without_startup(result.duration_ms, startup_ms),
@@ -2872,6 +2887,26 @@ mod tests {
         assert!(tests.iter().all(|t| t.family == PackFamily::SevenZip));
         // One entry per thread count, and one for the profile itself.
         assert_eq!(run.matrix.skipped.len(), tests.len() + 1);
+
+        // ZIP, 7z and 7z with repair data have different fixed costs.
+        let mut bench = bench;
+        let zip = BenchmarkProfileSpec::simple(ArchiveFormat::Zip, 3);
+        let with_parity = BenchmarkProfileSpec {
+            parity_k: Some(LZLAB_DEFAULT_PARITY_K),
+            ..specs[1]
+        };
+        let all = [specs[1], zip, zip, with_parity];
+        bench.measure_startup(&all, 1, &control).await.unwrap();
+        let kinds: Vec<_> = bench.startup_ms.iter().map(|(kind, _)| *kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                (ArchiveFormat::SevenZip, false),
+                (ArchiveFormat::Zip, false),
+                (ArchiveFormat::SevenZip, true)
+            ]
+        );
+        assert!(bench.startup_ms[0].1 > 0 && bench.startup_ms[1].1 > 0);
 
         steps.lock().unwrap().clear();
         let err = run_matrix(&bench, &specs, None, Duration::ZERO, &control)
