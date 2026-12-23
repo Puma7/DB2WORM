@@ -395,6 +395,12 @@ pub struct BackgroundJobStatus {
     /// Live byte-level upload / remote SHA-256 verification telemetry when transferring to WORM storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<TransferProgressSnapshot>,
+    /// What the run was started for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<RunKind>,
+    /// A finished standby sync without news. It leaves the list with the next sync of its mirror.
+    #[serde(skip)]
+    is_quiet_sync: bool,
     /// What the database server does during a restore or a check, and how far it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_progress: Option<DbProgress>,
@@ -459,6 +465,8 @@ impl BackgroundJobStatus {
             cancel_requested: false,
             updated_at_utc: Some(now),
             transfer: None,
+            kind: None,
+            is_quiet_sync: false,
             db_progress: None,
             network_path: None,
             network_relayed: false,
@@ -984,6 +992,17 @@ impl JobProgressHandle {
             }
             entry.updated_at_utc = Some(Utc::now());
         }
+    }
+
+    /// Whether bytes moved to or from the storage within the last seconds.
+    pub(crate) fn is_transferring(&self) -> bool {
+        let g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        g.get(&self.op_id.to_string())
+            .and_then(|entry| entry.transfer.as_ref())
+            .is_some_and(|tr| {
+                tr.bytes_done < tr.total_bytes
+                    && Utc::now() - tr.last_progress_utc < chrono::Duration::seconds(10)
+            })
     }
 
     pub fn set_transport_detail(&self, detail: Option<String>) {
@@ -1890,9 +1909,11 @@ impl JobCoordinator {
                     .clone()
                     .or_else(|| entry.job_id.clone())
                     .unwrap_or_else(|| format!("{:?}", entry.action));
+                let kind = RunKind::of(entry.action, dedup_key);
+                entry.kind = Some(kind);
                 entry.recorder = Some(RunRecorder::start(
                     entry.action,
-                    RunKind::of(entry.action, dedup_key),
+                    kind,
                     entry.job_name.clone(),
                 ));
                 entry.has_run_profile = true;
@@ -2009,12 +2030,27 @@ impl JobCoordinator {
             .unwrap_or_else(|p| p.into_inner())
             .get(&op_id.to_string())
             .and_then(|entry| entry.recorder.clone());
-        let is_profile_stored = recorder.is_some_and(|recorder| {
-            store_run_profile(catalog, op_id, &recorder.finish(final_state))
-        });
+        let profile = recorder.map(|recorder| recorder.finish(final_state));
+        let is_profile_stored = profile
+            .as_ref()
+            .is_some_and(|profile| store_run_profile(catalog, op_id, profile));
+        let is_sync = profile
+            .as_ref()
+            .is_some_and(|profile| profile.kind() == RunKind::Standby);
         let now = Utc::now();
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if is_sync {
+            // A mirror looks for new backups every few minutes. Without this, those runs push
+            // everything else out of the list.
+            let mirror = g
+                .get(&op_id.to_string())
+                .and_then(|entry| entry.job_id.clone());
+            g.retain(|_, entry| !(entry.is_quiet_sync && entry.job_id == mirror));
+            let mut order = self.job_order.lock().unwrap_or_else(|p| p.into_inner());
+            order.retain(|key| g.contains_key(key));
+        }
         if let Some(entry) = g.get_mut(&op_id.to_string()) {
+            entry.is_quiet_sync = is_sync && profile.is_some_and(|profile| profile.is_minor());
             entry.recorder = None;
             entry.has_run_profile = is_profile_stored;
             entry.state = final_state.to_string();
@@ -3720,6 +3756,78 @@ mod watermark_tests {
         );
     }
 
+    #[test]
+    fn only_the_newest_sync_without_news_stays_in_the_list() {
+        let coord = JobCoordinator::new();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        let run = |mirror: &str, dedup_key: &str, phase: &str, failed: bool| {
+            let op_id = OperationId::new();
+            let action = ScheduledAction::RestoreTest;
+            let entry = BackgroundJobStatus::new_queued(
+                op_id,
+                action,
+                Some(mirror.to_string()),
+                None,
+                true,
+            );
+            coord.record_job_entry(op_id, entry);
+            coord.mark_running(op_id, dedup_key, &catalog);
+            let progress = coord.make_progress_handle(op_id, JobCancelHandle::new());
+            progress.set_phase(phase, None);
+            let summary = ActionRunSummary {
+                operation_id: op_id,
+                action,
+                succeeded_dbs: Vec::new(),
+                failed_dbs: if failed {
+                    vec![("shop".to_string(), "no space".to_string())]
+                } else {
+                    Vec::new()
+                },
+                preflight_warnings: Vec::new(),
+                alert_decision: "none".to_string(),
+                dead_man_pinged: false,
+            };
+            coord.finish_job_entry(op_id, summary, &catalog);
+            op_id
+        };
+        let sync = |mirror: &str, phase: &str, failed: bool| {
+            run(mirror, &format!("standby:{mirror}:false"), phase, failed)
+        };
+        let checked = sync("a", run_profile::PHASE_CHECKDB, false);
+        let test = run("a", "job:a:restore_test", "reconstructing", false);
+        let replaced = sync("a", "reconstructing", false);
+        let other_mirror = sync("b", "reconstructing", false);
+        let failed = sync("a", "reconstructing", true);
+        sync("a", "reconstructing", false);
+        let newest = sync("a", "reconstructing", false);
+
+        let snapshot = coord.list_jobs_snapshot(30);
+        let mut listed: Vec<_> = snapshot.jobs.iter().map(|j| j.operation_id).collect();
+        let mut expected = vec![checked, test, other_mirror, failed, newest];
+        listed.sort_by_key(ToString::to_string);
+        expected.sort_by_key(ToString::to_string);
+        assert_eq!(listed, expected);
+        assert!(
+            !coord
+                .job_order
+                .lock()
+                .unwrap()
+                .contains(&replaced.to_string())
+        );
+        // The history keeps every run.
+        assert!(
+            catalog
+                .lock()
+                .unwrap()
+                .has_run_profile(&replaced.to_string())
+                .unwrap()
+        );
+        assert_eq!(
+            coord.job_status(newest).unwrap().kind,
+            Some(RunKind::Standby)
+        );
+    }
+
     #[tokio::test]
     async fn a_finished_run_leaves_its_steps_in_the_catalog() {
         let dir = tempfile::tempdir().unwrap();
@@ -4078,6 +4186,9 @@ mod watermark_tests {
         let t1 = st1.transfer.unwrap();
         assert_eq!(t1.direction, "upload");
         assert_eq!(t1.bytes_done, 50);
+        assert!(progress.is_transferring());
+        progress.update_transfer_progress(db2worm_storage::TransferDirection::Upload, 100, 100);
+        assert!(!progress.is_transferring());
         assert_eq!(
             t1.network_path.as_deref(),
             Some("Direct (192.168.1.50:41641)")

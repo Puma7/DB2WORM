@@ -646,7 +646,7 @@ pub async fn run_doctor_with_options(
                 .as_ref()
                 .is_some_and(db2worm_tailscale::TailscaleLinkMode::is_relayed)
             {
-                " — Action: Open UDP 41641 on server/hoster firewall (e.g. Hetzner Robot) or NAS router, then run Settings -> Diagnose Tailscale Direct Link."
+                " — After a pause the first packets often take the relay; it only matters if a running transfer still uses it. Action: Open UDP 41641 on server/hoster firewall (e.g. Hetzner Robot) or NAS router, then run Settings -> Diagnose Tailscale Direct Link."
             } else {
                 ""
             };
@@ -1120,6 +1120,7 @@ pub async fn run_doctor_with_options(
             check_env_missing(env_name, &mut missing_required_secrets);
         }
     }
+    let mut lacks_main_server_password = false;
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
         let linked_job = task
             .source_job_id
@@ -1136,6 +1137,9 @@ pub async fn run_doctor_with_options(
                 };
                 check_env_missing(env_name, &mut missing_required_secrets);
             }
+        } else if cfg.server.role == ServerRole::Hotspare {
+            // Only the main server knows whether it encrypts.
+            lacks_main_server_password = !secrets.is_configured("DB2WORM_7Z_PASSWORD");
         } else if cfg.encrypt_archives {
             check_env_missing("DB2WORM_7Z_PASSWORD", &mut missing_required_secrets);
         }
@@ -1508,6 +1512,31 @@ pub async fn run_doctor_with_options(
     .unwrap_or_else(|e| Err(format!("standby state check panicked: {e}")));
     match sb_res {
         Ok(store) => {
+            if lacks_main_server_password {
+                let mirrors_work = cfg.restore_tasks.iter().filter(|t| t.enabled).all(|t| {
+                    let databases = store.entries_for_task(&t.id);
+                    !databases.is_empty()
+                        && databases
+                            .iter()
+                            .all(|db| db.covered_until_utc.is_some() && db.last_error.is_none())
+                });
+                let (status, detail) = if mirrors_work {
+                    (
+                        CheckStatus::Ok,
+                        "No archive password is stored and the last sync succeeded. It is only needed once the main server encrypts its backups",
+                    )
+                } else {
+                    (
+                        CheckStatus::Warn,
+                        "No archive password is stored. If the main server encrypts its backups, save its password as DB2WORM_7Z_PASSWORD (standby wizard, step 3)",
+                    )
+                };
+                checks.push(DoctorCheck {
+                    name: "standby_archive_password".to_string(),
+                    status,
+                    detail: detail.to_string(),
+                });
+            }
             if !cfg.restore_tasks.is_empty() || !store.entries.is_empty() {
                 checks.push(DoctorCheck {
                     name: "standby_state".to_string(),
@@ -2403,6 +2432,61 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_standby_needs_no_archive_password_while_its_syncs_work() {
+        let dir = tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: true,
+            ..Default::default()
+        };
+        cfg.server.role = ServerRole::Hotspare;
+        cfg.storage.local_path = Some(dir.path().join("nas"));
+        cfg.restore_tasks = vec![crate::jobs::RestoreMirrorTaskConfig {
+            id: "mirror".to_string(),
+            enabled: true,
+            ..Default::default()
+        }];
+        let password_check = async |cfg: &DaemonConfig| {
+            let report = run_doctor(cfg, Locale::En).await;
+            assert!(
+                report
+                    .checks
+                    .iter()
+                    .any(|c| c.name == "secrets" && c.status == CheckStatus::Ok)
+            );
+            let check = report
+                .checks
+                .into_iter()
+                .find(|c| c.name == "standby_archive_password");
+            check.map(|c| c.status)
+        };
+        assert_eq!(password_check(&cfg).await, Some(CheckStatus::Warn));
+
+        let synced = |last_error: Option<&str>| {
+            let mut store = crate::standby::StandbyStateStore::default();
+            store.upsert(crate::standby::StandbyDbState {
+                covered_until_utc: Some(Utc::now()),
+                last_error: last_error.map(str::to_string),
+                ..crate::standby::StandbyDbState::empty(
+                    "mirror",
+                    "shop",
+                    "shop",
+                    "shop",
+                    DatabaseEngine::MsSql,
+                )
+            });
+            store.save(&cfg.data_dir).unwrap();
+        };
+        synced(None);
+        assert_eq!(password_check(&cfg).await, Some(CheckStatus::Ok));
+        synced(Some("is encrypted and needs the archive password"));
+        assert_eq!(password_check(&cfg).await, Some(CheckStatus::Warn));
+        crate::secrets::save_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD", "Main-Server-1").unwrap();
+        assert_eq!(password_check(&cfg).await, None);
+    }
 
     #[tokio::test]
     async fn doctor_reports_all_barriers_fails_on_unreachable_db_and_missing_secrets() {

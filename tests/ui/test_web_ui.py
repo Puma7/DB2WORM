@@ -188,6 +188,22 @@ class HealthyBackupTests(PageChecks, LabTestCase):
         expect(page.get_by_text("Nachtsicherung").first).to_be_visible()
         self.assert_clean(page)
 
+    def test_the_job_list_says_what_a_run_was_for(self):
+        run = {"state": "completed", "started_at_utc": "2026-12-23T01:00:00Z"}
+        jobs = [
+            run | {"operation_id": "op-1", "action": "restore_test", "kind": "standby"},
+            run | {"operation_id": "op-2", "action": "restore_test", "kind": "restore_test"},
+            run | {"operation_id": "op-3", "action": "FULL", "kind": "backup"},
+        ]
+        reply = {"ok": True, "running_count": 0, "queued_count": 0, "jobs": jobs}
+        page = self.open("/restore", "de")
+        page.route("**/api/jobs", lambda route: route.fulfill(json=reply))
+        page.goto(f"{self.base}/backup-jobs?lang=de")
+        rows = page.locator("#live-jobs-container tbody tr")
+        for index, text in enumerate(["Hotspare · op-1", "Restore-Test · op-2", "FULL · op-3"]):
+            expect(rows.nth(index)).to_contain_text(text)
+        self.assert_clean(page)
+
     def test_backup_jobs_page_starts_with_the_runs_ten_per_page(self):
         def run(number, state="completed"):
             done = None if state == "running" else "2026-12-23T01:05:00Z"
@@ -486,6 +502,22 @@ class StandbyTests(PageChecks, LabTestCase):
         expect(page.locator("#w2_db_user")).to_have_value("db2worm_standby")
         expect(page.locator("#w2_admin_pw")).to_have_value("")
         expect(page.locator("#w2_win_auth")).not_to_be_checked()
+
+    def test_wizards_warn_when_nobody_would_be_notified(self):
+        for prefix, wizard in [("w1", "backup"), ("w2", "hotspare")]:
+            with self.subTest(wizard=wizard):
+                page = self.open(f"/setup?wizard={wizard}", "de")
+                note = page.locator(f"#{prefix}-no-alerts")
+                step = f"set{prefix.upper()}Step"
+                page.evaluate(
+                    f"() => {{ document.getElementById('{prefix}_tg_chat').value = '';"
+                    f" document.getElementById('{prefix}_webhooks').value = ''; {step}(5); }}"
+                )
+                expect(note).to_contain_text("Niemand wird benachrichtigt.")
+                page.evaluate(f"{step}(4)")
+                page.locator(f"#{prefix}_webhooks").fill("https://hooks.example.com/a")
+                page.evaluate(f"{step}(5)")
+                expect(note).to_be_hidden()
 
     def test_wizard_follows_a_sync_of_several_hours_to_its_end(self):
         page = self.open("/setup?wizard=hotspare", "de")

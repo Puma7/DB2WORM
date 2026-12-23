@@ -3565,6 +3565,39 @@ async fn next_alert(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) -> St
 }
 
 #[tokio::test]
+async fn the_wizards_only_count_channels_that_they_cannot_clear() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let has_email_alerts = || async {
+        let page = reqwest::get(format!("{base}/setup")).await.unwrap();
+        let html = page.text().await.unwrap();
+        assert!(html.contains("const HAS_EMAIL_ALERTS = "));
+        html.contains("const HAS_EMAIL_ALERTS = true;")
+    };
+    let mut cfg = state.config_snapshot();
+    cfg.notify.webhook_urls = vec!["https://hooks.example.com/a".to_string()];
+    cfg.notify.telegram = Some(TelegramConfig {
+        chat_id: "1".to_string(),
+        bot_token_env: DEFAULT_TELEGRAM_BOT_TOKEN_ENV.to_string(),
+        bot_token: None,
+        api_base_url: None,
+    });
+    state.replace_config(cfg.clone());
+    assert!(!has_email_alerts().await);
+    cfg.notify.smtp = Some(db2worm_notify::SmtpConfig {
+        host: "mail.example.com".to_string(),
+        port: 587,
+        username: String::new(),
+        password: None,
+        from: "db2worm@example.com".to_string(),
+        to: vec!["admin@example.com".to_string()],
+        tls_mode: Default::default(),
+    });
+    state.replace_config(cfg);
+    assert!(has_email_alerts().await);
+    handle.abort();
+}
+
+#[tokio::test]
 async fn weaker_worm_lock_needs_confirmation_and_alerts_on_the_previous_channels() {
     let (base, state, handle, _dir) = spawn_test_web(None).await;
     let (webhook_url, mut alerts) = spawn_webhook_receiver().await;
