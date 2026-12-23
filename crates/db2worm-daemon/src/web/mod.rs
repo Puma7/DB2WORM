@@ -152,6 +152,7 @@ mod tests;
 mod wizards;
 mod worm_guard;
 
+pub(crate) use self::benchmarks::spawn_real_benchmark;
 pub(crate) use self::restore::spawn_catalog_reconstruction;
 pub(crate) use self::takeover::pause_mirror_after_corruption;
 use self::{
@@ -2125,6 +2126,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/benchmark/compression/run",
             post(benchmark_run_handler),
+        )
+        .route(
+            "/api/benchmark/compression/real/cancel",
+            post(real_benchmark_cancel_handler),
         )
         .route(
             "/api/benchmark/compression/matrix",

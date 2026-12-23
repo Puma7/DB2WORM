@@ -1881,6 +1881,9 @@ pub struct RedactedBenchmarkEntry {
     pub lzlab_simd_path: Option<String>,
     #[serde(default)]
     pub lzlab_profiles_count: usize,
+    /// Measured with blocks of a real backup instead of generated data.
+    #[serde(default)]
+    pub real_data: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2806,6 +2809,7 @@ pub async fn generate_support_bundle(
                     lzlab_version: b.lzlab_version,
                     lzlab_simd_path: b.lzlab_simd_path,
                     lzlab_profiles_count,
+                    real_data: b.real_backup.is_some(),
                 }
             })
             .collect();
@@ -3650,6 +3654,7 @@ mod tests {
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
             matrix: None,
+            real_backup: None,
         };
         CompressionBenchmarkStore::save(&data_dir, &[bench]).unwrap();
 

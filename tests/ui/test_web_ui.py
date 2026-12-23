@@ -9,6 +9,7 @@ Uses the installed Google Chrome; DB2WORM_UI_BROWSER names another Chromium bina
 """
 
 import os
+import re
 import socket
 import subprocess
 import tempfile
@@ -672,15 +673,153 @@ class BenchmarkTests(LabTestCase):
         expect(page.locator("#lzlab_profile")).to_have_value("utf16")
         self.assert_clean(page)
 
-    def test_benchmark_form_offers_a_full_and_a_quick_run(self):
+    def test_benchmark_form_fits_the_data_and_the_scope(self):
         page = self.open("/backup-jobs", "en")
         page.locator("#compression-benchmark-card > summary").click()
-        expect(page.locator("#bench_sample_mib")).to_have_value("256")
-        expect(page.locator("#bench_threads")).to_have_value("")
-        page.locator("#bench_mode").select_option("quick")
-        expect(page.locator("#bench_sample_mib")).to_have_value("32")
-        expect(page.locator("#bench_threads")).to_have_value("2")
+        for source, mode, sample, threads in [
+            (None, None, "1024", ""),
+            ("sample", "quick", "32", "2"),
+            ("sample", "full", "256", ""),
+            ("real", "full", "1024", ""),
+        ]:
+            if source:
+                page.locator("#bench_source").select_option(source)
+                page.locator("#bench_mode").select_option(mode)
+            expect(page.locator("#bench_source")).to_have_value(source or "real")
+            expect(page.locator("#bench_mode")).to_have_value(mode or "quick")
+            expect(page.locator("#bench_sample_mib")).to_have_value(sample)
+            expect(page.locator("#bench_threads")).to_have_value(threads)
+            is_real = source != "sample"
+            expect(page.locator("#btn-real-now")).to_be_visible(visible=is_real)
+            expect(page.locator("#btn-run-bench")).to_be_visible(visible=not is_real)
         self.assert_clean(page)
+
+    def test_benchmark_with_real_data_waits_for_the_next_backup(self):
+        for lang, text, stop in [
+            ("en", "waits for the next full backup", "Do not measure"),
+            ("de", "wartet auf das nächste volle Backup", "Nicht mehr messen"),
+        ]:
+            page = self.open("/backup-jobs", lang)
+            page.locator("#compression-benchmark-card > summary").click()
+            # The runner has no LZLab.
+            page.locator("#bench_include_lzlab").uncheck()
+            page.locator("#btn-real-next").click()
+            expect(page.locator("#bench-waiting")).to_contain_text(text)
+            page.reload()
+            page.locator("#compression-benchmark-card > summary").click()
+            expect(page.locator("#bench-waiting")).to_contain_text(text)
+            page.get_by_role("button", name=stop).click()
+            expect(page.locator("#bench-waiting")).to_be_hidden()
+            page.reload()
+            page.evaluate("refreshBenchmarkHistory()")
+            expect(page.locator("#bench-waiting")).to_have_class(re.compile("hidden"))
+            self.assert_clean(page)
+
+    def test_benchmark_does_not_start_while_the_job_makes_a_backup(self):
+        page = self.open("/backup-jobs", "en")
+        page.locator("#compression-benchmark-card > summary").click()
+        running = {
+            "operation_id": "backup-1",
+            "job_id": page.locator("#bench_real_job").input_value(),
+            "action": "full_copy_only",
+            "state": "running",
+        }
+
+        def jobs(route):
+            response = route.fetch()
+            route.fulfill(response=response, json={**response.json(), "jobs": [running]})
+
+        page.route("**/api/jobs", jobs)
+        page.locator("#btn-real-now").click()
+        expect(page.locator("#bench-status")).to_contain_text("Click again once it is done")
+        expect(page.locator("#bench-waiting")).to_be_hidden()
+        self.assert_clean(page)
+
+    def test_waiting_benchmark_explains_a_missing_sample(self):
+        waiting = {"id": "op-7", "job_name": "Shop", "problem": "not enough free disk space"}
+
+        def history(route):
+            response = route.fetch()
+            route.fulfill(response=response, json={**response.json(), "waiting": waiting})
+
+        for lang, step in [("en", "Next step"), ("de", "Nächster Schritt")]:
+            page = self.open("/backup-jobs", lang)
+            page.route("**/api/benchmark/compression/history", history)
+            page.locator("#compression-benchmark-card > summary").click()
+            box = page.locator("#bench-waiting")
+            for text in [waiting["problem"], step, "operation_id=op-7"]:
+                expect(box).to_contain_text(text)
+            self.assert_clean(page)
+
+    def test_waiting_benchmark_is_followed_once_it_starts(self):
+        page = self.open("/backup-jobs", "en")
+        page.locator("#compression-benchmark-card > summary").click()
+        page.locator("#bench_include_lzlab").uncheck()
+        page.locator("#btn-real-next").click()
+        expect(page.locator("#bench-waiting")).to_be_visible()
+
+        def history(route):
+            response = route.fetch()
+            route.fulfill(response=response, json={**response.json(), "waiting": None})
+
+        def jobs(route):
+            response = route.fetch()
+            body = response.json()
+            started = {
+                "operation_id": "bench-1",
+                "job_name": "Compression benchmark",
+                "action": "restore_test",
+                "state": "running",
+            }
+            route.fulfill(response=response, json={**body, "jobs": [started]})
+
+        page.route("**/api/benchmark/compression/history", history)
+        page.route("**/api/jobs", jobs)
+        page.route("**/jobs/bench-1", lambda r: r.fulfill(json={"state": "completed"}))
+        page.evaluate("refreshLiveJobs(true)")
+        expect(page.locator("#bench-waiting")).to_be_hidden()
+        expect(page.locator("#bench-status")).to_contain_text("completed")
+        self.assert_clean(page)
+
+    def test_matrix_warns_if_real_backups_differ_from_the_test(self):
+        backup = {
+            "label": "LZLab utf16 L2",
+            "database": "Shop",
+            "created_at_utc": "2026-12-23T07:00:00Z",
+            "size_gb": 137.0,
+            "savings_percent": 55.0,
+            "expected_savings_percent": 71.0,
+            "pack_minutes": 6.3,
+            "expected_pack_minutes": 10.0,
+        }
+
+        def with_backup(**changes):
+            def handle(route):
+                response = route.fetch()
+                body = response.json()
+                body["backups"] = [{**backup, **changes}]
+                route.fulfill(response=response, json=body)
+
+            return handle
+
+        for changes, text in [
+            ({}, "Vorsicht"),
+            (
+                {"expected_savings_percent": 56.0, "expected_pack_minutes": 6.0},
+                "passt gut",
+            ),
+        ]:
+            page = self.open("/backup-jobs", "de", PHONE)
+            page.route("**/api/benchmark/compression/matrix*", with_backup(**changes))
+            page.locator("#compression-benchmark-card > summary").click()
+            page.get_by_role("button", name="Matrix").first.click()
+            expect(page.locator(".bench-backups")).to_contain_text("Shop")
+            expect(page.locator("#bench-latest-wrap")).to_contain_text(text)
+            overflow = page.evaluate(
+                "document.documentElement.scrollWidth - document.documentElement.clientWidth"
+            )
+            self.assertLessEqual(overflow, 0, "the page scrolls sideways")
+            self.assert_clean(page)
 
     def test_job_form_warns_only_about_unencrypted_lzlab_archives(self):
         page = self.open("/backup-jobs?new=1", "en")
