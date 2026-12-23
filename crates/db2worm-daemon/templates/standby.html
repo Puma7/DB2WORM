@@ -428,7 +428,8 @@
                 hintEl.textContent = hint;
                 itemsEl.appendChild(hintEl);
               }
-              if (j.transfer) {
+              window.db2wormAppendRunDetails(itemsEl, j, true);
+              if (j.transfer && !j.db_progress) {
                 const tr = j.transfer;
                 const pct = Math.max(0, Math.min(100, Number(tr.percent || 0)));
                 const bar = document.createElement('progress');

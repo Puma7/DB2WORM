@@ -168,8 +168,9 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       reconstructing: 'WORM-Kette prüfen',
       downloading: 'Download vom WORM-Speicher',
       extracting: 'Archiv entpacken',
-      restoring_db: 'Datenbank-Restore läuft (Point of No Return)',
+      restoring_db: 'Datenbank wird wiederhergestellt',
       checkdb: 'Integritätsprüfung (DBCC CHECKDB)',
+      promoting: 'Datenbank wird in Betrieb genommen',
       restore_test: 'Restore-Test / Disaster Recovery',
       standby: 'Hotspare-Sync / CHECKDB',
       benchmark: 'Kompressions-Benchmark',
@@ -195,8 +196,9 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       reconstructing: 'Scanning WORM Chain',
       downloading: 'Downloading from WORM Storage',
       extracting: 'Unpacking the Archive',
-      restoring_db: 'Restoring Database (Point of No Return)',
+      restoring_db: 'Restoring the Database',
       checkdb: 'Integrity Check (DBCC CHECKDB)',
+      promoting: 'Bringing the Database into Service',
       restore_test: 'Restore Test / Disaster Recovery',
       standby: 'Hotspare Sync / CHECKDB',
       benchmark: 'Compression Benchmark',
@@ -238,6 +240,62 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       : 'A new database appears on the database server only after the backups are downloaded, checked and unpacked.';
   }
   window.db2wormRestoreWaitHint = restoreWaitHint;
+  // What the database server does right now and how far it is, e.g.
+  // "Restoring the full backup: 43 % · about 25m left", else "".
+  function formatDbProgress(job) {
+    const p = job.db_progress;
+    if (!p) return '';
+    const steps = isDe ? {
+      restore_files: 'SQL Server legt die Datenbankdateien an und meldet dabei noch keinen Fortschritt',
+      restore_full: 'Vollsicherung wird eingespielt',
+      restore_diff: 'Differenzsicherung wird eingespielt',
+      restore_log: 'Protokollsicherung wird eingespielt',
+      restore_finish: 'Alle Daten sind geschrieben, SQL Server schließt das Einspielen ab',
+      checkdb: 'Datenbank wird geprüft (CHECKDB)'
+    } : {
+      restore_files: 'SQL Server creates the database files and reports no progress yet',
+      restore_full: 'Restoring the full backup',
+      restore_diff: 'Restoring the differential backup',
+      restore_log: 'Restoring a log backup',
+      restore_finish: 'All data is written, SQL Server completes the restore',
+      checkdb: 'Checking the database (CHECKDB)'
+    };
+    let text = steps[p.step] || p.step;
+    if (p.parts > 1) text += ' ' + p.part + (isDe ? ' von ' : ' of ') + p.parts;
+    if (typeof p.percent === 'number') text += ': ' + Math.floor(p.percent) + ' %';
+    if (p.remaining_secs) {
+      const min = Math.ceil(p.remaining_secs / 60);
+      const left = min < 90 ? min + ' min' : Math.floor(min / 60) + ' h ' + (min % 60) + ' min';
+      text += isDe ? ' · noch etwa ' + left : ' · about ' + left + ' left';
+    }
+    return text;
+  }
+  // Adds the progress inside the database server and the link to the chart of the run.
+  function appendRunDetails(parent, job, withLink) {
+    const text = formatDbProgress(job);
+    if (text) {
+      const line = document.createElement('div');
+      line.className = 'small db-progress';
+      line.textContent = text;
+      if (typeof job.db_progress.percent === 'number') {
+        const bar = document.createElement('progress');
+        bar.className = 'transfer-progress';
+        bar.max = 100;
+        bar.value = job.db_progress.percent;
+        bar.setAttribute('aria-label', text);
+        parent.appendChild(bar);
+      }
+      parent.appendChild(line);
+    }
+    if (withLink && job.has_run_profile) {
+      const runLink = document.createElement('a');
+      runLink.className = 'small run-link';
+      runLink.href = '/history/run/' + encodeURIComponent(job.operation_id);
+      runLink.textContent = isDe ? 'Schritte und Serverlast ansehen' : 'Show steps and server load';
+      parent.appendChild(runLink);
+    }
+  }
+  window.db2wormAppendRunDetails = appendRunDetails;
   async function parseJsonResponse(resp) {
     const text = await resp.text();
     if (!resp.ok) {

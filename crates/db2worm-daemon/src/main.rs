@@ -3,27 +3,32 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
+use db2worm_daemon::run_profile::RunKind;
 use db2worm_daemon::{
-    CheckStatus, CompressionBenchmarkRequest, CompressionPriority, DEFAULT_PROJECTED_DB_GB,
-    DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, ExclusiveRunLock,
-    JobExecutionOptions, MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat,
-    ScheduledAction, SecretSource, ServiceLogMakeWriter, SupportBundleOptions,
-    TeeStderrLogMakeWriter, UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir,
-    archive_postgres_wal_segment, build_daemon_runtime, clear_admin_token_in_vault,
-    collect_daemon_status, default_benchmark_profiles, execute_named_backup_job_with_override,
-    execute_scheduled_action_with_job_options, execute_standby_mirror_task,
+    BenchmarkControl, CheckStatus, CommandRun, CompressionBenchmarkRequest, CompressionPriority,
+    DEFAULT_FULL_SAMPLE_MIB, DEFAULT_PROJECTED_DB_GB, DEFAULT_SAMPLE_MIB,
+    DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, ExclusiveRunLock, JobExecutionOptions,
+    MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat, ScheduledAction,
+    SecretSource, ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
+    UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir, archive_postgres_wal_segment,
+    build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
+    default_benchmark_profiles, execute_named_backup_job_with_override,
+    execute_scheduled_action_with_job_options, execute_standby_mirror_task_with_progress,
     format_vault_access_hint, generate_recovery_sheet, generate_secure_admin_token,
     generate_support_bundle, list_config_snapshots, parse_smb_transport_encryption_strict,
     render_benchmark_text, render_recovery_sheet_html, render_recovery_sheet_markdown,
     render_status_text, render_systemd_unit, render_upload_benchmark_text,
     render_windows_service_commands, resolve_admin_token, resolve_secret_checked,
-    rollback_config_to_snapshot, run_compression_benchmark, run_daemon_server, run_doctor,
-    run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
+    rollback_config_to_snapshot, run_compression_benchmark_with_control, run_daemon_server,
+    run_doctor, run_storage_ab_upload_benchmark_with_options, save_admin_token_in_vault,
     service::start_windows_service, system_time_zone_name, upload_worm_test_file,
     validate_action_for_mode, write_support_bundle_file,
 };
 use tokio::sync::watch;
 use tracing::{error, info};
+
+/// Steps and server load of the archiving of a WAL file are kept if it took this long.
+const SLOW_WAL_ARCHIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -112,15 +117,22 @@ enum Commands {
     BenchmarkCompression {
         #[arg(long, default_value = "db2worm.toml")]
         config: PathBuf,
-        /// Sample size in MiB (1..=128; synthetic DB pages or read-only slice of `--sample-file`).
-        #[arg(long, default_value_t = DEFAULT_SAMPLE_MIB)]
-        sample_mib: u64,
+        /// Sample size in MiB (1..=1024; synthetic DB pages or read-only slices of `--sample-file`).
+        /// Default: 32, or 256 with `--full`.
+        #[arg(long)]
+        sample_mib: Option<u64>,
         /// Target database size in GiB used to project archive size and duration.
         #[arg(long, default_value_t = DEFAULT_PROJECTED_DB_GB)]
         projected_db_gb: u64,
-        /// Thread limit passed to 7-Zip (`-mmt=N`, 1..=16).
-        #[arg(long, default_value_t = 2)]
-        threads: u8,
+        /// Thread limit (1..=16). Default: 2; `--full` finds the best one itself.
+        #[arg(long)]
+        threads: Option<u8>,
+        /// Measure every method at levels 0 to 5 and name the best mix of total time and size.
+        #[arg(long, default_value_t = false)]
+        full: bool,
+        /// Upload speed in Mbit/s for the total time. Default: the speed measured last.
+        #[arg(long)]
+        upload_mbit: Option<f64>,
         /// Disable ephemeral AES-256 encryption during benchmarking.
         #[arg(long, default_value_t = false)]
         no_encrypt: bool,
@@ -945,6 +957,16 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
+            let run = CommandRun::start(
+                op_id,
+                sched_action,
+                if sched_action == ScheduledAction::RestoreTest {
+                    RunKind::RestoreTest
+                } else {
+                    RunKind::Backup
+                },
+                job.clone(),
+            );
             let summary = if let Some(job_id) = job.as_deref().filter(|s| !s.trim().is_empty()) {
                 Box::pin(execute_named_backup_job_with_override(
                     &cfg,
@@ -954,13 +976,14 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                     op_id,
                     false,
                     override_stuck_part_breaker,
-                    None,
+                    Some(run.progress()),
                 ))
                 .await
             } else {
                 let job_opts = JobExecutionOptions {
                     operation_id: Some(op_id),
                     override_stuck_part_breaker,
+                    progress: Some(run.progress()),
                     ..Default::default()
                 };
                 Box::pin(execute_scheduled_action_with_job_options(
@@ -972,6 +995,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 ))
                 .await
             };
+            run.finish(&cat, summary.failed_dbs.is_empty());
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {
                 return Err(format!(
@@ -1009,10 +1033,22 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             )?);
             // An operator started this run, so it does not wait after earlier failures.
             db2worm_daemon::StandbyStateStore::request_seed_retry(&cfg.data_dir, &task);
-            let summary = Box::pin(execute_standby_mirror_task(
-                &cfg, &cat, &task, verify_now, op_id,
+            let run = CommandRun::start(
+                op_id,
+                ScheduledAction::RestoreTest,
+                RunKind::Standby,
+                Some(task.clone()),
+            );
+            let summary = Box::pin(execute_standby_mirror_task_with_progress(
+                &cfg,
+                &cat,
+                &task,
+                verify_now,
+                op_id,
+                Some(run.progress()),
             ))
             .await;
+            run.finish(&cat, summary.failed_dbs.is_empty());
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {
                 return Err(format!(
@@ -1104,10 +1140,20 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
+            let run = CommandRun::start(
+                op_id,
+                ScheduledAction::Log,
+                RunKind::Backup,
+                Some(format!("{db_name} · WAL")),
+            );
+            run.progress().set_phase("archiving_wal", None);
             let outcome = Box::pin(archive_postgres_wal_segment(
                 &cfg, &cat, &wal_path, &wal_file, &db_name, op_id,
             ))
-            .await?;
+            .await;
+            // A busy server archives thousands of WAL files a day, so only slow ones are kept.
+            run.finish_if_slower(&cat, SLOW_WAL_ARCHIVE, outcome.is_ok());
+            let outcome = outcome?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else if outcome.already_archived {
@@ -1134,6 +1180,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             sample_mib,
             projected_db_gb,
             threads,
+            full,
+            upload_mbit,
             no_encrypt,
             sample_file,
             job,
@@ -1145,6 +1193,13 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let job_meta = job
                 .as_deref()
                 .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)));
+            let sample_mib = sample_mib.unwrap_or(if full {
+                DEFAULT_FULL_SAMPLE_MIB
+            } else {
+                DEFAULT_SAMPLE_MIB
+            });
+            let auto_threads = threads.is_none();
+            let threads = threads.unwrap_or(2);
             let lzlab_opt =
                 db2worm_daemon::config::resolve_lzlab_archiver(&cfg, Some(threads), true)
                     .map_err(|e| format!("LZLab configuration error: {e}"))?;
@@ -1162,8 +1217,16 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 profiles: default_benchmark_profiles(),
                 lzlab: lzlab_opt,
                 include_lzlab,
+                full,
+                auto_threads,
+                upload_mbit_s: upload_mbit,
             };
-            let record = run_compression_benchmark(&cfg, &req).await?;
+            let report = |detail: String| eprintln!("{detail}");
+            let control = BenchmarkControl {
+                on_progress: full.then_some(&report as _),
+                ..BenchmarkControl::default()
+            };
+            let record = run_compression_benchmark_with_control(&cfg, &req, &control).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&record)?);
             } else {

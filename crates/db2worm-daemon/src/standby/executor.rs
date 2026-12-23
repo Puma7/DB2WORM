@@ -45,6 +45,8 @@ pub trait StandbyTargetExecutor: Send + Sync {
         Ok(())
     }
     async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String>;
+    /// Called right before the restore of `files[index]`, so that a run can show it as a step.
+    fn begin_restore_step(&self, _files: &[(BackupKind, String)], _index: usize) {}
     async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String>;
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String>;
     async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String>;
@@ -1389,6 +1391,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                                                     }
                                                 }
                                             }
+                                            executor.begin_restore_step(&files, idx);
                                             if let Err(e) = executor.execute_mssql_sql(&sql).await {
                                                 step_err = Some(e);
                                                 break;
@@ -1651,6 +1654,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                                                                 }
                                                             }
                                                         }
+                                                        executor.begin_restore_step(&files, idx);
                                                         if let Err(e) =
                                                             executor.execute_mssql_sql(&sql).await
                                                         {
@@ -1946,6 +1950,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                             &check_dests,
                         )?;
                     }
+                    executor.begin_restore_step(&files, idx);
                     executor.execute_mssql_sql(&sql).await?;
                 }
                 executor.run_mssql_checkdb(&check_db).await

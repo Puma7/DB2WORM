@@ -772,7 +772,7 @@ pub(super) async fn history_handler(
     let st_bg = Arc::clone(&state);
     let q_bg = (!search_query.is_empty()).then(|| search_query.clone());
     let shows_log_runs = params.runs.as_deref() == Some("all");
-    let (raw_events, run_profiles) = tokio::task::spawn_blocking(move || {
+    let (raw_events, run_profiles, other_profiles) = tokio::task::spawn_blocking(move || {
         let events = st_bg
             .catalog
             .lock()
@@ -795,7 +795,11 @@ pub(super) async fn history_handler(
                 .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        (events, runs::load_run_rows(&st_bg, shows_log_runs))
+        (
+            events,
+            runs::load_run_rows(&st_bg, true, shows_log_runs),
+            runs::load_run_rows(&st_bg, false, shows_log_runs),
+        )
     })
     .await
     .unwrap_or_default();
@@ -911,6 +915,7 @@ pub(super) async fn history_handler(
 
     render_template(HistoryTemplate {
         runs: runs::run_rows(&run_profiles, &chrome, &clock, locale),
+        other_runs: runs::run_rows(&other_profiles, &chrome, &clock, locale),
         shows_log_runs,
         is_de: locale == Locale::De,
         lang: chrome.lang,

@@ -541,7 +541,8 @@
         }
         card.appendChild(top);
 
-        if (j.transfer) {
+        window.db2wormAppendRunDetails(card, j, true);
+        if (j.transfer && !j.db_progress) {
           const tr = j.transfer;
           if (tr.stalled) anyStalled = true;
           const pct = Math.max(0, Math.min(100, Number(tr.percent || 0)));

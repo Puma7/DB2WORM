@@ -63,12 +63,15 @@
     ];
   }
   function panels(run) {
-    return [
+    const steps = run.samples.some(function (s) { return typeof s.progress === 'number'; })
+      ? [{ title: t('Fortschritt im Schritt', 'Progress of the step'), series: [{ name: t('erledigt', 'done'), css: 'progress', of: function (s) { return s.progress; } }], max: 100, format: percent }]
+      : [];
+    return steps.concat([
       { title: 'CPU', series: withGroups('cpu'), max: 100, format: percent },
       { title: 'RAM', series: withGroups('mem'), max: run.memoryTotal, format: memory },
       { title: t('Festplatte', 'Disk'), series: inAndOut(t('Lesen', 'Read'), 'disk_read', t('Schreiben', 'Write'), 'disk_write'), format: speed },
       { title: t('Netzwerk', 'Network'), series: inAndOut(t('Empfangen', 'Received'), 'net_in', t('Senden', 'Sent'), 'net_out'), format: speed }
-    ];
+    ]);
   }
 
   function draw() {
@@ -121,7 +124,7 @@
       // A program that did not run on this server gets no line.
       panel.series = panel.series.filter(function (s) { return s.area || !s.key || samples.some(function (p) { return s.of(p) > 0; }); });
       panel.series.forEach(function (s) { html('span', 'key ' + s.css, legend, s.name); });
-      const highest = Math.max.apply(null, panel.series.map(function (s) { return Math.max.apply(null, samples.map(s.of)); }));
+      const highest = Math.max.apply(null, panel.series.map(function (s) { return Math.max.apply(null, samples.map(function (p) { return s.of(p) || 0; })); }));
       const max = panel.max || niceCeil(Math.max(highest, 1e6));
       const y = function (v) { return 6 + (1 - Math.min(1, v / max)) * (PANEL_HEIGHT - 12); };
       const node = svg(PANEL_HEIGHT, panel.title);
@@ -130,14 +133,26 @@
         el('text', { x: left - 8, y: Math.min(PANEL_HEIGHT - 3, y(v) + 4), 'text-anchor': 'end' }, node, panel.format(v).replace(/[.,]0(?= )/, ''));
       });
       panel.series.forEach(function (s) {
-        const points = samples.map(function (p) { return x(p.t).toFixed(1) + ',' + y(s.of(p)).toFixed(1); });
+        // The progress has gaps, and it starts again at 0 in the next step.
+        const runs = [[]];
+        let last = null;
+        samples.forEach(function (p) {
+          const v = s.of(p);
+          if (typeof v !== 'number' || (s.css === 'progress' && last !== null && v < last)) runs.push([]);
+          last = typeof v === 'number' ? v : null;
+          if (last !== null) runs[runs.length - 1].push(x(p.t).toFixed(1) + ',' + y(v).toFixed(1));
+        });
         if (s.area) {
-          el('polygon', { points: x(samples[0].t) + ',' + y(0) + ' ' + points.join(' ') + ' ' + x(samples[samples.length - 1].t) + ',' + y(0), class: 'area' }, node);
+          el('polygon', { points: x(samples[0].t) + ',' + y(0) + ' ' + runs[0].join(' ') + ' ' + x(samples[samples.length - 1].t) + ',' + y(0), class: 'area' }, node);
         }
-        el('polyline', { points: points.join(' '), class: 'line ' + s.css }, node);
-        if (samples.length === 1) {
-          el('circle', { cx: x(samples[0].t), cy: y(s.of(samples[0])), r: 4, class: 'dot ' + s.css }, node);
-        }
+        runs.forEach(function (points) {
+          if (points.length === 1) {
+            const at = points[0].split(',');
+            el('circle', { cx: at[0], cy: at[1], r: samples.length === 1 ? 4 : 2, class: 'dot ' + s.css }, node);
+          } else if (points.length) {
+            el('polyline', { points: points.join(' '), class: 'line ' + s.css }, node);
+          }
+        });
       });
       addCursor(node, PANEL_HEIGHT);
     });
@@ -172,7 +187,8 @@
           panel.series.forEach(function (s) {
             const line = html('div', 'run-tip-row', tip);
             html('span', 'key ' + s.css, line, s.name);
-            html('span', '', line, panel.format(s.of(sample)));
+            const value = s.of(sample);
+            html('span', '', line, typeof value === 'number' ? panel.format(value) : '–');
           });
         });
       }

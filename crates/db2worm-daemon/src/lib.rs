@@ -1,5 +1,6 @@
 mod alert_scopes;
 pub mod benchmark;
+pub mod benchmark_matrix;
 pub mod config;
 pub mod config_history;
 pub mod coverage;
@@ -46,17 +47,17 @@ use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 pub use benchmark::{
-    BenchmarkProfileResult, BenchmarkProfileSpec, BenchmarkRecommendation, BenchmarkSampleSource,
-    COMPRESSION_BENCHMARKS_FILE, ChosenBenchmarkSetting, CompressionBenchmarkRecord,
-    CompressionBenchmarkRequest, CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB,
-    DEFAULT_SAMPLE_MIB, FastestBenchmarkProfile, MAX_BENCHMARK_HISTORY_ENTRIES,
-    MAX_BENCHMARK_PROFILE_TIMEOUT_SECS, MAX_PROJECTED_DB_GB, MAX_SAMPLE_MIB,
-    MAX_WEB_BENCHMARK_THREADS, MAX_WEB_SAMPLE_MIB, MIN_PROJECTED_DB_GB, MIN_SAMPLE_MIB,
+    BenchmarkControl, BenchmarkProfileResult, BenchmarkProfileSpec, BenchmarkRecommendation,
+    BenchmarkSampleSource, COMPRESSION_BENCHMARKS_FILE, ChosenBenchmarkSetting,
+    CompressionBenchmarkRecord, CompressionBenchmarkRequest, CompressionBenchmarkStore,
+    DEFAULT_FULL_SAMPLE_MIB, DEFAULT_PROJECTED_DB_GB, DEFAULT_SAMPLE_MIB, FastestBenchmarkProfile,
+    MAX_BENCHMARK_HISTORY_ENTRIES, MAX_BENCHMARK_PROFILE_TIMEOUT_SECS, MAX_PROJECTED_DB_GB,
+    MAX_SAMPLE_MIB, MAX_WEB_BENCHMARK_THREADS, MIN_PROJECTED_DB_GB, MIN_SAMPLE_MIB,
     RECOMMENDATION_MAX_MINUTES, TIMEOUT_WARNING_MINUTES, add_time_estimates,
     compute_profile_metrics, copy_sample_slice, default_benchmark_profiles, default_lzlab_profiles,
     format_profile_label, format_spec_label, generate_realistic_db_sample, lzlab_profiles_for_caps,
-    render_benchmark_text, run_compression_benchmark, select_recommendation,
-    validate_benchmark_request,
+    render_benchmark_text, run_compression_benchmark, run_compression_benchmark_with_control,
+    select_recommendation, validate_benchmark_request,
 };
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig,
@@ -140,7 +141,7 @@ pub use recovery_sheet::{
     render_recovery_sheet_html, render_recovery_sheet_markdown,
 };
 pub use run_lock::ExclusiveRunLock;
-use run_profile::{RunProfile, RunRecorder};
+use run_profile::{RunKind, RunProfile, RunRecorder, StepProgress};
 pub use schedule_clock::{ScheduleClock, ScheduleTimeBasis, switch_schedules_to_local_time};
 use schedule_clock::{due_job_runs, due_schedule_runs};
 use scheduled_runs::{ScheduledRun, ScheduledRuns};
@@ -394,6 +395,9 @@ pub struct BackgroundJobStatus {
     /// Live byte-level upload / remote SHA-256 verification telemetry when transferring to WORM storage.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transfer: Option<TransferProgressSnapshot>,
+    /// What the database server does during a restore or a check, and how far it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub db_progress: Option<DbProgress>,
     /// Observed network path from Tailscale / Offline-LAN preflight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network_path: Option<String>,
@@ -407,6 +411,18 @@ pub struct BackgroundJobStatus {
     pub has_run_profile: bool,
     #[serde(skip)]
     recorder: Option<Arc<RunRecorder>>,
+}
+
+/// Step of a restore or check inside the database server.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DbProgress {
+    /// Name of the step in the run profile, e.g. `restore_full`.
+    pub step: String,
+    /// Position among the backups of the same kind, from 1.
+    pub part: usize,
+    pub parts: usize,
+    #[serde(flatten)]
+    pub progress: StepProgress,
 }
 
 impl BackgroundJobStatus {
@@ -443,6 +459,7 @@ impl BackgroundJobStatus {
             cancel_requested: false,
             updated_at_utc: Some(now),
             transfer: None,
+            db_progress: None,
             network_path: None,
             network_relayed: false,
             transport_detail: None,
@@ -786,6 +803,12 @@ impl JobProgressHandle {
             if let Some(ref recorder) = entry.recorder {
                 recorder.enter(phase);
             }
+            entry.db_progress = (phase == run_profile::PHASE_CHECKDB).then(|| DbProgress {
+                step: phase.to_string(),
+                part: 1,
+                parts: 1,
+                progress: StepProgress::default(),
+            });
             entry.phase = Some(phase.to_string());
             if detail.is_some() {
                 entry.phase_detail = detail;
@@ -805,6 +828,97 @@ impl JobProgressHandle {
             entry.total_dbs_count = total;
             entry.updated_at_utc = Some(Utc::now());
         }
+    }
+
+    /// Starts the restore of `files[index]` as a step of its own.
+    pub(crate) fn begin_restore_step(
+        &self,
+        files: &[(db2worm_core::BackupKind, String)],
+        index: usize,
+    ) {
+        use db2worm_core::BackupKind;
+        let Some((kind, path)) = files.get(index) else {
+            return;
+        };
+        let step = match kind {
+            BackupKind::Full => run_profile::PHASE_RESTORE_FULL,
+            BackupKind::Diff => run_profile::PHASE_RESTORE_DIFF,
+            BackupKind::Log => run_profile::PHASE_RESTORE_LOG,
+        };
+        let of_kind =
+            |files: &[(BackupKind, String)]| files.iter().filter(|f| f.0 == *kind).count();
+        let size = std::fs::metadata(path).map_or(0, |file| file.len());
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            let (part, parts) = (of_kind(&files[..=index]), of_kind(files));
+            let progress = StepProgress {
+                percent: (parts > 1).then(|| (part - 1) as f64 * 100.0 / parts as f64),
+                remaining_secs: None,
+            };
+            if let Some(ref recorder) = entry.recorder {
+                recorder.enter(step);
+                recorder.set_progress(progress);
+                if size > 0 {
+                    recorder.add_bytes(&[step], size);
+                }
+            }
+            entry.phase = Some("restoring_db".to_string());
+            entry.db_progress = Some(DbProgress {
+                step: step.to_string(),
+                part,
+                parts,
+                progress,
+            });
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    /// Notes how far the database server is with the current restore or check.
+    pub(crate) fn update_statement_progress(&self, state: &db2worm_db_mssql::StatementProgress) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(entry) = g.get_mut(&self.op_id.to_string()) else {
+            return;
+        };
+        let Some(ref mut db) = entry.db_progress else {
+            return;
+        };
+        let percent = state.percent.clamp(0.0, 100.0);
+        let remaining_secs = state.remaining_ms.map(|ms| ms / 1000).filter(|s| *s > 0);
+        if db.step == run_profile::PHASE_CHECKDB {
+            // CHECKDB counts from 0 again in each of its parts. The tables take nearly all the time.
+            if state.command == "DBCC TABLE CHECK" {
+                db.progress = StepProgress {
+                    percent: Some(percent),
+                    remaining_secs,
+                };
+            } else {
+                db.progress.remaining_secs = None;
+            }
+        } else if !state.command.starts_with("RESTORE") {
+            return;
+        } else if db.parts > 1 {
+            let done = (db.part - 1) as f64 + percent / 100.0;
+            db.progress.percent = Some(done * 100.0 / db.parts as f64);
+        } else {
+            let is_log_or_diff = [
+                run_profile::PHASE_RESTORE_DIFF,
+                run_profile::PHASE_RESTORE_LOG,
+            ]
+            .contains(&db.step.as_str());
+            if !is_log_or_diff && let Some(ref recorder) = entry.recorder {
+                db.step = recorder.on_full_restore(percent);
+            }
+            let is_copying = db.step != run_profile::PHASE_RESTORE_FILES
+                && db.step != run_profile::PHASE_RESTORE_FINISH;
+            db.progress = StepProgress {
+                percent: is_copying.then_some(percent),
+                remaining_secs: remaining_secs.filter(|_| is_copying),
+            };
+        }
+        if let Some(ref recorder) = entry.recorder {
+            recorder.set_progress(db.progress);
+        }
+        entry.updated_at_utc = Some(Utc::now());
     }
 
     fn with_recorder(&self, record: impl FnOnce(&RunRecorder)) {
@@ -920,7 +1034,7 @@ impl JobProgressHandle {
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
             if let Some(ref recorder) = entry.recorder {
-                recorder.on_transfer(direction);
+                recorder.on_transfer(direction, bytes_done);
             }
             let need_reset = entry
                 .transfer
@@ -939,6 +1053,12 @@ impl JobProgressHandle {
                 tr.network_path = entry.network_path.clone();
                 tr.network_relayed = entry.network_relayed;
                 tr.record_sample(bytes_done, total_bytes, now);
+            }
+            if let (Some(recorder), Some(tr)) = (&entry.recorder, &entry.transfer) {
+                recorder.set_progress(StepProgress {
+                    percent: Some(tr.percent),
+                    remaining_secs: tr.eta_secs,
+                });
             }
             entry.updated_at_utc = Some(now);
         }
@@ -964,6 +1084,63 @@ impl JobProgressHandle {
                 tr.refresh_stall(now, active);
                 entry.updated_at_utc = Some(now);
             }
+        }
+    }
+}
+
+/// Records steps and server load of a run that a command starts outside the service.
+///
+/// Dropped without [`Self::finish`], the run leaves no record.
+pub struct CommandRun {
+    jobs: Arc<Mutex<HashMap<String, BackgroundJobStatus>>>,
+    op_id: OperationId,
+    recorder: Arc<RunRecorder>,
+}
+
+impl CommandRun {
+    #[must_use]
+    pub fn start(
+        op_id: OperationId,
+        action: ScheduledAction,
+        kind: run_profile::RunKind,
+        name: Option<String>,
+    ) -> Self {
+        let recorder = RunRecorder::start(action, kind, name.clone());
+        let mut status = BackgroundJobStatus::new_queued(op_id, action, None, name, false);
+        status.recorder = Some(Arc::clone(&recorder));
+        Self {
+            jobs: Arc::new(Mutex::new(HashMap::from([(op_id.to_string(), status)]))),
+            op_id,
+            recorder,
+        }
+    }
+
+    #[must_use]
+    pub fn progress(&self) -> JobProgressHandle {
+        JobProgressHandle {
+            op_id: self.op_id,
+            jobs: Arc::clone(&self.jobs),
+            cancel: JobCancelHandle::new(),
+            log_deferral: None,
+        }
+    }
+
+    /// For work that only gets its operation ID on the way.
+    #[must_use]
+    pub(crate) fn renamed(mut self, op_id: OperationId) -> Self {
+        self.op_id = op_id;
+        self
+    }
+
+    pub fn finish(self, catalog: &Mutex<CatalogStore>, succeeded: bool) {
+        let state = if succeeded { "completed" } else { "failed" };
+        store_run_profile(catalog, self.op_id, &self.recorder.finish(state));
+    }
+
+    /// Like [`Self::finish`], but only for a run that took at least `min`.
+    pub fn finish_if_slower(self, catalog: &Mutex<CatalogStore>, min: Duration, succeeded: bool) {
+        if self.recorder.snapshot().duration_ms >= min.as_millis() as u64 {
+            self.finish(catalog, succeeded);
         }
     }
 }
@@ -1074,7 +1251,7 @@ fn infer_serialized_task_label(dedup_key: &str) -> String {
         "Compression Benchmark".to_string()
     } else if lower.starts_with("cutover:") {
         "Guided Cutover".to_string()
-    } else if lower.starts_with("reconstruct:") {
+    } else if lower.starts_with("catalog:") {
         "WORM Catalog Reconstruction".to_string()
     } else if lower.starts_with("promote:") {
         "Hotspare Failover Promote".to_string()
@@ -1165,7 +1342,7 @@ fn store_run_profile(
             .record_run_profile(&RunProfileRow {
                 operation_id: op_id.to_string(),
                 started_at_utc: profile.started_at_utc,
-                is_log: profile.action == ScheduledAction::Log,
+                is_log: profile.is_minor(),
                 summary_json: summary,
                 samples_json: samples,
             })
@@ -1637,6 +1814,11 @@ impl JobCoordinator {
         }
     }
 
+    /// Reports the steps of a job that nobody can cancel.
+    pub(crate) fn uncancellable_progress(&self, op_id: OperationId) -> JobProgressHandle {
+        self.make_progress_handle(op_id, JobCancelHandle::new())
+    }
+
     #[cfg(test)]
     pub(crate) fn enter_test_protected_phase(
         &self,
@@ -1708,7 +1890,11 @@ impl JobCoordinator {
                     .clone()
                     .or_else(|| entry.job_id.clone())
                     .unwrap_or_else(|| format!("{:?}", entry.action));
-                entry.recorder = Some(RunRecorder::start(entry.action, entry.job_name.clone()));
+                entry.recorder = Some(RunRecorder::start(
+                    entry.action,
+                    RunKind::of(entry.action, dedup_key),
+                    entry.job_name.clone(),
+                ));
                 entry.has_run_profile = true;
                 Some((label, entry.action))
             } else {
@@ -1839,6 +2025,7 @@ impl JobCoordinator {
             entry.staging_file_count = None;
             entry.staging_last_modified_utc = None;
             entry.transfer = None;
+            entry.db_progress = None;
             entry.cancellable = false;
             entry.protected_reason = None;
             entry.finished_at_utc = Some(now);
@@ -2561,8 +2748,10 @@ impl JobCoordinator {
             state
                 .coordinator
                 .mark_running(op_id, &dedup_key, &state.catalog);
-            if dedup_key.starts_with("benchmark:") {
-                progress.set_phase("benchmark", None);
+            match RunKind::of(action, &dedup_key) {
+                RunKind::Benchmark => progress.set_phase("benchmark", None),
+                RunKind::Catalog => progress.set_phase("reconstructing", None),
+                _ => {}
             }
             let summary = task_fn(Arc::clone(&state), op_id).await;
             state
@@ -3433,6 +3622,104 @@ mod watermark_tests {
         assert!(load_scheduler_watermark(dir.path(), now).is_none());
     }
 
+    #[test]
+    fn a_restore_reports_each_backup_and_its_progress() {
+        use db2worm_core::BackupKind;
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full.bak");
+        std::fs::write(&full, [0u8; 64]).unwrap();
+        let files = [
+            (BackupKind::Full, full.to_string_lossy().into_owned()),
+            (BackupKind::Log, "missing_1.trn".to_string()),
+            (BackupKind::Log, "missing_2.trn".to_string()),
+        ];
+        let op_id = OperationId::new();
+        let run = CommandRun::start(
+            op_id,
+            ScheduledAction::RestoreTest,
+            RunKind::Restore,
+            Some("shop".to_string()),
+        );
+        let progress = run.progress();
+        let now = || {
+            let jobs = progress.jobs.lock().unwrap();
+            let db = jobs[&op_id.to_string()].db_progress.clone().unwrap();
+            (
+                db.step,
+                db.part,
+                db.parts,
+                db.progress.percent,
+                db.progress.remaining_secs,
+            )
+        };
+        let report = |command: &str, percent, remaining_ms| {
+            progress.update_statement_progress(&db2worm_db_mssql::StatementProgress {
+                command: command.to_string(),
+                percent,
+                remaining_ms: Some(remaining_ms),
+            });
+        };
+        // Nothing runs in the database server yet.
+        report("RESTORE DATABASE", 50.0, 1_000);
+
+        progress.begin_restore_step(&files, 0);
+        report("RESTORE DATABASE", 0.0, 0);
+        assert_eq!(now(), ("restore_files".to_string(), 1, 1, None, None));
+        report("RESTORE DATABASE", 40.0, 90_000);
+        assert_eq!(
+            now(),
+            ("restore_full".to_string(), 1, 1, Some(40.0), Some(90))
+        );
+        report("ALTER DATABASE", 1.0, 0);
+        assert_eq!(now().3, Some(40.0));
+        report("RESTORE DATABASE", 100.0, 0);
+        assert_eq!(now(), ("restore_finish".to_string(), 1, 1, None, None));
+
+        progress.begin_restore_step(&files, 2);
+        assert_eq!(now(), ("restore_log".to_string(), 2, 2, Some(50.0), None));
+        report("RESTORE LOG", 50.0, 4_000);
+        assert_eq!(now().3, Some(75.0));
+
+        progress.set_phase(run_profile::PHASE_CHECKDB, None);
+        report("DBCC TABLE CHECK", 30.0, 8_000);
+        assert_eq!(now(), ("checkdb".to_string(), 1, 1, Some(30.0), Some(8)));
+        report("DBCC CHECKCATALOG", 0.0, 0);
+        assert_eq!(now(), ("checkdb".to_string(), 1, 1, Some(30.0), None));
+        progress.set_phase("cleanup", None);
+        assert!(
+            progress.jobs.lock().unwrap()[&op_id.to_string()]
+                .db_progress
+                .is_none()
+        );
+
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        run.finish(&catalog, true);
+        let (summary, _) = catalog
+            .lock()
+            .unwrap()
+            .run_profile(&op_id.to_string())
+            .unwrap()
+            .unwrap();
+        let stored: RunProfile = serde_json::from_str(&summary).unwrap();
+        assert_eq!(
+            (stored.kind(), stored.state.as_str()),
+            (RunKind::Restore, "completed")
+        );
+        let full = stored.steps.iter().find(|s| s.phase == "restore_full");
+        assert_eq!(full.unwrap().bytes, Some(64));
+
+        let quick = CommandRun::start(op_id, ScheduledAction::Log, RunKind::Backup, None);
+        let empty = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        quick.finish_if_slower(&empty, Duration::from_secs(60), true);
+        assert!(
+            !empty
+                .lock()
+                .unwrap()
+                .has_run_profile(&op_id.to_string())
+                .unwrap()
+        );
+    }
+
     #[tokio::test]
     async fn a_finished_run_leaves_its_steps_in_the_catalog() {
         let dir = tempfile::tempdir().unwrap();
@@ -3590,7 +3877,7 @@ mod watermark_tests {
         );
         assert_eq!(infer_serialized_task_label("cutover:all"), "Guided Cutover");
         assert_eq!(
-            infer_serialized_task_label("reconstruct:nas"),
+            infer_serialized_task_label("catalog:reconstruct"),
             "WORM Catalog Reconstruction"
         );
         assert_eq!(

@@ -10,7 +10,7 @@ use db2worm_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::benchmark::{CompressionBenchmarkStore, format_profile_label};
+use crate::benchmark::CompressionBenchmarkStore;
 use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopback_bind};
 use crate::config_history::list_config_snapshots;
 use crate::executor::load_worm_probe_state;
@@ -809,16 +809,10 @@ where
         });
     // `CompressionBenchmarkStore::load` returns newest-first (append_record inserts at index 0).
     let latest_compression_benchmark = comp_benchmarks.first().map(|b| {
-        let rec_row = b
-            .results
-            .iter()
-            .find(|r| r.format == b.recommendation.format && r.level == b.recommendation.level);
+        let rec_row = b.suggested_row();
         StatusCompressionBenchmarkSummary {
             created_at_utc: b.created_at_utc,
-            recommended_label: format_profile_label(
-                b.recommendation.format,
-                b.recommendation.level,
-            ),
+            recommended_label: b.suggested_label(),
             projected_archive_gb: rec_row.map(|r| r.projected_archive_gb),
             projected_duration_minutes: rec_row.map(|r| r.projected_duration_minutes),
         }
@@ -1728,6 +1722,7 @@ mod tests {
             lzlab_version: None,
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
+            matrix: None,
         };
         let newer_ts = now - chrono::Duration::hours(1);
         let newer_rec = crate::benchmark::CompressionBenchmarkRecord {

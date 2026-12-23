@@ -54,7 +54,7 @@ mod tests {
         }
         let ids = |include_logs, limit| -> Vec<String> {
             store
-                .list_run_profiles(include_logs, limit)
+                .list_run_profiles(true, include_logs, limit)
                 .unwrap()
                 .into_iter()
                 .map(|(id, _)| id)
@@ -63,6 +63,14 @@ mod tests {
         assert_eq!(ids(true, 10), ["log", "full", "old"]);
         assert_eq!(ids(false, 10), ["full", "old"]);
         assert_eq!(ids(true, 1), ["log"]);
+        let mut restore = row("restore", 0, false);
+        restore.summary_json = r#"{"action":"restore_test"}"#.to_string();
+        store.record_run_profile(&restore).unwrap();
+        assert_eq!(ids(true, 1), ["log"]);
+        assert_eq!(
+            store.list_run_profiles(false, false, 10).unwrap(),
+            [("restore".to_string(), restore.summary_json)]
+        );
         assert_eq!(
             store.run_profile("full").unwrap(),
             Some(("summary full".to_string(), "samples full".to_string()))
