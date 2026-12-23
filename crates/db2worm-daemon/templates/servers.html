@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" id="section-servers">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Alle Server{% else %}All Servers{% endif %} {% include "beta_badge.html" %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Was dieser Server über die anderen weiß. Meldet sich einer nicht mehr, kommt ein Alarm.{% else %}What this server knows about the others. If one stops reporting, an alert follows.{% endif %}
+      </div>
+    </div>
+  </div>
+
+  {% if !has_alert_channels %}
+  <div class="alert alert-warn">
+    <div>{% if is_de %}Ein Alarm erreicht gerade niemanden, weil keine Benachrichtigung eingerichtet ist.{% else %}An alert reaches nobody right now, because no notification is set up.{% endif %}</div>
+    <a class="btn btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">{% if is_de %}Benachrichtigung einrichten{% else %}Set up notifications{% endif %}</a>
+  </div>
+  {% endif %}
+
+  <div class="server-grid">
+    {% for card in cards %}
+    <section class="sub-panel server-card">
+      <div class="sub-panel-title">
+        <span>{{ card.role }}</span>
+        <span class="badge {{ card.badge_class }}">{{ card.badge }}</span>
+      </div>
+      {% if !card.name.is_empty() %}<strong>{{ card.name }}</strong>{% endif %}
+      <ul>
+        {% for fact in card.facts %}
+        <li class="small">{{ fact }}</li>
+        {% endfor %}
+      </ul>
+      {% if let Some(link) = card.link %}
+      <a class="btn btn-secondary btn-sm" href="{{ link.0 }}">{{ link.1 }}</a>
+      {% endif %}
+    </section>
+    {% endfor %}
+  </div>
+
+  <p class="small muted">{% if is_de %}Die Server verbinden sich nie miteinander, damit ein gehackter Server keinen anderen erreicht. Der Hauptserver wird an seinen Sicherungen im Speicher erkannt, der Wächter an seinem Bericht. Gemeldet wird deshalb erst, wenn eine erwartete Sicherung ausbleibt oder drei Tage lang kein Bericht kommt.{% else %}The servers never connect to each other, so that a hacked server cannot reach another one. The main server is recognised by its backups in the storage, the watcher by its report. An alert therefore only follows when an expected backup is missing or no report arrives for three days.{% endif %}</p>
+</div>
+{% endblock %}

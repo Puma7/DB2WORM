@@ -497,6 +497,16 @@ impl LabSandbox {
                     "AAAAAAAA-AAAA-AAAA-AAAA-{:012}",
                     db_guid_suffix("ERP_Finance", 2)
                 );
+                seed_lab_watcher_status(
+                    &data_dir,
+                    now - Duration::hours(3),
+                    true,
+                    8,
+                    8,
+                    0,
+                    Vec::new(),
+                    "healthy_noop",
+                )?;
                 let mut sb = StandbyStateStore::default();
                 sb.entries.insert(
                     "nightly-hotspare::eazybusiness".to_string(),
@@ -529,7 +539,7 @@ impl LabSandbox {
                         applied_restore_mode: Some(RestoreMirrorMode::Standby),
                         applied_logical_files: Vec::new(),
                         pg_write_protected: false,
-                        newer_backup_expected_by_utc: None,
+                        newer_backup_expected_by_utc: Some(now + Duration::hours(6)),
                         seed_failure: None,
                     },
                 );
@@ -567,7 +577,7 @@ impl LabSandbox {
                         applied_restore_mode: Some(RestoreMirrorMode::Standby),
                         applied_logical_files: Vec::new(),
                         pg_write_protected: false,
-                        newer_backup_expected_by_utc: None,
+                        newer_backup_expected_by_utc: Some(now + Duration::hours(6)),
                         seed_failure: None,
                     },
                 );
