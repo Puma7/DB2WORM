@@ -4262,3 +4262,46 @@ async fn going_back_needs_a_time_and_a_confirmation_and_stops_the_mirror_first()
     assert_eq!(store.get("mirror", "erp").unwrap().promoted_at_utc, None);
     handle.abort();
 }
+
+#[tokio::test]
+async fn the_overview_shows_how_reliable_the_lzl_archives_are() {
+    let (base, state, server, _dir) = spawn_test_web(None).await;
+    let overview = || async {
+        let page = reqwest::get(format!("{base}/?lang=en")).await.unwrap();
+        page.text().await.unwrap()
+    };
+    // Without any .lzl archive there is nothing to say.
+    assert!(!overview().await.contains("lzl-tile"));
+
+    let mut cfg = state.config_snapshot();
+    let mut job = crate::jobs::BackupJobConfig {
+        enabled: true,
+        ..Default::default()
+    };
+    job.compression.format = crate::jobs::ArchiveFormat::LzLab;
+    cfg.jobs = vec![job];
+    let data_dir = cfg.data_dir.clone();
+    state.replace_config(cfg);
+    assert!(overview().await.contains("Not checked yet"));
+
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let store = |json: &str| {
+        std::fs::write(data_dir.join(crate::lzl_health::LZL_HEALTH_FILE), json).unwrap();
+    };
+    store(
+        r#"{"packed":{"count":12,"last_utc":null},"unpacked":{"count":3,"last_utc":null},"last_passed_utc":"2026-12-23T10:00:00Z"}"#,
+    );
+    let page = overview().await;
+    assert!(page.contains("In order"));
+    assert!(page.contains("12 packed and checked, 3 fully unpacked"));
+    assert!(page.contains("Daily check passed: 2026-12-23"));
+
+    let now = Utc::now().to_rfc3339();
+    store(&format!(
+        r#"{{"damages":[{{"file_name":"shop_FULL.lzl","kind":"repaired","seen_at_utc":"{now}","detail":"","is_reported":true}}]}}"#
+    ));
+    let page = overview().await;
+    assert!(page.contains("Errors found"));
+    assert!(page.contains("The archive shop_FULL.lzl was damaged on"));
+    server.abort();
+}

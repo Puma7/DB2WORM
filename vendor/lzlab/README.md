@@ -19,4 +19,11 @@ Built from LZLab commit `06efdb92479616761aef55733737442edf214a61`.
 2. Run `sha256sum LICENSE.md LICENSE.de.md THIRD-PARTY-NOTICES.txt linux-x64/lzlab windows-x64/lzlab.exe > SHA256SUMS` in this directory.
 3. Add the new version to `LZLAB_SUPPORTED_CONTRACTS` in `crates/db2worm-archiver/src/lzlab.rs`. Keep the old entries: older backups must stay restorable with a pinned older program.
 4. `pack-verified` must print `verified_pair`, `archive_sha256`, `archive_bytes`, `sidecar_sha256` and `sidecar_bytes`. DB2WORM relies on them instead of a second audit.
-5. Run `cargo test -p db2worm-archiver --test bundled_lzlab`. It packs, damages, repairs and unpacks with the real program.
+5. Record the reference archives of the new version on x64 Linux and add the version to `REFERENCE_ARCHIVES` in `crates/db2worm-archiver/src/lzlab_reference.rs`. Never change or remove those of older versions: they prove that backups made with them can still be unpacked.
+
+   ```sh
+   cargo run -p db2worm-archiver --example reference_backup -- /tmp/reference_backup
+   .github/scripts/record_lzlab_reference.sh vendor/lzlab/linux-x64/lzlab <version> /tmp/reference_backup
+   ```
+6. Run `cargo test -p db2worm-archiver --test bundled_lzlab --test lzlab_reliability`. It packs, damages, repairs and unpacks with the real program, and unpacks the archives of all shipped versions.
+7. Run the soak test for ten minutes: `LZLAB_SOAK_SECONDS=600 cargo test --release -p db2worm-archiver --test lzlab_reliability -- --ignored --nocapture`.

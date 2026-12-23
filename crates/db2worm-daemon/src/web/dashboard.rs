@@ -26,6 +26,7 @@ pub(super) async fn dashboard_handler(
         host,
         sb_state,
         known_databases,
+        lzl_health,
         connections,
         watcher_snap,
         ts_link_state,
@@ -68,6 +69,7 @@ pub(super) async fn dashboard_handler(
         let host = st_bg.cached_host_health_snapshot(&cfg_bg);
         let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
         let known_databases = KnownDatabases::load(&cfg_bg.data_dir);
+        let lzl_health = LzlHealth::load(&cfg_bg.data_dir);
         let connections = build_connection_views(&cfg_bg);
         let watcher_snap = load_watcher_status_snapshot(&cfg_bg);
         let ts_link_state = load_observed_tailscale_link_state_for_config(&cfg_bg);
@@ -86,6 +88,7 @@ pub(super) async fn dashboard_handler(
             host,
             sb_state,
             known_databases,
+            lzl_health,
             connections,
             watcher_snap,
             ts_link_state,
@@ -107,6 +110,7 @@ pub(super) async fn dashboard_handler(
             state.cached_host_health_snapshot(&cfg),
             StandbyStateStore::default(),
             KnownDatabases::default(),
+            LzlHealth::default(),
             Vec::new(),
             None,
             None,
@@ -133,6 +137,7 @@ pub(super) async fn dashboard_handler(
             alerts: &alerts,
             standby: &sb_state,
             known_databases: &known_databases,
+            lzl: &lzl_health,
             last_restore_test: last_test.as_ref(),
             restore_tests: &test_history,
             staging_shortages: &shortages,
@@ -519,6 +524,7 @@ pub(super) async fn dashboard_handler(
         last_restore_test,
         last_restore_test_day,
         last_restore_test_duration,
+        lzl_tile: lzl_tile(&cfg, &lzl_health, &clock, locale),
         heading_databases: heading_databases.to_string(),
         empty_databases: empty_databases.to_string(),
         heading_nas_guidance: heading_nas_guidance.to_string(),
@@ -552,6 +558,41 @@ pub(super) async fn dashboard_handler(
     };
 
     render_template(tmpl)
+}
+
+/// How reliable the `.lzl` archives are, or `None` on a server that has none.
+fn lzl_tile(
+    cfg: &DaemonConfig,
+    lzl: &LzlHealth,
+    clock: &DisplayClock,
+    locale: Locale,
+) -> Option<LzlTileView> {
+    if !lzl.is_shown(cfg) {
+        return None;
+    }
+    let say = |de: &str, en: &str| if locale == Locale::De { de } else { en }.to_string();
+    let is_damaged = !lzl.recent_damages(Utc::now()).is_empty();
+    let value = if lzl.has_failed_check() || is_damaged {
+        say("Fehler gefunden", "Errors found")
+    } else if lzl.last_passed_utc.is_some() {
+        say("In Ordnung", "In order")
+    } else {
+        say("Noch nicht geprüft", "Not checked yet")
+    };
+    let (packed, unpacked) = (lzl.packed.count, lzl.unpacked.count);
+    Some(LzlTileView {
+        value,
+        counts: match locale {
+            Locale::De => format!("{packed} geprüft gepackt, {unpacked} ganz entpackt"),
+            Locale::En => format!("{packed} packed and checked, {unpacked} fully unpacked"),
+        },
+        checked: lzl
+            .last_passed_utc
+            .map_or_else(String::new, |at| match locale {
+                Locale::De => format!("Tägliche Prüfung bestanden: {}", clock.minute(at)),
+                Locale::En => format!("Daily check passed: {}", clock.minute(at)),
+            }),
+    })
 }
 
 /// Steps from an empty server to the first backup. Empty once a backup exists or on a server that

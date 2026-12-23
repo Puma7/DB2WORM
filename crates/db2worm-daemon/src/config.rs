@@ -473,7 +473,7 @@ fn resolve_lzlab_archiver_with_discovery(
         lcfg = lcfg.with_decode_threads(decode);
     }
     db2worm_archiver::LzLabArchiver::new(lcfg)
-        .map(Some)
+        .map(|lz| Some(lz.with_observer(crate::lzl_health::recorder(&cfg.data_dir))))
         .map_err(|e| e.to_string())
 }
 

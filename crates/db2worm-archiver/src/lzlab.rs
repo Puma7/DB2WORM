@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use db2worm_core::{
@@ -177,6 +178,56 @@ pub enum LzLabError {
 
     #[error("Failed to execute LZLab process: {0}")]
     ProcessIo(#[from] std::io::Error),
+}
+
+impl LzLabError {
+    /// Whether the data itself is wrong. A full disk, a wrong password, a cancelled run or a missing
+    /// program say nothing about an archive.
+    #[must_use]
+    pub const fn is_damage(&self) -> bool {
+        matches!(
+            self,
+            Self::VerificationFailed(_)
+                | Self::CommandFailed {
+                    code: Some(4 | 5 | 7 | 9),
+                    ..
+                }
+        )
+    }
+}
+
+/// What the program did with an archive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LzLabStep {
+    Pack,
+    Unpack,
+    Repair,
+}
+
+/// Result of one pack, unpack or repair, for the record of how reliable the archives are.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LzLabEvent {
+    pub step: LzLabStep,
+    /// Name of the archive without its folder.
+    pub file_name: String,
+    /// `Err` holds the reason why the data is wrong. Other errors are not reported.
+    pub outcome: Result<(), String>,
+}
+
+/// Receives every [`LzLabEvent`] of an archiver.
+#[derive(Clone)]
+pub struct LzLabObserver(Arc<dyn Fn(LzLabEvent) + Send + Sync>);
+
+impl LzLabObserver {
+    pub fn new(observe: impl Fn(LzLabEvent) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(observe))
+    }
+}
+
+impl std::fmt::Debug for LzLabObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("LzLabObserver")
+    }
 }
 
 /// Configuration for invoking the bundled `lzlab` program or a copy that the operator configured.
@@ -922,6 +973,7 @@ pub struct LzLabSalvageReport {
 #[derive(Debug, Clone)]
 pub struct LzLabArchiver {
     config: LzLabConfig,
+    observer: Option<LzLabObserver>,
 }
 
 impl LzLabArchiver {
@@ -930,12 +982,41 @@ impl LzLabArchiver {
         // and `Command::new` are guaranteed to hash and execute the exact same file.
         config.binary_path = resolve_executable_path(&config.binary_path)?;
         config.validate()?;
-        Ok(Self { config })
+        Ok(Self {
+            config,
+            observer: None,
+        })
+    }
+
+    /// Reports the outcome of every pack, unpack and repair to `observer`.
+    #[must_use]
+    pub fn with_observer(mut self, observer: LzLabObserver) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     #[must_use]
     pub fn config(&self) -> &LzLabConfig {
         &self.config
+    }
+
+    fn observe<T>(&self, step: LzLabStep, archive: &Path, result: &Result<T, LzLabError>) {
+        let outcome = match result {
+            Ok(_) => Ok(()),
+            Err(err) if err.is_damage() => Err(err.to_string()),
+            Err(_) => return,
+        };
+        if let Some(LzLabObserver(observe)) = &self.observer {
+            observe(LzLabEvent {
+                step,
+                file_name: archive
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+                outcome,
+            });
+        }
     }
 
     /// Computes and verifies the SHA-256 digest of the configured `lzlab` binary.
@@ -1408,6 +1489,29 @@ impl LzLabArchiver {
         password: Option<&SecretString>,
         hooks: &ArchiveProgressHooks<'_>,
     ) -> Result<LzLabPackOutcome, LzLabError> {
+        let packed = self
+            .pack_pair(
+                input_file, output_lzl, output_lzr, profile, codec, zstd_level, parity_k, password,
+                hooks,
+            )
+            .await;
+        self.observe(LzLabStep::Pack, output_lzl, &packed);
+        packed
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pack_pair(
+        &self,
+        input_file: &Path,
+        output_lzl: &Path,
+        output_lzr: &Path,
+        profile: LzLabProfile,
+        codec: LzLabCodec,
+        zstd_level: u8,
+        parity_k: u8,
+        password: Option<&SecretString>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabPackOutcome, LzLabError> {
         if hooks.is_cancelled() {
             return Err(LzLabError::Cancelled);
         }
@@ -1562,6 +1666,24 @@ impl LzLabArchiver {
                 "the .lzl/.lzr files changed after LZLab verified them: verified {verified:?}, on disk {on_disk:?}; check the staging disk and run the backup again"
             )));
         }
+        // The checks above come from the run that wrote the pair. A restore starts from nothing but
+        // the file and the password, so the archive is opened once more in the same way.
+        if caps.reports_pack_receipt()
+            && let Err(err) = self
+                .compare_with_source(
+                    &tmp_lzl,
+                    input_file,
+                    &on_disk,
+                    original_size_bytes,
+                    password,
+                    hooks,
+                )
+                .await
+        {
+            remove_file_with_retry(&tmp_lzl).await;
+            remove_file_with_retry(&tmp_lzr).await;
+            return Err(err);
+        }
         let audit_duration_ms =
             u64::try_from(audit_started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
@@ -1610,6 +1732,92 @@ impl LzLabArchiver {
             pack_duration_ms,
             audit_duration_ms,
         })
+    }
+
+    /// Opens a new archive in processes of their own and compares what comes out with the original
+    /// file: small backups completely, large ones in parts spread over the whole file.
+    async fn compare_with_source(
+        &self,
+        archive_lzl: &Path,
+        source: &Path,
+        packed: &LzLabPackReceipt,
+        source_bytes: u64,
+        password: Option<&SecretString>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<(), LzLabError> {
+        let part = build_temp_lzlab_path(archive_lzl, "part");
+        let mut result = Ok(());
+        for (offset, length) in reopened_ranges(source_bytes, &packed.archive_sha256) {
+            result = self
+                .compare_range(archive_lzl, source, &part, offset, length, password, hooks)
+                .await;
+            remove_file_with_retry(&part).await;
+            if result.is_err() {
+                break;
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compare_range(
+        &self,
+        archive_lzl: &Path,
+        source: &Path,
+        part: &Path,
+        offset: u64,
+        length: u64,
+        password: Option<&SecretString>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<(), LzLabError> {
+        let mut cmd = self.build_base_command();
+        cmd.arg("unpack-range");
+        if password.is_some() {
+            cmd.arg("--passphrase-stdin");
+        }
+        cmd.arg("--")
+            .arg(archive_lzl)
+            .arg(part)
+            .arg(offset.to_string())
+            .arg(length.to_string());
+        let output = self
+            .run_command_with_password(
+                cmd,
+                password,
+                self.config.command_timeout,
+                hooks,
+                true,
+                MAX_LZLAB_STDOUT_BYTES,
+            )
+            .await?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            // The password is the one that just encrypted the archive, so any refusal of the data
+            // means that a restore would fail too.
+            if output.status.code() == Some(4) {
+                return Err(LzLabError::VerificationFailed(format!(
+                    "the new archive cannot be opened again: {stderr}; check memory and staging disk and run the backup again"
+                )));
+            }
+            return Err(LzLabError::CommandFailed {
+                command: "unpack-range".to_string(),
+                code: output.status.code(),
+                stderr,
+            });
+        }
+        let (source, part) = (source.to_path_buf(), part.to_path_buf());
+        let is_same =
+            tokio::task::spawn_blocking(move || is_same_range(&source, offset, &part, length))
+                .await
+                .map_err(|e| LzLabError::ProcessIo(std::io::Error::other(e.to_string())))??;
+        if is_same {
+            Ok(())
+        } else {
+            Err(LzLabError::VerificationFailed(format!(
+                "the new archive returns other data than the backup file in bytes {offset} to {}; check memory and staging disk and run the backup again",
+                offset + length
+            )))
+        }
     }
 
     /// Audits an `.lzl` archive together with its paired `.lzr` recovery file against `source_sha256`.
@@ -2062,6 +2270,32 @@ impl LzLabArchiver {
         password: Option<&SecretString>,
         hooks: &ArchiveProgressHooks<'_>,
     ) -> Result<LzLabUnpackOutcome, LzLabError> {
+        let unpacked = self
+            .unpack_checked(
+                archive_lzl,
+                output_file,
+                expected_source_bytes,
+                expected_source_sha256,
+                expected_variant,
+                password,
+                hooks,
+            )
+            .await;
+        self.observe(LzLabStep::Unpack, archive_lzl, &unpacked);
+        unpacked
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn unpack_checked(
+        &self,
+        archive_lzl: &Path,
+        output_file: &Path,
+        expected_source_bytes: u64,
+        expected_source_sha256: &str,
+        expected_variant: Option<LzLabArchiveVariant>,
+        password: Option<&SecretString>,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabUnpackOutcome, LzLabError> {
         if hooks.is_cancelled() {
             return Err(LzLabError::Cancelled);
         }
@@ -2240,6 +2474,29 @@ impl LzLabArchiver {
     }
 
     async fn repair_common(
+        &self,
+        subcommand: &str,
+        damaged_archive: &Path,
+        sidecar: &Path,
+        output_repaired: &Path,
+        expected_archive_sha256: &str,
+        hooks: &ArchiveProgressHooks<'_>,
+    ) -> Result<LzLabRepairOutcome, LzLabError> {
+        let repaired = self
+            .repair_checked(
+                subcommand,
+                damaged_archive,
+                sidecar,
+                output_repaired,
+                expected_archive_sha256,
+                hooks,
+            )
+            .await;
+        self.observe(LzLabStep::Repair, damaged_archive, &repaired);
+        repaired
+    }
+
+    async fn repair_checked(
         &self,
         subcommand: &str,
         damaged_archive: &Path,
@@ -3188,6 +3445,55 @@ async fn hash_file_with_cancel(
     }
 }
 
+/// Up to this size a new archive is unpacked completely for the comparison with the original.
+const REOPEN_FULLY_BYTES: u64 = 64 * 1024 * 1024;
+const REOPENED_PART_BYTES: u64 = 8 * 1024 * 1024;
+/// Parts between the start and the end of a large backup.
+const REOPENED_MIDDLE_PARTS: u64 = 6;
+
+/// The `(offset, length)` parts of a backup that are read back from its new archive. `seed` moves the
+/// middle parts, so every backup is checked in other places.
+fn reopened_ranges(source_bytes: u64, seed: &str) -> Vec<(u64, u64)> {
+    if source_bytes <= REOPEN_FULLY_BYTES {
+        return vec![(0, source_bytes)];
+    }
+    let end = source_bytes - REOPENED_PART_BYTES;
+    let slot = end / REOPENED_MIDDLE_PARTS;
+    let shift = seed
+        .get(..15)
+        .and_then(|hex| u64::from_str_radix(hex, 16).ok())
+        .unwrap_or_default()
+        % slot;
+    std::iter::once(0)
+        .chain((0..REOPENED_MIDDLE_PARTS).map(|i| i * slot + shift))
+        .chain([end])
+        .map(|offset| (offset, REOPENED_PART_BYTES))
+        .collect()
+}
+
+/// Whether `part` holds exactly the `length` bytes of `source` from `offset` on.
+fn is_same_range(source: &Path, offset: u64, part: &Path, length: u64) -> std::io::Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut part = std::fs::File::open(part)?;
+    if part.metadata()?.len() != length {
+        return Ok(false);
+    }
+    let mut source = std::fs::File::open(source)?;
+    source.seek(SeekFrom::Start(offset))?;
+    let mut left = length;
+    let (mut expected, mut actual) = (vec![0; 1 << 20], vec![0; 1 << 20]);
+    while left > 0 {
+        let n = usize::try_from(left.min(1 << 20)).unwrap_or(1 << 20);
+        source.read_exact(&mut expected[..n])?;
+        part.read_exact(&mut actual[..n])?;
+        if expected[..n] != actual[..n] {
+            return Ok(false);
+        }
+        left -= n as u64;
+    }
+    Ok(true)
+}
+
 fn build_temp_lzlab_path(target: &Path, ext: &str) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
     parent.join(format!(".db2worm_lzlab_{}.{ext}", OperationId::new()))
@@ -3771,9 +4077,71 @@ fn main() {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::AtomicBool;
     use tempfile::tempdir;
+
+    #[test]
+    fn a_new_archive_is_read_back_from_start_to_end() {
+        const PART: u64 = REOPENED_PART_BYTES;
+        assert_eq!(reopened_ranges(1, "ff"), [(0, 1)]);
+        assert_eq!(
+            reopened_ranges(REOPEN_FULLY_BYTES, "ff"),
+            [(0, REOPEN_FULLY_BYTES)]
+        );
+        for size in [REOPEN_FULLY_BYTES + 1, 147_000_000_000] {
+            for seed in ["0".repeat(64), "f".repeat(64), String::new()] {
+                let ranges = reopened_ranges(size, &seed);
+                assert_eq!(ranges.len(), 8);
+                assert_eq!(ranges[0], (0, PART));
+                assert_eq!(ranges[7], (size - PART, PART));
+                assert!(ranges.windows(2).all(|w| w[0].0 <= w[1].0), "{ranges:?}");
+            }
+        }
+        assert_ne!(
+            reopened_ranges(147_000_000_000, &"1".repeat(64)),
+            reopened_ranges(147_000_000_000, &"2".repeat(64))
+        );
+    }
+
+    #[test]
+    fn ranges_are_compared_byte_by_byte() {
+        let dir = tempdir().unwrap();
+        let (source, part) = (dir.path().join("a"), dir.path().join("b"));
+        let bytes: Vec<u8> = crate::lzlab_reference::noise(5).take(3 << 20).collect();
+        std::fs::write(&source, &bytes).unwrap();
+        let length = (2 << 20) + 5;
+        let mut range = bytes[7..7 + length].to_vec();
+        let is_same = |range: &[u8]| {
+            std::fs::write(&part, range).unwrap();
+            is_same_range(&source, 7, &part, length as u64).unwrap()
+        };
+        assert!(is_same(&range));
+        assert!(!is_same(&range[1..]));
+        *range.last_mut().unwrap() ^= 1;
+        assert!(!is_same(&range));
+    }
+
+    #[test]
+    fn only_wrong_data_counts_as_damage() {
+        let exit = |code| LzLabError::CommandFailed {
+            command: "unpack-verified".to_string(),
+            code,
+            stderr: String::new(),
+        };
+        for code in [4, 5, 7, 9] {
+            assert!(exit(Some(code)).is_damage(), "{code}");
+        }
+        for err in [
+            exit(Some(2)),
+            exit(Some(3)),
+            exit(None),
+            LzLabError::Cancelled,
+            LzLabError::DecryptionFailed,
+        ] {
+            assert!(!err.is_damage(), "{err}");
+        }
+        assert!(LzLabError::VerificationFailed(String::new()).is_damage());
+    }
 
     #[tokio::test]
     async fn lzlab_capabilities_selftest_protect_corrupt_and_repair_file() {

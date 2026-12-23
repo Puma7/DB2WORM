@@ -286,6 +286,29 @@ for attempt in $(seq 1 90); do
   [[ "${attempt}" -lt 90 ]] || { tail -40 "${WORKDIR}/service.log"; fail "the hotspare service did not fetch the new LOG"; }
   sleep 2
 done
+
+echo "== The hotspare service runs the daily LZLab check and reports the damaged FULL"
+for attempt in $(seq 1 60); do
+  sudo python3 - "${WORKDIR}" <<'PY' && break
+import json, pathlib, sqlite3, sys
+work = pathlib.Path(sys.argv[1])
+try:
+    hotspare = json.loads((work / "hotspare/lzl_health.json").read_text())
+    primary = json.loads((work / "primary/lzl_health.json").read_text())
+except FileNotFoundError:
+    sys.exit(1)
+if not hotspare["last_passed_utc"] or not all(d["is_reported"] for d in hotspare["damages"]):
+    sys.exit(1)
+print(hotspare)
+assert primary["packed"]["count"] == 4 and not primary["damages"], primary
+assert hotspare["unpacked"]["count"] >= 4, hotspare
+assert [(d["kind"], "_FULL_" in d["file_name"]) for d in hotspare["damages"]] == [("repaired", True)], hotspare
+actions = {row[0] for row in sqlite3.connect(work / "hotspare/catalog.db").execute("SELECT action FROM audit_events")}
+assert "lzlab.archive" in actions, actions
+PY
+  [[ "${attempt}" -lt 60 ]] || { tail -40 "${WORKDIR}/service.log"; fail "the daily LZLab check did not pass"; }
+  sleep 3
+done
 sudo pkill -TERM -f "${WORKDIR}/bin/db2wormd serve "
 wait "${service}" || true
 
