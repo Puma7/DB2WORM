@@ -10,6 +10,7 @@ pub mod doctor;
 pub mod executor;
 pub mod file_backup;
 pub mod file_jobs;
+pub mod fleet;
 pub mod health_verdict;
 pub mod jobs;
 pub mod lanes;
@@ -3643,6 +3644,7 @@ pub async fn run_daemon_server_with_ready(
         shutdown_rx.clone(),
     ));
     tokio::spawn(lzl_health::watch(Arc::clone(&state), shutdown_rx.clone()));
+    tokio::spawn(fleet::watch(Arc::clone(&state), shutdown_rx.clone()));
 
     info!(operation_id = %op_id, addr = %bind_addr, "DB2WORM local Web UI listening");
     println!("DB2WORM Web UI listening at http://{bind_addr}");

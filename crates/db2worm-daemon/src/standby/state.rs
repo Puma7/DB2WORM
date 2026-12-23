@@ -427,7 +427,8 @@ impl StandbyStateStore {
             .partition(|e| e.source_delivers())
     }
 
-    fn mirrors_of(&self, task: &RestoreMirrorTaskConfig) -> Vec<&StandbyDbState> {
+    /// Entries of `task` for the databases that it mirrors now.
+    pub(crate) fn mirrors_of(&self, task: &RestoreMirrorTaskConfig) -> Vec<&StandbyDbState> {
         let source = task.source_database.trim();
         self.entries_for_task(&task.id)
             .into_iter()

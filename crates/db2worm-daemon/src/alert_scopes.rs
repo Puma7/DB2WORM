@@ -80,6 +80,8 @@ fn is_live_scope(
         cfg.network_profile == NetworkProfile::TailscaleStrict
     } else if scope == crate::lzl_health::CHECK_SCOPE {
         crate::lzl_health::is_checked(cfg)
+    } else if scope == crate::fleet::WATCHER_SCOPE {
+        crate::fleet::expects_watcher(cfg)
     } else {
         // Bare action scopes belong to the legacy `[[databases]]` schedule.
         cfg.runs_legacy_schedule()
@@ -289,5 +291,18 @@ mod tests {
         legacy.mode = OperatingMode::Production;
         assert!(is_live_scope(&legacy, "Log", &old, now));
         assert!(!is_live_scope(&legacy, "FullCopyOnly", &old, now));
+    }
+
+    #[tokio::test]
+    async fn the_alert_about_a_watcher_ends_with_the_watcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let scope = crate::fleet::WATCHER_SCOPE;
+        assert!(remaining(&cfg, &[scope]).await.is_empty());
+        cfg.watcher_status_path = Some(dir.path().join("gone.json"));
+        assert_eq!(remaining(&cfg, &[scope]).await, [scope]);
     }
 }

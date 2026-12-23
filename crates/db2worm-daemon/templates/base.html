@@ -65,6 +65,7 @@
         <a href="/backup-jobs?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/backup-jobs" %}active{% endif %}">{{ nav_jobs }}</a>
         <a href="/restore?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/restore" %}active{% endif %}">{{ nav_restore }}</a>
         <a href="/standby?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/standby" %}active{% endif %}">{{ nav_standby }}</a>
+        <a href="/servers?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/servers" %}active{% endif %}">{% if is_de %}Alle Server{% else %}All Servers{% endif %}</a>
         <a href="/history?lang={{ lang }}&theme={{ theme }}" class="{% if current_path.starts_with("/history") %}active{% endif %}">{{ nav_history }}</a>
         <a href="/settings?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/settings" %}active{% endif %}">{{ nav_settings }}</a>
         <a href="/setup?lang={{ lang }}&theme={{ theme }}" class="{% if current_path == "/setup" %}active{% endif %}">{% if is_de %}Assistenten{% else %}Setup Wizards{% endif %}</a>
