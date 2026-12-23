@@ -4221,6 +4221,31 @@ async fn going_back_needs_a_time_and_a_confirmation_and_stops_the_mirror_first()
     .unwrap();
     assert!(page.contains("Not taken over"));
 
+    // A backup source is never overwritten, not even through a stopped mirror.
+    let mut cfg = state.config_snapshot();
+    cfg.jobs = vec![crate::jobs::BackupJobConfig {
+        id: "live".to_string(),
+        enabled: true,
+        connection_id: "sql".to_string(),
+        selection_mode: crate::jobs::DatabaseSelectionMode::Selected,
+        selected_databases: vec!["ERP".to_string()],
+        ..Default::default()
+    }];
+    let refused = crate::executor::take_over_from_point(
+        &cfg,
+        &state.catalog,
+        "mirror",
+        &crate::standby::TakeoverRequest {
+            target_database: "erp".to_string(),
+            stop_at_utc: None,
+        },
+        OperationId::new(),
+        None,
+    )
+    .await;
+    assert!(!refused.target_touched);
+    assert!(refused.error.unwrap().contains("is not overwritten"));
+
     // Without the newest backups there is no takeover, unless the operator clears the box.
     post_form(
         &state,
