@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.30] - 2026-12-23
+
 ### Added
 - **Duration and Server Load of Every Step (`db2worm-daemon`, `db2worm-catalog`):** The history lists the latest runs with the time for the database backup, for compressing and encrypting, and for the upload, plus the highest CPU and memory use. Each run has a page with a chart of its steps above CPU, memory, disk and network over time, and a table with duration, speed and load per step. CPU and memory are also shown for the database server, 7-Zip/LZLab and DB2WORM. The page works while a run is active; the job page links to it. Measured is the server that DB2WORM runs on, once per second. Runs are kept for 90 days. Not recorded: `db2wormd run-once` and `archive-wal`, runs before this version, and runs that end with a crash of the service.
 - **Encrypted LZLab Archives (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, `db2worm-restore`):** A job with the format `LZLab (.lzl)` can now be encrypted, with the password it would use for 7-Zip. LZLab encrypts every 4 MiB block with AES-256-GCM under a random key per archive and derives the wrapping key with Argon2id. Recovery key check, recovery sheet, previous passwords, restore test, hotspare and `db2worm-restore` work as with 7-Zip, and repair needs no password. **Update hotspare, restore and watcher machines first:** older versions reject the manifest of an encrypted `.lzl` backup. 7-Zip stays the default. The LZLab format has not had an external cryptographic review yet.
