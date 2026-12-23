@@ -71,7 +71,9 @@ use crate::config_history::{
 };
 use crate::coverage::KnownDatabases;
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
-use crate::disk_need::{copy_folder_need, staging_need, staging_shortages, unencrypted_cloud_copy};
+use crate::disk_need::{
+    copied_databases, copy_folder_need, staging_need, staging_shortages, unencrypted_cloud_copy,
+};
 use crate::doctor::{
     CheckStatus, DoctorCheck, DoctorRunOptions, run_doctor, run_doctor_with_options,
 };
@@ -79,7 +81,7 @@ use crate::executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
     execute_named_backup_job_with_progress, execute_scheduled_action_with_job_options,
     format_restore_test_target_label, load_observed_worm_level, load_worm_probe_state,
-    promote_standby_mirror_task, save_early_worm_probe, save_observed_worm_level,
+    promote_standby_mirror_task, save_early_worm_probe, save_observed_worm_level, stored_backups,
 };
 use crate::health_verdict::{
     HealthFacts, HealthLevel, HealthVerdict, RestoreTestHistory, WORM_TEST_PAGE, WormCheck,
@@ -97,12 +99,13 @@ use crate::local_time::{DisplayClock, parse_time_zone};
 use crate::lzl_health::LzlHealth;
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
-    PipelineError, UPLOAD_AB_BENCHMARK_AUTO_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
-    check_network_gate, diagnose_configured_tailscale, list_pending_uploads,
+    LocalCopyContent, PipelineError, UPLOAD_AB_BENCHMARK_AUTO_MIB, UploadAbBenchmarkReport,
+    UploadBenchmarkStore, check_copy_folder_writable, check_network_gate,
+    diagnose_configured_tailscale, list_pending_uploads,
     load_observed_tailscale_link_state_for_config, local_copy_folder_conflict,
     open_configured_storage, open_configured_storage_interactive,
-    parse_smb_transport_encryption_strict, run_storage_ab_upload_benchmark_with_options,
-    upload_worm_test_file,
+    parse_smb_transport_encryption_strict, preview_copy_cleanup,
+    run_storage_ab_upload_benchmark_with_options, upload_worm_test_file,
 };
 use crate::recovery_sheet::{
     RecoverySheetFormat, build_restore_prepare_cli_command, compute_key_check_fingerprint,
@@ -1291,6 +1294,13 @@ struct JobEditorView {
     estimated_db_size_gb: String,
     local_backup_copy_dir: String,
     local_copy_retention_days: String,
+    local_copy_diff_log_retention_days: String,
+    local_copy_max_gb: String,
+    local_copy_content: &'static str,
+    local_copy_only_on_failure: bool,
+    local_copy_verify: bool,
+    /// Opens the further settings when one of them differs from the default.
+    has_local_copy_rules: bool,
     full_interval_hours: u32,
     full_hour_utc: u32,
     full_minute_utc: u32,
@@ -2224,6 +2234,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/api/databases/discover", post(discover_databases_handler))
         .route("/api/worm/estimate", post(worm_estimate_api_handler))
+        .route("/api/copy-folder/check", post(check_copy_folder_handler))
         .route("/actions/backup-now", post(backup_now_action_handler))
         .route(
             "/actions/ignored-databases",
@@ -2323,6 +2334,50 @@ fn format_worm_confirm_required_error(
     }
 }
 
+/// The rules for the copy folder as the job form sends them.
+#[derive(Debug, Default, Deserialize)]
+struct LocalCopyFields {
+    local_copy_retention_days: Option<u32>,
+    local_copy_diff_log_retention_days: Option<u32>,
+    local_copy_max_gb: Option<u32>,
+    local_copy_content: Option<String>,
+    #[serde(default)]
+    local_copy_only_on_failure: bool,
+    #[serde(default)]
+    local_copy_verify: bool,
+}
+
+impl LocalCopyFields {
+    fn apply_to(self, options: &mut JobOptionsConfig) {
+        let limit = |value: Option<u32>| value.filter(|v| *v > 0);
+        options.local_copy_retention_days = limit(self.local_copy_retention_days);
+        options.local_copy_diff_log_retention_days = limit(self.local_copy_diff_log_retention_days);
+        options.local_copy_max_gb = limit(self.local_copy_max_gb);
+        options.local_copy_content =
+            LocalCopyContent::parse_or_default(self.local_copy_content.as_deref());
+        options.local_copy_only_on_failure = self.local_copy_only_on_failure;
+        options.local_copy_verify = self.local_copy_verify;
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct CopyFolderCheckRequest {
+    csrf_token: Option<String>,
+    /// Chosen by the page, so that it can show the ID even when no answer arrives.
+    operation_id: Option<OperationId>,
+    lang: Option<String>,
+    connection_id: Option<String>,
+    selection_mode: Option<String>,
+    #[serde(default)]
+    selected_databases: Vec<String>,
+    temp_staging_dir: Option<String>,
+    #[serde(default)]
+    subfolder_per_database: bool,
+    local_backup_copy_dir: String,
+    #[serde(flatten)]
+    local_copy: LocalCopyFields,
+}
+
 #[derive(Debug, Deserialize)]
 struct WormEstimateRequest {
     csrf_token: Option<String>,
@@ -2362,7 +2417,8 @@ struct WormEstimateRequest {
     encrypt: Option<bool>,
     temp_staging_dir: Option<String>,
     local_backup_copy_dir: Option<String>,
-    local_copy_retention_days: Option<u32>,
+    #[serde(flatten)]
+    local_copy: LocalCopyFields,
     schedule_preset: Option<String>,
     mode: Option<String>,
     subdir: Option<String>,

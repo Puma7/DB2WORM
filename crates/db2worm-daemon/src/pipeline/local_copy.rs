@@ -1,7 +1,8 @@
 //! Second copy of a backup in a folder of this server, for example on a USB drive or in a cloud
 //! sync folder. It is written beside the upload, so it exists even when the NAS is unreachable.
 
-use std::io::{Read, Write};
+use std::collections::HashSet;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::time::SystemTime;
 
 use db2worm_core::{MANIFEST_FILE_SUFFIX, Sha256StreamHasher, available_space_bytes};
@@ -19,17 +20,95 @@ const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 /// Manifests are small; anything larger in the folder is not one of ours.
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Which backups get a second copy. A FULL always does: nothing can be restored without one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalCopyContent {
+    #[default]
+    All,
+    FullAndDiff,
+    FullAndLog,
+    FullOnly,
+}
+
+impl LocalCopyContent {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::FullAndDiff => "full_and_diff",
+            Self::FullAndLog => "full_and_log",
+            Self::FullOnly => "full_only",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_or_default(raw: Option<&str>) -> Self {
+        [Self::FullAndDiff, Self::FullAndLog, Self::FullOnly]
+            .into_iter()
+            .find(|content| raw == Some(content.as_str()))
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub const fn includes(self, kind: BackupKind) -> bool {
+        match kind {
+            BackupKind::Full => true,
+            BackupKind::Diff => matches!(self, Self::All | Self::FullAndDiff),
+            BackupKind::Log => matches!(self, Self::All | Self::FullAndLog),
+        }
+    }
+}
+
 /// Where a job keeps its second copy and for how long.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LocalCopyTarget {
     pub root: PathBuf,
     pub subfolder_per_database: bool,
     /// Copies older than this are removed after a new FULL or DIFF. `None` keeps all of them.
     #[serde(default)]
     pub retention_days: Option<u32>,
+    /// Shorter limit for DIFF and LOG copies. `None` treats them like FULL copies.
+    #[serde(default)]
+    pub diff_log_retention_days: Option<u32>,
+    /// Space for the copies of all databases of the job. The oldest go first.
+    #[serde(default)]
+    pub max_gb: Option<u32>,
+    #[serde(default)]
+    pub content: LocalCopyContent,
+    /// Emergency folder: a copy is only written when the upload fails.
+    #[serde(default)]
+    pub only_on_failure: bool,
+    /// Reads every copy again after writing it.
+    #[serde(default)]
+    pub verify_after_write: bool,
 }
 
 impl LocalCopyTarget {
+    /// Whether a backup of this kind belongs into the folder.
+    #[must_use]
+    pub const fn takes(&self, kind: BackupKind) -> bool {
+        self.content.includes(kind)
+    }
+
+    /// Days for FULL copies and for DIFF and LOG copies. The second one is never the longer one,
+    /// because a DIFF or LOG is worthless without its FULL.
+    fn limits(&self) -> (Option<u32>, Option<u32>) {
+        let full = self.retention_days.filter(|days| *days > 0);
+        let diff_log = self.diff_log_retention_days.filter(|days| *days > 0);
+        let shorter = match (full, diff_log) {
+            (Some(full), Some(diff_log)) => Some(full.min(diff_log)),
+            (full, diff_log) => diff_log.or(full),
+        };
+        (full, shorter)
+    }
+
+    fn max_bytes(&self) -> Option<u64> {
+        self.max_gb
+            .filter(|gb| *gb > 0)
+            .map(|gb| u64::from(gb) * db2worm_core::disk::GIB)
+    }
+
     fn database_dir(&self, database_name: &str) -> PathBuf {
         if self.subfolder_per_database {
             self.root.join(sanitize_identifier(database_name))
@@ -187,9 +266,17 @@ fn copy_blocking(
     }
 
     let dest_archive = dir.join(&manifest.archive_file_name);
-    copy_verified(archive, &dest_archive, &manifest.archive_sha256, op_id)?;
+    let read_back = target.verify_after_write;
+    copy_verified(
+        archive,
+        &dest_archive,
+        &manifest.archive_sha256,
+        read_back,
+        op_id,
+    )?;
     if let Some((source, meta)) = sidecar {
-        copy_verified(source, &dir.join(&meta.file_name), &meta.sha256, op_id)?;
+        let dest = dir.join(&meta.file_name);
+        copy_verified(source, &dest, &meta.sha256, read_back, op_id)?;
     }
     // The manifest comes last: a copy without one is incomplete.
     let json = manifest.to_pretty_json().map_err(|err| err.to_string())?;
@@ -217,28 +304,51 @@ fn copy_verified(
     source: &Path,
     dest: &Path,
     expected_sha256: &str,
+    read_back: bool,
     op_id: OperationId,
 ) -> Result<(), String> {
     write_atomic(dest, op_id, |file| {
         let mut input = std::fs::File::open(source).map_err(|err| err.to_string())?;
-        let mut hasher = Sha256StreamHasher::new();
-        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
-        loop {
-            let read = input.read(&mut buffer).map_err(|err| err.to_string())?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-            file.write_all(&buffer[..read])
-                .map_err(|err| err.to_string())?;
-        }
-        let (sha256, written) = hasher.finalize_hex();
+        let (sha256, written) = hash_stream(&mut input, |chunk| file.write_all(chunk))?;
         let on_disk = file.metadata().map_err(|err| err.to_string())?.len();
         if !sha256.eq_ignore_ascii_case(expected_sha256) || on_disk != written {
             return Err("the copied file differs from the backup".to_string());
         }
+        if read_back {
+            file.sync_all().map_err(|err| err.to_string())?;
+            check_written(file, expected_sha256)?;
+        }
         Ok(())
     })
+}
+
+/// SHA-256 and length of `input`; every chunk is also handed to `sink`.
+fn hash_stream(
+    input: &mut std::fs::File,
+    mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
+) -> Result<(String, u64), String> {
+    let mut hasher = Sha256StreamHasher::new();
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    loop {
+        let read = input.read(&mut buffer).map_err(|err| err.to_string())?;
+        if read == 0 {
+            return Ok(hasher.finalize_hex());
+        }
+        hasher.update(&buffer[..read]);
+        sink(&buffer[..read]).map_err(|err| err.to_string())?;
+    }
+}
+
+/// Reads a finished copy from its start and compares it with the backup.
+fn check_written(file: &mut std::fs::File, expected_sha256: &str) -> Result<(), String> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|err| err.to_string())?;
+    let (sha256, _) = hash_stream(file, |_| Ok(()))?;
+    if sha256.eq_ignore_ascii_case(expected_sha256) {
+        Ok(())
+    } else {
+        Err("the copy was damaged while writing; the drive may be faulty".to_string())
+    }
 }
 
 /// Writes `dest` under a temporary name, flushes it to disk and renames it.
@@ -249,7 +359,12 @@ fn write_atomic(
 ) -> Result<(), String> {
     let name = dest.file_name().unwrap_or_default().to_string_lossy();
     let part = dest.with_file_name(format!(".{name}.{op_id}.part"));
-    let result = std::fs::File::create(&part)
+    let result = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&part)
         .map_err(|err| err.to_string())
         .and_then(|mut file| {
             fill(&mut file)?;
@@ -288,19 +403,63 @@ fn remove_stale_parts(dir: &Path) {
     }
 }
 
-fn is_same_database(a: &BackupManifest, b: &BackupManifest) -> bool {
-    let key = |m: &BackupManifest| {
-        db2worm_catalog::catalog_identity_key(m.engine, m.source_id.as_deref(), &m.database_name)
-    };
-    a.engine == b.engine && key(a) == key(b)
+/// A database whose copies lie in a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CopyDatabase {
+    pub engine: DatabaseEngine,
+    pub name: String,
+    pub source_id: Option<String>,
 }
 
-/// All complete copies of the database that `current` belongs to, with their folders.
-fn list_copies(
-    target: &LocalCopyTarget,
-    current: &BackupManifest,
-) -> Vec<(PathBuf, BackupManifest)> {
-    let database_dir = target.database_dir(&current.database_name);
+impl CopyDatabase {
+    fn of(manifest: &BackupManifest) -> Self {
+        Self {
+            engine: manifest.engine,
+            name: manifest.database_name.clone(),
+            source_id: manifest.source_id.clone(),
+        }
+    }
+
+    pub(crate) fn owns(&self, manifest: &BackupManifest) -> bool {
+        let key = |source_id: Option<&str>, name: &str| {
+            db2worm_catalog::catalog_identity_key(self.engine, source_id, name)
+        };
+        self.engine == manifest.engine
+            && key(self.source_id.as_deref(), &self.name)
+                == key(manifest.source_id.as_deref(), &manifest.database_name)
+    }
+}
+
+type Copy = (PathBuf, BackupManifest);
+
+/// All complete copies of `database`, with their folders.
+fn list_copies(target: &LocalCopyTarget, database: &CopyDatabase) -> Vec<Copy> {
+    let mut copies = read_copies(&target.database_dir(&database.name));
+    copies.retain(|(_, manifest)| database.owns(manifest));
+    copies
+}
+
+/// The databases that have copies in the folder.
+pub(crate) fn databases_in_copy_folder(target: &LocalCopyTarget) -> Vec<CopyDatabase> {
+    let dirs: Vec<PathBuf> = if target.subfolder_per_database {
+        std::fs::read_dir(&target.root)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    } else {
+        vec![target.root.clone()]
+    };
+    let mut databases = Vec::new();
+    for (_, manifest) in dirs.iter().flat_map(|dir| read_copies(dir)) {
+        let database = CopyDatabase::of(&manifest);
+        if !databases.contains(&database) {
+            databases.push(database);
+        }
+    }
+    databases
+}
+
+/// Complete copies below the folder that holds `FULL`, `DIFF` and `LOG`.
+fn read_copies(database_dir: &Path) -> Vec<Copy> {
     let mut copies = Vec::new();
     for kind in [BackupKind::Full, BackupKind::Diff, BackupKind::Log] {
         let dir = database_dir.join(kind.as_str());
@@ -325,10 +484,7 @@ fn list_copies(
             else {
                 continue;
             };
-            if manifest.manifest_file_name() == name
-                && manifest.backup_kind == kind
-                && is_same_database(&manifest, current)
-            {
+            if manifest.manifest_file_name() == name && manifest.backup_kind == kind {
                 // Copies written by older versions carry the lock of the file on the NAS.
                 manifest.worm_lock_until_utc = None;
                 copies.push((dir.clone(), manifest));
@@ -338,27 +494,222 @@ fn list_copies(
     copies
 }
 
-/// Removes copies past their retention time. Backups that a kept DIFF or LOG needs stay, and
-/// nothing goes unless a FULL from the last two days is among the copies.
-fn prune_old_copies(target: &LocalCopyTarget, current: &BackupManifest, op_id: OperationId) {
-    let Some(retention_days) = target.retention_days.filter(|days| *days > 0) else {
-        return;
+fn copy_bytes(manifest: &BackupManifest) -> u64 {
+    let sidecar = manifest.recovery_sidecar.as_ref();
+    manifest
+        .archive_size_bytes
+        .saturating_add(sidecar.map_or(0, |sc| sc.size_bytes))
+}
+
+/// Backups past their limit. Those that a kept DIFF or LOG needs are not among them, and there are
+/// none for a database without a FULL from the last two days.
+fn expired_copies(
+    manifests: &[BackupManifest],
+    (full_days, diff_log_days): (Option<u32>, Option<u32>),
+    now: DateTime<Utc>,
+) -> HashSet<BackupId> {
+    let expired_after = |days: Option<u32>| -> HashSet<BackupId> {
+        let Some(retention_days) = days else {
+            return HashSet::new();
+        };
+        let policy = RetentionPolicy {
+            retention_days,
+            worm_lock_days: 0,
+            require_fresh_full_hours: db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS,
+        };
+        let plan = plan_retention(manifests, &policy, now);
+        plan.deletable.iter().map(|m| m.backup_id).collect()
     };
-    let copies = list_copies(target, current);
-    let manifests: Vec<BackupManifest> = copies.iter().map(|(_, m)| m.clone()).collect();
-    let policy = RetentionPolicy {
-        retention_days,
-        worm_lock_days: 0,
-        require_fresh_full_hours: db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS,
+    let by_full = expired_after(full_days);
+    if full_days == diff_log_days {
+        return by_full;
+    }
+    let by_diff_log = expired_after(diff_log_days);
+    manifests
+        .iter()
+        .filter(|m| match m.backup_kind {
+            BackupKind::Full => {
+                by_full.contains(&m.backup_id) && by_diff_log.contains(&m.backup_id)
+            }
+            // A physical PostgreSQL FULL cannot start without the WAL written during it.
+            _ if m.pg_pitr.is_some() => by_full.contains(&m.backup_id),
+            _ => by_diff_log.contains(&m.backup_id),
+        })
+        .map(|m| m.backup_id)
+        .collect()
+}
+
+/// What a cleanup removes and what is left after it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CopyCleanup {
+    pub kept: usize,
+    pub kept_bytes: u64,
+    pub oldest_kept_utc: Option<DateTime<Utc>>,
+    pub removed: usize,
+    pub removed_bytes: u64,
+    /// The backups of the last day alone already need more than the limit.
+    pub is_over_limit: bool,
+    /// Expired backups that could not be deleted. They count as kept.
+    pub not_removed: usize,
+}
+
+impl CopyCleanup {
+    fn keep(&mut self, copy: &BackupManifest, bytes: u64) {
+        self.kept += 1;
+        self.kept_bytes += bytes;
+        self.oldest_kept_utc = Some(self.oldest_kept_utc.map_or(copy.created_at_utc, |oldest| {
+            oldest.min(copy.created_at_utc)
+        }));
+    }
+}
+
+/// `stored` are backups of the same databases that reached the backup storage. Only an emergency
+/// folder counts them, because it holds single backups instead of whole chains.
+fn plan_cleanup(
+    target: &LocalCopyTarget,
+    copies: &[Copy],
+    stored: &[BackupManifest],
+    now: DateTime<Utc>,
+) -> (HashSet<BackupId>, CopyCleanup) {
+    let mut manifests: Vec<BackupManifest> = copies.iter().map(|(_, m)| m.clone()).collect();
+    if target.only_on_failure {
+        manifests.extend(stored.iter().cloned().map(|mut m| {
+            m.worm_lock_until_utc = None;
+            m
+        }));
+    }
+    let expire = |limits| {
+        let mut expired = expired_copies(&manifests, limits, now);
+        if target.only_on_failure {
+            // Another emergency copy is no replacement: the newer FULL must be in the storage.
+            let is_superseded = |copy: &BackupManifest| {
+                let database = CopyDatabase::of(copy);
+                stored.iter().any(|m| {
+                    m.backup_kind == BackupKind::Full
+                        && m.created_at_utc > copy.created_at_utc
+                        && database.owns(m)
+                })
+            };
+            for (_, copy) in copies {
+                if expired.contains(&copy.backup_id) && !is_superseded(copy) {
+                    expired.remove(&copy.backup_id);
+                }
+            }
+        }
+        expired
     };
-    let deletable: std::collections::HashSet<BackupId> =
-        plan_retention(&manifests, &policy, Utc::now())
-            .deletable
+    let kept_bytes = |expired: &HashSet<BackupId>| -> u64 {
+        copies
             .iter()
-            .map(|m| m.backup_id)
-            .collect();
+            .filter(|(_, m)| !expired.contains(&m.backup_id))
+            .map(|(_, m)| copy_bytes(m))
+            .sum()
+    };
+    let (full_days, diff_log_days) = target.limits();
+    let mut expired = expire((full_days, diff_log_days));
+    let max_bytes = target.max_bytes();
+    if let Some(max_bytes) = max_bytes
+        && kept_bytes(&expired) > max_bytes
+    {
+        // Shortens the time for all databases alike, day by day, until the rest fits.
+        let oldest_days = copies
+            .iter()
+            .map(|(_, m)| (now - m.created_at_utc).num_days())
+            .max()
+            .and_then(|days| u32::try_from(days).ok())
+            .unwrap_or(0);
+        let start = full_days.map_or(oldest_days, |days| days.min(oldest_days));
+        for days in (1..=start).rev() {
+            let shorter = |limit: Option<u32>| Some(limit.map_or(days, |limit| limit.min(days)));
+            let limits = (shorter(full_days), shorter(diff_log_days));
+            let candidate = expire(limits);
+            if kept_bytes(&candidate) < kept_bytes(&expired) {
+                expired = candidate;
+            }
+            if kept_bytes(&expired) <= max_bytes {
+                break;
+            }
+        }
+    }
+    let mut cleanup = CopyCleanup::default();
+    for (_, m) in copies {
+        if expired.contains(&m.backup_id) {
+            cleanup.removed += 1;
+            cleanup.removed_bytes += copy_bytes(m);
+        } else {
+            cleanup.keep(m, copy_bytes(m));
+        }
+    }
+    cleanup.is_over_limit = max_bytes.is_some_and(|max| cleanup.kept_bytes > max);
+    (expired, cleanup)
+}
+
+fn list_all_copies(target: &LocalCopyTarget, databases: &[CopyDatabase]) -> Vec<Copy> {
+    let mut seen = HashSet::new();
+    databases
+        .iter()
+        .flat_map(|database| list_copies(target, database))
+        .filter(|(_, m)| seen.insert(m.backup_id))
+        .collect()
+}
+
+/// What the next cleanup would do. Changes nothing.
+pub(crate) fn preview_copy_cleanup(
+    target: &LocalCopyTarget,
+    databases: &[CopyDatabase],
+    stored: &[BackupManifest],
+) -> CopyCleanup {
+    let copies = list_all_copies(target, databases);
+    plan_cleanup(target, &copies, stored, Utc::now()).1
+}
+
+/// Applies the limits to the copies of all `databases` of a job at once. The result counts what is
+/// really left, also when a file could not be deleted.
+pub(crate) fn clean_copy_folder(
+    target: &LocalCopyTarget,
+    databases: &[CopyDatabase],
+    stored: &[BackupManifest],
+    op_id: OperationId,
+) -> CopyCleanup {
+    let copies = list_all_copies(target, databases);
+    let (expired, mut cleanup) = plan_cleanup(target, &copies, stored, Utc::now());
+    for (copy, bytes_left) in remove_copies(&copies, &expired, op_id) {
+        cleanup.keep(copy, bytes_left);
+        cleanup.not_removed += 1;
+        cleanup.removed -= 1;
+        cleanup.removed_bytes -= bytes_left;
+    }
+    cleanup.is_over_limit = target
+        .max_bytes()
+        .is_some_and(|max| cleanup.kept_bytes > max);
+    cleanup
+}
+
+/// Removes the copies of one database that are past their limit in days.
+fn prune_old_copies(target: &LocalCopyTarget, current: &BackupManifest, op_id: OperationId) {
+    let limits = target.limits();
+    // Whether an emergency copy is still needed depends on the storage; the job checks that.
+    if limits == (None, None) || target.only_on_failure {
+        return;
+    }
+    let copies = list_copies(target, &CopyDatabase::of(current));
+    let manifests: Vec<BackupManifest> = copies.iter().map(|(_, m)| m.clone()).collect();
+    remove_copies(
+        &copies,
+        &expired_copies(&manifests, limits, Utc::now()),
+        op_id,
+    );
+}
+
+/// Returns the copies that could not be deleted completely, with the bytes they still use.
+fn remove_copies<'a>(
+    copies: &'a [Copy],
+    expired: &HashSet<BackupId>,
+    op_id: OperationId,
+) -> Vec<(&'a BackupManifest, u64)> {
+    let mut left = Vec::new();
     for (dir, manifest) in copies {
-        if !deletable.contains(&manifest.backup_id) {
+        if !expired.contains(&manifest.backup_id) {
             continue;
         }
         let sidecar = manifest.recovery_sidecar.as_ref().map(|sc| &sc.file_name);
@@ -380,14 +731,38 @@ fn prune_old_copies(target: &LocalCopyTarget, current: &BackupManifest, op_id: O
                 archive = %manifest.archive_file_name,
                 "Removed an expired second copy"
             ),
-            Err(err) => warn!(
-                operation_id = %op_id,
-                archive = %manifest.archive_file_name,
-                error = %err,
-                "Could not remove an expired second copy; the next backup tries again"
-            ),
+            Err(err) => {
+                warn!(
+                    operation_id = %op_id,
+                    archive = %manifest.archive_file_name,
+                    error = %err,
+                    "Could not remove an expired second copy; the next backup tries again"
+                );
+                let sidecar = manifest.recovery_sidecar.as_ref();
+                let bytes_left =
+                    std::iter::once((&manifest.archive_file_name, manifest.archive_size_bytes))
+                        .chain(sidecar.map(|sc| (&sc.file_name, sc.size_bytes)))
+                        .filter(|(name, _)| dir.join(name).symlink_metadata().is_ok())
+                        .map(|(_, bytes)| bytes)
+                        .sum();
+                left.push((manifest, bytes_left));
+            }
         }
     }
+    left
+}
+
+/// Whether the service can write into the folder. Leaves nothing behind, also no new folder.
+pub(crate) fn check_copy_folder_writable(root: &Path) -> std::io::Result<()> {
+    let missing: Vec<&Path> = root.ancestors().take_while(|dir| !dir.exists()).collect();
+    let probe = root.join(format!(".db2worm_test.{}.tmp", OperationId::new()));
+    let written = std::fs::create_dir_all(root).and_then(|()| std::fs::write(&probe, b"ok"));
+    let removed = std::fs::remove_file(&probe);
+    for dir in missing {
+        // Only removes empty folders.
+        let _ = std::fs::remove_dir(dir);
+    }
+    written.and(removed)
 }
 
 /// Stands in for the backup storage while that is unreachable, so that a job can still write its
@@ -511,6 +886,7 @@ mod tests {
                 root: dir.path().join("copies"),
                 subfolder_per_database: true,
                 retention_days,
+                ..Default::default()
             };
             Self { dir, cfg, target }
         }
@@ -624,6 +1000,184 @@ mod tests {
         std::fs::write(dir.join(format!("bad{MANIFEST_FILE_SUFFIX}")), b"{").unwrap();
         folder.copy(&manifest(BackupKind::Full, 0)).await.unwrap();
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 6);
+    }
+
+    /// Kinds and ages in days of the copies that stay.
+    fn kept_after(
+        target: &LocalCopyTarget,
+        backups: &[(BackupKind, i64)],
+        gb_each: u64,
+        stored: &[BackupManifest],
+    ) -> (Vec<(BackupKind, i64)>, CopyCleanup) {
+        let copies: Vec<Copy> = backups
+            .iter()
+            .map(|(kind, age)| {
+                let mut m = manifest(*kind, *age);
+                m.archive_size_bytes = gb_each * db2worm_core::disk::GIB;
+                m.worm_lock_until_utc = None;
+                (PathBuf::new(), m)
+            })
+            .collect();
+        let (expired, cleanup) = plan_cleanup(target, &copies, stored, Utc::now());
+        let kept: Vec<_> = copies
+            .iter()
+            .zip(backups)
+            .filter(|((_, m), _)| !expired.contains(&m.backup_id))
+            .map(|(_, backup)| *backup)
+            .collect();
+        assert_eq!(cleanup.kept, kept.len());
+        assert_eq!(cleanup.kept + cleanup.removed, backups.len());
+        (kept, cleanup)
+    }
+
+    #[test]
+    fn diff_and_log_copies_can_go_earlier_than_full_copies() {
+        use BackupKind::{Diff, Full, Log};
+        let backups = [
+            (Full, 40),
+            (Full, 20),
+            (Diff, 19),
+            (Log, 18),
+            (Full, 7),
+            (Diff, 6),
+            (Log, 5),
+            (Log, 3),
+            (Full, 0),
+        ];
+        let target = |full, diff_log| LocalCopyTarget {
+            retention_days: full,
+            diff_log_retention_days: diff_log,
+            ..Default::default()
+        };
+        let kept = |target: &LocalCopyTarget| kept_after(target, &backups, 1, &[]).0;
+        // The LOG of day 3 needs the DIFF and the LOG before it, although both are too old.
+        let recent = [(Full, 7), (Diff, 6), (Log, 5), (Log, 3), (Full, 0)];
+        let with_old_full = [&[(Full, 20)], &recent[..]].concat();
+        assert_eq!(kept(&target(Some(30), Some(4))), with_old_full);
+        assert_eq!(kept(&target(Some(4), None)), recent);
+        // Longer DIFF and LOG copies would be worthless without their FULL.
+        assert_eq!(kept(&target(Some(4), Some(30))), recent);
+        let all_fulls = [&[(Full, 40)], &with_old_full[..]].concat();
+        assert_eq!(kept(&target(None, Some(4))), all_fulls);
+        assert_eq!(kept(&target(None, None)), backups);
+    }
+
+    #[test]
+    fn size_limit_removes_the_oldest_but_never_the_newest_chain() {
+        use BackupKind::{Full, Log};
+        let backups = [(Full, 5), (Log, 4), (Full, 3), (Log, 2), (Full, 0)];
+        let limited = |max_gb| {
+            let target = LocalCopyTarget {
+                max_gb: Some(max_gb),
+                ..Default::default()
+            };
+            kept_after(&target, &backups, 10, &[])
+        };
+        let (kept, cleanup) = limited(50);
+        assert_eq!(kept, backups);
+        assert_eq!(cleanup.removed_bytes, 0);
+        let (kept, cleanup) = limited(49);
+        assert_eq!(kept, backups[2..]);
+        assert!(!cleanup.is_over_limit);
+        assert_eq!(limited(29).0, [(Full, 0)]);
+        let (kept, cleanup) = limited(5);
+        assert_eq!(kept, [(Full, 0)]);
+        assert!(cleanup.is_over_limit);
+
+        // Without a fresh FULL nothing goes, whatever the limit says.
+        let target = LocalCopyTarget {
+            retention_days: Some(1),
+            max_gb: Some(1),
+            ..Default::default()
+        };
+        let old = [(Full, 9), (Full, 5)];
+        let (kept, cleanup) = kept_after(&target, &old, 10, &[]);
+        assert_eq!(kept, old);
+        assert!(cleanup.is_over_limit);
+    }
+
+    #[test]
+    fn emergency_copies_go_once_a_newer_full_is_in_the_storage() {
+        use BackupKind::{Full, Log};
+        let target = LocalCopyTarget {
+            retention_days: Some(5),
+            only_on_failure: true,
+            ..Default::default()
+        };
+        let backups = [(Full, 9), (Log, 8), (Log, 2)];
+        assert_eq!(kept_after(&target, &backups, 1, &[]).0, backups);
+        // A newer emergency copy does not count, only a FULL in the storage.
+        let outage = [(Full, 9), (Full, 0)];
+        assert_eq!(kept_after(&target, &outage, 1, &[]).0, outage);
+        assert_eq!(
+            kept_after(&target, &outage, 1, &[manifest(Full, 10)]).0,
+            outage
+        );
+        let stored = [manifest(Full, 3), manifest(Full, 0)];
+        let kept = kept_after(&target, &backups, 1, &stored).0;
+        assert_eq!(kept, [(Log, 2)]);
+    }
+
+    #[test]
+    fn full_backups_are_always_copied() {
+        for (raw, diff, log) in [
+            (None, true, true),
+            (Some("full_and_diff"), true, false),
+            (Some("full_and_log"), false, true),
+            (Some("full_only"), false, false),
+        ] {
+            let content = LocalCopyContent::parse_or_default(raw);
+            assert_eq!(content.as_str(), raw.unwrap_or("all"));
+            let kinds = [BackupKind::Full, BackupKind::Diff, BackupKind::Log];
+            assert_eq!(kinds.map(|k| content.includes(k)), [true, diff, log]);
+        }
+    }
+
+    #[tokio::test]
+    async fn copies_are_read_again_on_request() {
+        let mut folder = Folder::new(None);
+        folder.target.verify_after_write = true;
+        folder.copy(&manifest(BackupKind::Full, 0)).await.unwrap();
+        assert_eq!(folder.files(BackupKind::Full).len(), 2);
+
+        let path = folder.dir.path().join("copy");
+        std::fs::write(&path, b"archive bytez").unwrap();
+        let mut file = std::fs::File::open(&path).unwrap();
+        let expected = manifest(BackupKind::Full, 0).archive_sha256;
+        let err = check_written(&mut file, &expected).unwrap_err();
+        assert!(err.contains("damaged while writing"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn databases_are_found_by_their_copies() {
+        for is_split in [true, false] {
+            let mut folder = Folder::new(None);
+            folder.target.subfolder_per_database = is_split;
+            assert_eq!(databases_in_copy_folder(&folder.target), []);
+            let full = manifest(BackupKind::Full, 0);
+            let mut other = manifest(BackupKind::Full, 0);
+            other.database_name = "erp".to_string();
+            for m in [&full, &manifest(BackupKind::Log, 0), &other] {
+                folder.copy(m).await.unwrap();
+            }
+            let found = databases_in_copy_folder(&folder.target);
+            assert_eq!(found.len(), 2);
+            assert!(found.contains(&CopyDatabase::of(&full)));
+        }
+    }
+
+    #[test]
+    fn folder_test_leaves_nothing_behind() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("a/b");
+        check_copy_folder_writable(&root).unwrap();
+        assert!(!dir.path().join("a").exists());
+        std::fs::create_dir_all(&root).unwrap();
+        check_copy_folder_writable(&root).unwrap();
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::write(dir.path().join("file"), b"").unwrap();
+        let blocked = dir.path().join("file/sub");
+        assert!(check_copy_folder_writable(&blocked).is_err());
     }
 
     #[test]

@@ -64,6 +64,16 @@ pub fn sha256_file_with_cancel(
     path: &Path,
     cancel: Option<&AtomicBool>,
 ) -> Result<Option<(String, u64)>, CoreError> {
+    sha256_file_until(path, || {
+        cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+    })
+}
+
+/// Like [`sha256_file_with_cancel`], but asks `is_cancelled` between the reads.
+pub fn sha256_file_until(
+    path: &Path,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Option<(String, u64)>, CoreError> {
     let file = File::open(path).map_err(|source| CoreError::Io {
         path: path.display().to_string(),
         source,
@@ -75,7 +85,7 @@ pub fn sha256_file_with_cancel(
     let mut total_bytes: u64 = 0;
 
     loop {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        if is_cancelled() {
             return Ok(None);
         }
         let read = reader.read(&mut buf).map_err(|source| CoreError::Io {

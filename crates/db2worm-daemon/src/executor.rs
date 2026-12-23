@@ -1,12 +1,13 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::{CatalogStore, ChainBreak};
 use db2worm_core::{
-    AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
-    LzLabCodec, LzLabProfile, OperationId, SecretString, WormProtectionLevel,
+    AuditEvent, BackupKind, BackupManifest, DatabaseEngine, DiskGuardConfig, GIB,
+    LZLAB_DEFAULT_ZSTD_LEVEL, LzLabCodec, LzLabProfile, OperationId, SecretString,
+    WormProtectionLevel,
 };
 use db2worm_notify::{
     AlertDecision, AlertState, NotificationMessage, Notifier, ProblemKey,
@@ -23,12 +24,12 @@ use crate::jobs::{
     JobOptionsConfig, SqlServerCompressionMode,
 };
 use crate::pipeline::{
-    LiveRestoreVerifier, NETWORK_PATH_INTERVAL, OfflineStorage, PendingReplayKindFilter,
-    PipelineError, PipelineExecutionOptions, check_network_gate,
-    execute_automated_restore_test_with_timelines_and_progress,
-    execute_backup_pipeline_with_options, list_pending_uploads_for_source, observe_network_path,
-    open_configured_storage_with_s3_override, replay_pending_uploads_filtered,
-    replay_pending_uploads_with_options, with_live_network_path,
+    CopyDatabase, LiveRestoreVerifier, LocalCopyTarget, NETWORK_PATH_INTERVAL, OfflineStorage,
+    PendingReplayKindFilter, PipelineError, PipelineExecutionOptions, check_network_gate,
+    clean_copy_folder, execute_automated_restore_test_with_timelines_and_progress,
+    execute_backup_pipeline_with_options, list_pending_uploads_for_source,
+    local_copy_folder_conflict, observe_network_path, open_configured_storage_with_s3_override,
+    replay_pending_uploads_filtered, replay_pending_uploads_with_options, with_live_network_path,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -595,8 +596,9 @@ pub async fn execute_scheduled_action_with_job_options(
     let mut network_path_label: Option<String> = None;
     // With a second copy the backup still runs when the storage is unreachable. Transaction logs
     // then do not wait for the full outage tolerance, because their schedule is tight.
-    let has_offline_fallback =
-        job_opts.local_copy.is_some() && action != ScheduledAction::RestoreTest;
+    let has_offline_fallback = backup_kind_of(action)
+        .zip(job_opts.local_copy.as_ref())
+        .is_some_and(|(kind, target)| target.takes(kind));
     let startup_policy = if has_offline_fallback && action == ScheduledAction::Log {
         capped_outage_policy(cfg, OFFLINE_LOG_WAIT_SECS)
     } else {
@@ -1481,6 +1483,16 @@ pub async fn execute_scheduled_action_with_job_options(
     }
 
     let _ = backend.close().await;
+
+    if let Some(ref target) = job_opts.local_copy
+        && matches!(
+            backup_kind_of(action),
+            Some(BackupKind::Full | BackupKind::Diff)
+        )
+    {
+        let staging = job_opts.staging_root_override.as_deref();
+        enforce_copy_folder_limits(cfg, catalog, target, staging, op_id).await;
+    }
 
     if !cancelled_by_operator
         && job_opts
@@ -4312,6 +4324,95 @@ const OFFLINE_LOG_WAIT_SECS: u64 = 60;
 /// Cause in the alert of each database; the alert of the storage itself has the details.
 const UNREACHABLE_AT_START: &str = "the storage was unreachable when the run started";
 
+const fn backup_kind_of(action: ScheduledAction) -> Option<BackupKind> {
+    match action {
+        ScheduledAction::FullCopyOnly | ScheduledAction::FullRegular => Some(BackupKind::Full),
+        ScheduledAction::Diff => Some(BackupKind::Diff),
+        ScheduledAction::Log => Some(BackupKind::Log),
+        ScheduledAction::RestoreTest => None,
+    }
+}
+
+/// Backups of `databases` that are in the backup storage, for the cleanup of an emergency folder.
+pub(crate) fn stored_backups(
+    cfg: &DaemonConfig,
+    catalog: &CatalogStore,
+    databases: &[CopyDatabase],
+) -> Vec<BackupManifest> {
+    databases
+        .iter()
+        .flat_map(|db| {
+            catalog
+                .list_backups_for_retention(&db.name, &cfg.storage.target_id)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| row.manifest)
+                .filter(|manifest| db.owns(manifest))
+        })
+        .collect()
+}
+
+/// Applies the rules of a copy folder that need all databases of the job or the catalog.
+#[allow(clippy::cast_precision_loss)]
+async fn enforce_copy_folder_limits(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    target: &LocalCopyTarget,
+    staging_override: Option<&Path>,
+    op_id: OperationId,
+) {
+    if target.max_gb.is_none() && !target.only_on_failure {
+        return;
+    }
+    // A folder set by hand in the TOML may lie in the backup storage, where the originals are.
+    if let Some(conflict) = local_copy_folder_conflict(cfg, staging_override, &target.root) {
+        warn!(operation_id = %op_id, folder = %target.root.display(), "Copy folder not cleaned: {conflict}");
+        return;
+    }
+    let databases: Vec<CopyDatabase> = cfg
+        .databases
+        .iter()
+        .map(|db| CopyDatabase {
+            engine: db.engine,
+            name: db.name.clone(),
+            source_id: Some(build_source_id(db, &db.name)),
+        })
+        .collect();
+    let stored = match catalog.lock() {
+        Ok(cat) if target.only_on_failure => stored_backups(cfg, &cat, &databases),
+        _ => Vec::new(),
+    };
+    let folder = target.clone();
+    let Ok(cleanup) =
+        tokio::task::spawn_blocking(move || clean_copy_folder(&folder, &databases, &stored, op_id))
+            .await
+    else {
+        return;
+    };
+    if let Some(max_gb) = target.max_gb
+        && cleanup.is_over_limit
+    {
+        let reason = match cleanup.not_removed {
+            0 => "nothing more can be removed safely. Next step: raise the limit or copy fewer backups".to_string(),
+            count => format!("{count} old copies could not be deleted. Next step: close programs that use these files and check the permissions of the service in the folder; the next backup tries again"),
+        };
+        let detail = format!(
+            "The copies in '{}' need {:.1} GB, more than the limit of {max_gb} GB, and {reason}",
+            target.root.display(),
+            cleanup.kept_bytes as f64 / GIB as f64
+        );
+        warn!(operation_id = %op_id, "{detail}");
+        if let Ok(cat) = catalog.lock() {
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "copy_folder.over_limit",
+                "E_COPY_FOLDER_LIMIT",
+                detail,
+            ));
+        }
+    }
+}
+
 /// Added to the alert about a missing second copy.
 const COPY_GAP: &str = "The copy folder alone is incomplete until the next FULL backup. Next step: check the copy folder in the job settings and its drive";
 /// Added to the alert when the storage is unreachable and the job has a copy folder.
@@ -4754,6 +4855,7 @@ mod tests {
                 root: dir.path().join("copies"),
                 subfolder_per_database: true,
                 retention_days: None,
+                ..Default::default()
             }),
             ..JobExecutionOptions::default()
         };
@@ -4838,6 +4940,125 @@ mod tests {
         for action in [FullRegular, Log] {
             assert_eq!(run_without_storage(action, true).await, ["storage", "shop"]);
         }
+    }
+
+    #[tokio::test]
+    async fn size_limit_and_emergency_folder_are_cleaned_after_a_run() {
+        use crate::pipeline::LocalCopyTarget;
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            ..DaemonConfig::default()
+        };
+        let db: crate::config::DatabaseTargetConfig = serde_json::from_value(serde_json::json!({
+            "name": "shop", "engine": "mssql", "host": "db1"
+        }))
+        .unwrap();
+        cfg.databases = vec![db.clone()];
+        let now = chrono::Utc::now();
+        let manifest = |age_days: i64| -> db2worm_core::BackupManifest {
+            let created = now - chrono::Duration::days(age_days);
+            let backup_id = db2worm_core::BackupId::new();
+            let kind = db2worm_core::BackupKind::Full;
+            let base =
+                db2worm_core::BackupManifest::build_base_name("shop", kind, created, backup_id);
+            serde_json::from_value(serde_json::json!({
+                "schema_version": db2worm_core::MANIFEST_SCHEMA_VERSION,
+                "backup_id": backup_id,
+                "engine": "mssql",
+                "database_name": "shop",
+                "backup_kind": kind,
+                "is_copy_only": false,
+                "created_at_utc": created,
+                "created_at_epoch": created.timestamp(),
+                "archive_file_name": format!("{base}.7z"),
+                "archive_size_bytes": 2 * db2worm_core::GIB,
+                "archive_sha256": "0".repeat(64),
+                "original_file_name": "shop.bak",
+                "original_size_bytes": 1,
+                "encrypted": false,
+                "header_encrypted": false,
+                "compression_level": 1,
+                "server_free_bytes": 1,
+                "worm_level_at_upload": db2worm_core::WormProtectionLevel::Standard,
+                "tool_version": "1.0.0",
+                "source_id": super::build_source_id(&db, "shop"),
+            }))
+            .unwrap()
+        };
+        let folder = dir.path().join("copies");
+        let full_dir = folder.join("shop").join("FULL");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        let add = |m: &db2worm_core::BackupManifest| {
+            std::fs::write(full_dir.join(&m.archive_file_name), b"x").unwrap();
+            let json = m.to_pretty_json().unwrap();
+            std::fs::write(full_dir.join(m.manifest_file_name()), json).unwrap();
+        };
+        let files = || std::fs::read_dir(&full_dir).unwrap().count();
+        let catalog = Mutex::new(db2worm_catalog::CatalogStore::open_in_memory().unwrap());
+        let op_id = OperationId::new();
+        let mut target = LocalCopyTarget {
+            root: folder.clone(),
+            subfolder_per_database: true,
+            ..Default::default()
+        };
+
+        for age in [9, 0] {
+            add(&manifest(age));
+        }
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 4, "no limit");
+        target.max_gb = Some(3);
+        let mut same_folder = cfg.clone();
+        same_folder.storage.local_path = Some(folder.clone());
+        same_folder.storage.subdir = String::new();
+        super::enforce_copy_folder_limits(&same_folder, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 4, "the folder is the backup storage itself");
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 2);
+        let events = || catalog.lock().unwrap().list_audit_events(None, 9).unwrap();
+        assert!(events().is_empty());
+
+        // A folder in place of the archive cannot be deleted as a file, like one that is in use.
+        let locked = manifest(9);
+        add(&locked);
+        let locked_archive = full_dir.join(&locked.archive_file_name);
+        std::fs::remove_file(&locked_archive).unwrap();
+        std::fs::create_dir(&locked_archive).unwrap();
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 4);
+        let detail = &events()[0].detail;
+        assert!(detail.contains("need 4.0 GB"), "{detail}");
+        assert!(detail.contains("1 old copies could not"), "{detail}");
+        std::fs::remove_dir(&locked_archive).unwrap();
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 2);
+        assert_eq!(events().len(), 1, "within the limit again");
+
+        target.max_gb = Some(1);
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 2);
+        let events = events();
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_eq!(event.action, "copy_folder.over_limit");
+        }
+
+        std::fs::remove_dir_all(&full_dir).unwrap();
+        std::fs::create_dir_all(&full_dir).unwrap();
+        add(&manifest(9));
+        target.max_gb = None;
+        target.retention_days = Some(5);
+        target.only_on_failure = true;
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 2, "the storage has nothing newer");
+        catalog
+            .lock()
+            .unwrap()
+            .record_backup(&cfg.storage.target_id, "shop/FULL/x.7z", &manifest(0))
+            .unwrap();
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 0);
     }
 
     #[test]

@@ -218,9 +218,16 @@ fn server_space_notes(
             ));
         }
         text.push('.');
+        if let Some(max_gb) = need.exceeded_max_gb {
+            text.push_str(&say!(
+                locale,
+                " Das ist mehr als die erlaubten {max_gb} GB. Alte Kopien werden deshalb früher gelöscht.",
+                " That is more than the {max_gb} GB you allow, so old copies are deleted earlier."
+            ));
+        }
         notes.push(ServerSpaceNote {
             text,
-            is_warning: is_short,
+            is_warning: is_short || need.exceeded_max_gb.is_some(),
         });
     }
     if let Some(service) = unencrypted_cloud_copy(job) {
@@ -232,6 +239,174 @@ fn server_space_notes(
             ),
             is_warning: true,
         });
+    }
+    notes
+}
+
+/// Longest wait for a copy folder on a network drive that does not answer.
+const COPY_FOLDER_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Tests the copy folder of the job form and tells what the next cleanup would delete.
+pub(super) async fn check_copy_folder_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CopyFolderCheckRequest>,
+) -> Response {
+    let op_id = req.operation_id.unwrap_or_default();
+    if let Err((status, problem)) =
+        verify_mutating_request(&state, &headers, req.csrf_token.as_deref())
+    {
+        tracing::warn!(operation_id = %op_id, %status, error = %problem, "Copy folder check refused");
+        return (status, format!("{problem} (op={op_id})")).into_response();
+    }
+    tracing::info!(operation_id = %op_id, folder = %req.local_backup_copy_dir, "Checking a copy folder");
+    let cfg = state.config_snapshot();
+    let locale = req
+        .lang
+        .as_deref()
+        .map(Locale::parse_or_default)
+        .unwrap_or_else(|| resolve_ui_prefs(&cfg, &headers, None).0);
+    let as_folder = |raw: &str| Some(PathBuf::from(raw.trim())).filter(|p| p != "");
+    let mut job = BackupJobConfig {
+        connection_id: req.connection_id.unwrap_or_default().trim().to_string(),
+        selection_mode: match req.selection_mode.as_deref() {
+            Some("all_non_system") => DatabaseSelectionMode::AllNonSystem,
+            _ => DatabaseSelectionMode::Selected,
+        },
+        selected_databases: req.selected_databases,
+        ..Default::default()
+    };
+    job.options.subfolder_per_database = req.subfolder_per_database;
+    job.options.temp_staging_dir = req.temp_staging_dir.as_deref().and_then(as_folder);
+    job.options.local_backup_copy_dir = as_folder(&req.local_backup_copy_dir);
+    req.local_copy.apply_to(&mut job.options);
+
+    let st = Arc::clone(&state);
+    let check =
+        tokio::task::spawn_blocking(move || copy_folder_notes(&st, &cfg, &job, locale, op_id));
+    let notes = match tokio::time::timeout(COPY_FOLDER_CHECK_TIMEOUT, check).await {
+        Ok(Ok(notes)) => notes,
+        _ => vec![ServerSpaceNote {
+            text: say!(
+                locale,
+                "Der Ordner antwortet nicht. Bitte Laufwerk oder Netzwerkverbindung prüfen (op={op_id}).",
+                "The folder does not answer. Check the drive or the network connection (op={op_id})."
+            ),
+            is_warning: true,
+        }],
+    };
+    Json(serde_json::json!({ "ok": !notes.iter().any(|n| n.is_warning), "notes": notes }))
+        .into_response()
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn copy_folder_notes(
+    state: &AppState,
+    cfg: &DaemonConfig,
+    job: &BackupJobConfig,
+    locale: Locale,
+    op_id: OperationId,
+) -> Vec<ServerSpaceNote> {
+    let note = |text: String, is_warning: bool| ServerSpaceNote { text, is_warning };
+    let Some(target) = job.options.local_copy_target() else {
+        let text = say!(
+            locale,
+            "Bitte zuerst einen Ordner eintragen (op={op_id}).",
+            "Enter a folder first (op={op_id})."
+        );
+        return vec![note(text, true)];
+    };
+    let root = target.root.display();
+    if !target.root.is_absolute() {
+        let text = say!(
+            locale,
+            "Bitte den vollständigen Pfad eintragen, zum Beispiel D:\\Backup (op={op_id}).",
+            "Enter the full path, for example D:\\Backup (op={op_id})."
+        );
+        return vec![note(text, true)];
+    }
+    if let Some(reason) =
+        local_copy_folder_conflict(cfg, job.options.temp_staging_dir.as_deref(), &target.root)
+    {
+        let text = say!(
+            locale,
+            "Dieser Ordner geht nicht: Er liegt im Backup-Speicher selbst oder im temporären Arbeitsordner. Bitte einen Ordner auf einem anderen Laufwerk wählen (op={op_id}).",
+            "This folder cannot be used: {reason} (op={op_id})."
+        );
+        return vec![note(text, true)];
+    }
+    if let Err(err) = check_copy_folder_writable(&target.root) {
+        let text = say!(
+            locale,
+            "DB2WORM kann in {root} nicht schreiben: {err}. Bitte Laufwerk und Rechte des Dienstes prüfen (op={op_id}).",
+            "DB2WORM cannot write to {root}: {err}. Check the drive and the permissions of the service (op={op_id})."
+        );
+        return vec![note(text, true)];
+    }
+    let mut notes = vec![note(
+        say!(
+            locale,
+            "DB2WORM kann in {root} schreiben.",
+            "DB2WORM can write to {root}."
+        ),
+        false,
+    )];
+    let databases = copied_databases(cfg, job);
+    let stored = if target.only_on_failure {
+        let catalog = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        stored_backups(cfg, &catalog, &databases)
+    } else {
+        Vec::new()
+    };
+    let plan = preview_copy_cleanup(&target, &databases, &stored);
+    let size = |bytes: u64| format!("{:.1} GB", bytes as f64 / GIB as f64);
+    let (kept, removed) = (plan.kept, plan.removed);
+    if kept + removed == 0 {
+        let text = say!(
+            locale,
+            "Von den Datenbanken dieses Jobs liegen dort noch keine Kopien.",
+            "It holds no copies of the databases of this job yet."
+        );
+        notes.push(note(text, false));
+        return notes;
+    }
+    let (total, total_size) = (kept + removed, size(plan.kept_bytes + plan.removed_bytes));
+    let removed_size = size(plan.removed_bytes);
+    let mut text = say!(
+        locale,
+        "Dort liegen {total} Kopien dieses Jobs ({total_size}). ",
+        "It holds {total} copies of this job ({total_size}). "
+    );
+    text.push_str(&if removed == 0 {
+        say!(
+            locale,
+            "Mit diesen Einstellungen würde jetzt nichts gelöscht.",
+            "With these settings nothing would be deleted now."
+        )
+    } else {
+        say!(
+            locale,
+            "Mit diesen Einstellungen würde die nächste Voll- oder DIFF-Sicherung {removed} davon löschen ({removed_size}).",
+            "With these settings the next full or DIFF backup would delete {removed} of them ({removed_size})."
+        )
+    });
+    if let Some(oldest) = plan.oldest_kept_utc {
+        let oldest = cfg.display_clock(locale).minute(oldest);
+        text.push_str(&say!(
+            locale,
+            " Die älteste verbleibende ist vom {oldest}.",
+            " The oldest one left is from {oldest}."
+        ));
+    }
+    notes.push(note(text, false));
+    if plan.is_over_limit {
+        let kept_size = size(plan.kept_bytes);
+        let text = say!(
+            locale,
+            "Das Größenlimit reicht nicht: Mindestens {kept_size} müssen bleiben, damit sich die Datenbanken wiederherstellen lassen. Bitte das Limit erhöhen oder weniger Sicherungen kopieren (op={op_id}).",
+            "The size limit is too small: at least {kept_size} must stay so that the databases can be restored. Raise the limit or copy fewer backups (op={op_id})."
+        );
+        notes.push(note(text, true));
     }
     notes
 }
@@ -478,7 +653,7 @@ pub(super) async fn worm_estimate_api_handler(
             }
             if let Some(dir) = req.local_backup_copy_dir {
                 job.options.local_backup_copy_dir = as_folder(dir);
-                job.options.local_copy_retention_days = req.local_copy_retention_days;
+                req.local_copy.apply_to(&mut job.options);
             }
             edited_job = Some(job.clone());
             candidate.jobs.push(job);
@@ -618,7 +793,12 @@ pub(super) fn build_job_summary_views(
             };
             let mut dest = j.destination_label.clone();
             if let Some(ref local_cp) = j.options.local_backup_copy_dir {
-                dest.push_str(&format!(" + {}", local_cp.display()));
+                let when = match (j.options.local_copy_only_on_failure, locale) {
+                    (false, _) => "",
+                    (true, Locale::De) => " (nur im Notfall)",
+                    (true, Locale::En) => " (emergency only)",
+                };
+                dest.push_str(&format!(" + {}{when}", local_cp.display()));
             }
             let schedule_label = describe_job_schedule(cfg, &j.schedule, locale);
             let next_run_label =
@@ -701,6 +881,7 @@ const SUGGESTED_COPY_RETENTION_DAYS: u32 = 14;
 pub(super) fn build_job_editor_view(job: &BackupJobConfig, clock: &DisplayClock) -> JobEditorView {
     let has_wd =
         |d: u32| job.schedule.run_weekdays.is_empty() || job.schedule.run_weekdays.contains(&d);
+    let optional = |value: Option<u32>| value.map(|v| v.to_string()).unwrap_or_default();
     JobEditorView {
         id: job.id.clone(),
         name: job.name.clone(),
@@ -733,6 +914,19 @@ pub(super) fn build_job_editor_view(job: &BackupJobConfig, clock: &DisplayClock)
             }
             None => String::new(),
         },
+        local_copy_diff_log_retention_days: optional(
+            job.options.local_copy_diff_log_retention_days,
+        ),
+        local_copy_max_gb: optional(job.options.local_copy_max_gb),
+        local_copy_content: job.options.local_copy_content.as_str(),
+        local_copy_only_on_failure: job.options.local_copy_only_on_failure,
+        // Suggested for a new folder; an existing one keeps what the operator chose.
+        local_copy_verify: job.options.local_copy_verify
+            || job.options.local_backup_copy_dir.is_none(),
+        has_local_copy_rules: job.options.local_copy_diff_log_retention_days.is_some()
+            || job.options.local_copy_max_gb.is_some()
+            || job.options.local_copy_content != LocalCopyContent::All
+            || job.options.local_copy_only_on_failure,
         full_interval_hours: job.schedule.full_interval_hours,
         full_hour_utc: job.schedule.full_hour_utc,
         full_minute_utc: job.schedule.full_minute_utc,
@@ -1091,6 +1285,11 @@ pub(super) async fn save_backup_job_handler(
             },
         }
     };
+    // The rules of the copy folder mean nothing without a folder. Empty and 0 stand for no limit.
+    let has_copy_folder = get_s("local_backup_copy_dir").is_some();
+    let copy_limit = |k: &str, err_slot: &mut Option<String>| {
+        Some(parse_u32_field(k, 0, err_slot)).filter(|limit| has_copy_folder && *limit > 0)
+    };
     let parse_u64_field = |k: &str, default: u64, err_slot: &mut Option<String>| -> u64 {
         match get_s(k) {
             None => default,
@@ -1378,10 +1577,17 @@ pub(super) async fn save_backup_job_handler(
                 Some("make_full_backup") => BrokenChainBehavior::MakeFullBackup,
                 _ => BrokenChainBehavior::GenerateError,
             },
-            local_copy_retention_days: get_s("local_backup_copy_dir")
-                .and_then(|_| get_s("local_copy_retention_days"))
-                .map(|_| parse_u32_field("local_copy_retention_days", 0, &mut numeric_err))
-                .filter(|days| *days > 0),
+            local_copy_retention_days: copy_limit("local_copy_retention_days", &mut numeric_err),
+            local_copy_diff_log_retention_days: copy_limit(
+                "local_copy_diff_log_retention_days",
+                &mut numeric_err,
+            ),
+            local_copy_max_gb: copy_limit("local_copy_max_gb", &mut numeric_err),
+            local_copy_content: LocalCopyContent::parse_or_default(
+                get_s("local_copy_content").as_deref(),
+            ),
+            local_copy_only_on_failure: has_copy_folder && get_b("local_copy_only_on_failure"),
+            local_copy_verify: has_copy_folder && get_b("local_copy_verify"),
             local_backup_copy_dir: get_s("local_backup_copy_dir").map(PathBuf::from),
             pg_backup_mode: match get_s("pg_backup_mode").as_deref() {
                 Some("physical_base_and_wal") => {

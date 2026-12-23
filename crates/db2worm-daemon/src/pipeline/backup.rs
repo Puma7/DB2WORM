@@ -244,7 +244,12 @@ pub async fn execute_backup_pipeline_with_options(
     // With a copy folder the new backup is worth taking during an outage; the older file stays in
     // the journal and is uploaded first once the storage is back.
     let is_bridged_outage = |err: &PipelineError| {
-        opts.preflight_already_verified && opts.local_copy.is_some() && err.is_storage_failure()
+        opts.preflight_already_verified
+            && opts
+                .local_copy
+                .as_ref()
+                .is_some_and(|t| t.takes(backup_kind))
+            && err.is_storage_failure()
     };
     if (!opts.preflight_already_verified || adopted > 0) && !copy_only {
         if backup_kind == BackupKind::Log {
@@ -580,7 +585,10 @@ pub async fn execute_backup_pipeline_with_options(
             lzlab_threads: active_lzlab.as_ref().and_then(|lz| lz.config().max_threads),
             recovery_parity_k: opts.recovery_parity_k,
             manifest: None,
-            local_copy: opts.local_copy.clone(),
+            local_copy: opts
+                .local_copy
+                .clone()
+                .filter(|t| t.takes(produced.backup_kind)),
             server_free_bytes: disk.available_bytes,
             created_at_utc: now,
         };
@@ -695,7 +703,7 @@ pub async fn execute_backup_pipeline_with_options(
             })?;
             let eff_k = opts.recovery_parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
             // Enforce conservative `.lzl` + 2×`.lzr` staging space ceiling (and query `lzlab plan`
-            // preflight for exact RAM/disk ceilings) BEFORE spawning `lzlab pack-verified`.
+            // preflight for exact RAM/disk ceilings) BEFORE LZLab packs anything.
             let (a_max, r_max) =
                 estimate_lzlab_lzl_and_lzr_upper_bounds(produced.original_size_bytes, eff_k)
                     .map_err(PipelineError::Producer)?;
@@ -1266,10 +1274,14 @@ pub async fn execute_backup_pipeline_with_options(
         }
         uploaded
     };
+    let local_target = opts
+        .local_copy
+        .as_ref()
+        .filter(|t| t.takes(manifest.backup_kind));
     // The second copy runs beside the upload and does not depend on it: when the NAS fails, this
     // copy is the backup that is left.
     let local_copy = async {
-        let target = opts.local_copy.as_ref()?;
+        let target = local_target?;
         if let Some(ref p) = opts.progress {
             p.begin_side_step(PHASE_LOCAL_COPY);
         }
@@ -1291,7 +1303,20 @@ pub async fn execute_backup_pipeline_with_options(
         }
         Some(copied)
     };
-    let ((uploaded, live_network_path), local_copy) = tokio::join!(upload, local_copy);
+    let ((uploaded, live_network_path), local_copy) =
+        if local_target.is_some_and(|t| t.only_on_failure) {
+            let uploaded = upload.await;
+            let copied = match uploaded.0 {
+                Err(_) => local_copy.await,
+                Ok(_) => {
+                    drop(local_copy);
+                    None
+                }
+            };
+            (uploaded, copied)
+        } else {
+            tokio::join!(upload, local_copy)
+        };
     let (local_copy_path, local_copy_error) = match local_copy {
         Some(Ok(path)) => (Some(path), None),
         Some(Err(detail)) => (None, Some(detail)),
