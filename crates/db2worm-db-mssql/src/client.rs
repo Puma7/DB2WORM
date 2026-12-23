@@ -5,23 +5,23 @@ use db2worm_core::{BackupKind, MsSqlLogicalFile};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel, Row, SqlBrowser};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::chain::BackupHeaderInfo;
 use crate::config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 use crate::error::MsSqlError;
 use crate::sql::{
-    CheckDbIssue, CheckDbReport, DB_FILE_ALLOCATIONS_QUERY, DatabaseInfo, ForeignBackupRecord,
-    MSDB_BACKUP_FILELIST_QUERY, MSDB_BACKUP_HEADER_QUERY, MSDB_METADATA_PERMS_QUERY,
-    MsSqlBackupOptions, MsSqlDbFileAllocation, MsSqlMetadataPermissions, MsSqlVolumeInfo,
-    SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg, SqlServiceInfo,
-    TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
+    CheckDbIssue, CheckDbReport, DB_FILE_ALLOCATIONS_QUERY, DatabaseInfo, FIXED_DRIVES_QUERY,
+    FULL_CONTROL_QUERY, ForeignBackupRecord, MSDB_BACKUP_FILELIST_QUERY, MSDB_BACKUP_HEADER_QUERY,
+    MSDB_METADATA_PERMS_QUERY, MsSqlBackupOptions, MsSqlDbFileAllocation, MsSqlMetadataPermissions,
+    MsSqlVolumeInfo, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg,
+    SqlServiceInfo, TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
     build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
     build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
     build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
     decode_msdb_backup_type_char, derive_linux_volume_dir, evaluate_checkdb_rows,
-    is_checkdb_corruption_row, quote_ident, quote_literal,
+    grant_restore_role_sql, is_checkdb_corruption_row, quote_ident, quote_literal,
 };
 
 /// How sure it is that SQL Server finished a `BACKUP` when the commit hook runs.
@@ -759,7 +759,7 @@ impl MsSqlClient {
         {
             Ok(header) => Ok(header),
             Err(msdb_err) => {
-                tracing::warn!(
+                warn!(
                     db = database_name,
                     target = target_file_path,
                     error = %msdb_err,
@@ -1083,6 +1083,42 @@ impl MsSqlClient {
         Ok(evaluate_checkdb_rows(database_name, issues))
     }
 
+    /// The current login, if it may not create databases and so cannot restore any.
+    pub async fn login_without_restore_rights(&mut self) -> Result<Option<String>, MsSqlError> {
+        if self.check_metadata_permissions().await?.can_create_db {
+            return Ok(None);
+        }
+        let (_, login, _) = self.server_banner().await?;
+        Ok(Some(login))
+    }
+
+    /// Statement that an administrator must run before the current login can restore databases and
+    /// check them, or `None` when nothing is missing.
+    pub async fn missing_restore_grant(&mut self) -> Result<Option<String>, MsSqlError> {
+        let (_, login, _) = self.server_banner().await?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let query = async {
+            self.inner
+                .simple_query(FULL_CONTROL_QUERY)
+                .await?
+                .into_row()
+                .await
+        };
+        let row = match tokio::time::timeout(self.metadata_timeout, query).await {
+            Ok(row) => row?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: "missing_restore_grant".to_string(),
+                    timeout_secs,
+                });
+            }
+        }
+        .ok_or_else(|| MsSqlError::MissingBackupHeader("missing_restore_grant".to_string()))?;
+        let full_control = row.try_get::<i32, _>("full_control")? == Some(1);
+        Ok((!full_control).then(|| grant_restore_role_sql(&login)))
+    }
+
     /// Queries free and total bytes on SQL Server database volumes via `sys.dm_os_volume_stats`.
     pub async fn query_volume_free_space(&mut self) -> Result<Vec<MsSqlVolumeInfo>, MsSqlError> {
         self.ensure_not_poisoned("query_volume_free_space")?;
@@ -1134,7 +1170,50 @@ impl MsSqlClient {
                 });
             }
         }
+        if out.iter().any(|v| v.volume_mount_point.contains(':')) {
+            self.add_drives_without_databases(&mut out).await;
+        }
         Ok(out)
+    }
+
+    async fn add_drives_without_databases(&mut self, volumes: &mut Vec<MsSqlVolumeInfo>) {
+        let query = async {
+            self.inner
+                .simple_query(FIXED_DRIVES_QUERY)
+                .await?
+                .into_first_result()
+                .await
+        };
+        let rows = match tokio::time::timeout(self.metadata_timeout, query).await {
+            Ok(Ok(rows)) => rows,
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "Could not list the drives of the SQL Server");
+                return;
+            }
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return;
+            }
+        };
+        for row in rows {
+            let drive = row.try_get::<&str, _>("volume_mount_point").ok().flatten();
+            let (Some(drive), Some(available_bytes)) =
+                (drive, extract_optional_u64(&row, "available_bytes"))
+            else {
+                continue;
+            };
+            if !volumes
+                .iter()
+                .any(|v| v.volume_mount_point.eq_ignore_ascii_case(drive.trim()))
+            {
+                volumes.push(MsSqlVolumeInfo {
+                    volume_mount_point: drive.trim().to_string(),
+                    available_bytes,
+                    total_bytes: 0,
+                    is_linux_path_fallback: false,
+                });
+            }
+        }
     }
 
     /// Queries existing allocated physical file paths and byte sizes for `database_name` via

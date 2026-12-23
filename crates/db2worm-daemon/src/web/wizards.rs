@@ -83,6 +83,8 @@ pub(super) struct SetupTemplate {
     pub(super) db_secret_ready: bool,
     pub(super) next_db_pw_key: String,
     pub(super) next_hotspare_pw_key: String,
+    pub(super) standby_login_sql: String,
+    pub(super) restore_login_sql: String,
     pub(super) connections: Vec<DbmsConnectionView>,
     pub(super) catalog_dbs_json: String,
     pub(super) pg_archive_config_path: String,
@@ -317,6 +319,10 @@ pub(super) async fn setup_wizards_handler(
     let next_db_pw_key = next_free_db_password_key(&cfg_for_bg, DEFAULT_DB_PASSWORD_KEY);
     let next_hotspare_pw_key =
         next_free_db_password_key(&cfg_for_bg, DEFAULT_HOTSPARE_PASSWORD_KEY);
+    let login_script =
+        |login| db2worm_db_mssql::standby_login_script(login, None).unwrap_or_default();
+    let standby_login_sql = login_script("db2worm_standby");
+    let restore_login_sql = login_script("db2worm_restore");
     let tmpl = SetupTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -419,6 +425,8 @@ pub(super) async fn setup_wizards_handler(
         db_secret_ready: vault_snap.source_for(&next_db_pw_key).is_configured(),
         next_db_pw_key,
         next_hotspare_pw_key,
+        standby_login_sql,
+        restore_login_sql,
         connections: build_connection_views_with_vault(&cfg_for_bg, &vault_snap),
         catalog_dbs_json,
         pg_archive_config_path: resolve_absolute_config_path_display(&state.config_path),
