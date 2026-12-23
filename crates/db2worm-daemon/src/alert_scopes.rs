@@ -75,6 +75,8 @@ fn is_live_scope(
             .any(|t| t.enabled && tail_after(rest, &t.id).is_some())
     } else if scope.starts_with("tailscale.") {
         cfg.network_profile == NetworkProfile::TailscaleStrict
+    } else if scope == crate::lzl_health::CHECK_SCOPE {
+        crate::lzl_health::is_checked(cfg)
     } else {
         // Bare action scopes belong to the legacy `[[databases]]` schedule.
         cfg.runs_legacy_schedule()
