@@ -715,6 +715,26 @@ class BenchmarkTests(LabTestCase):
             expect(page.locator("#bench-waiting")).to_have_class(re.compile("hidden"))
             self.assert_clean(page)
 
+    def test_benchmark_does_not_start_while_the_job_makes_a_backup(self):
+        page = self.open("/backup-jobs", "en")
+        page.locator("#compression-benchmark-card > summary").click()
+        running = {
+            "operation_id": "backup-1",
+            "job_id": page.locator("#bench_real_job").input_value(),
+            "action": "full_copy_only",
+            "state": "running",
+        }
+
+        def jobs(route):
+            response = route.fetch()
+            route.fulfill(response=response, json={**response.json(), "jobs": [running]})
+
+        page.route("**/api/jobs", jobs)
+        page.locator("#btn-real-now").click()
+        expect(page.locator("#bench-status")).to_contain_text("Click again once it is done")
+        expect(page.locator("#bench-waiting")).to_be_hidden()
+        self.assert_clean(page)
+
     def test_waiting_benchmark_explains_a_missing_sample(self):
         waiting = {"id": "op-7", "job_name": "Shop", "problem": "not enough free disk space"}
 

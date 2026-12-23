@@ -331,11 +331,11 @@ fn spec_of_backup(manifest: &BackupManifest) -> Option<BenchmarkProfileSpec> {
     let name = manifest.archive_file_name.to_ascii_lowercase();
     if manifest.effective_codec() == ArchiveCodec::LzLabV1 {
         let variant = manifest.lzlab_variant.as_ref()?;
-        return Some(lzlab_row(
-            variant.profile,
-            variant.codec,
-            manifest.compression_level,
-        ));
+        return Some(BenchmarkProfileSpec {
+            // Other repair data has another size, so it must not be compared.
+            parity_k: manifest.recovery_sidecar.as_ref().map(|s| s.parity_k),
+            ..lzlab_row(variant.profile, variant.codec, manifest.compression_level)
+        });
     }
     let format = if name.ends_with(".7z") {
         ArchiveFormat::SevenZip
@@ -467,7 +467,9 @@ pub fn compare_with_backups(
 mod tests {
     use db2worm_catalog::RunProfileRow;
     use db2worm_core::{
-        BackupId, LzLabArchiveVariant, LzLabProfile, MANIFEST_SCHEMA_VERSION, WormProtectionLevel,
+        BackupId, LzLabArchiveVariant, LzLabProfile, MANIFEST_SCHEMA_VERSION,
+        RecoveryProtectionStatus, RecoverySidecarFormat, RecoverySidecarMetadata,
+        WormProtectionLevel,
     };
 
     use super::*;
@@ -507,6 +509,19 @@ mod tests {
             lzlab_variant: None,
             worm_lock_until_utc: None,
             pg_pitr: None,
+        }
+    }
+
+    fn sidecar(parity_k: u8) -> RecoverySidecarMetadata {
+        RecoverySidecarMetadata {
+            file_name: "new.lzr".to_string(),
+            size_bytes: GIB,
+            sha256: "c".repeat(64),
+            format: RecoverySidecarFormat::Lzlr01,
+            parity_k,
+            tool_version: "0.9.4".to_string(),
+            tool_sha256: None,
+            status: RecoveryProtectionStatus::default(),
         }
     }
 
@@ -571,7 +586,16 @@ mod tests {
             original_sha256: Some("b".repeat(64)),
             schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
             compression_level: 2,
+            archive_size_bytes: 44 * GIB,
+            recovery_sidecar: Some(sidecar(32)),
             ..backup("shop", "new.lzl", packed_at)
+        };
+        let other_parity = BackupManifest {
+            backup_id: BackupId::new(),
+            created_at_utc: start + chrono::Duration::days(1),
+            created_at_epoch: (start + chrono::Duration::days(1)).timestamp(),
+            recovery_sidecar: Some(sidecar(8)),
+            ..lzl.clone()
         };
         let day = chrono::Duration::days(1);
         let small = BackupManifest {
@@ -585,6 +609,7 @@ mod tests {
         };
         for (path, manifest) in [
             ("a", &lzl),
+            ("a8", &other_parity),
             ("b", &backup("shop", "seven.7z", start - day)),
             ("c", &backup("shop", "older.7z", start - day * 2)),
             ("d", &backup("crm", "crm.7z", start - day * 3)),

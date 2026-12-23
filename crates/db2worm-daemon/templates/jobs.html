@@ -1722,6 +1722,17 @@
     const upload = document.getElementById('bench_upload').value;
     const threads = document.getElementById('bench_threads').value;
     const realJob = document.getElementById('bench_real_job').value;
+    if (real === 'now') {
+      // A running backup started before the request and would provide no sample.
+      await refreshLiveJobs(true);
+      const isBusy = LIVE_JOBS_CACHE.some(function (j) { return j.job_id === realJob && isActiveState(j) && String(j.action).startsWith('full'); });
+      if (isBusy) {
+        setBenchStatus('warn', JOB_IS_DE
+          ? 'Dieser Job macht gerade ein volles Backup. Klicke noch einmal, sobald es fertig ist.'
+          : 'This job is making a full backup right now. Click again once it is done.');
+        return;
+      }
+    }
     document.getElementById('btn-run-bench').disabled = true;
     if (!real) setBenchStatus('info', JOB_IS_DE ? 'Benchmark startet…' : 'Starting the benchmark…');
     try {
