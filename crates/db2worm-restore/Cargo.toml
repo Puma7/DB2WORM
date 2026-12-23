@@ -32,4 +32,5 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 db2worm-archiver = { workspace = true, features = ["test-utils"] }
+db2worm-storage = { workspace = true, features = ["test-utils"] }
 tempfile.workspace = true

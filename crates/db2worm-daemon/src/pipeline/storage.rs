@@ -1,7 +1,8 @@
 use super::*;
 
 /// Single-source-of-truth storage factory for daemon jobs and Web UI actions.
-/// Priority: `local_path` -> `s3_endpoint` (S3 Object Lock) -> `smb_unc` (Pure-Rust SMB3).
+/// Priority: `local_path` -> `s3_endpoint` (S3 Object Lock) -> `sftp_host`
+/// (beta, no locks) -> `smb_unc` (Pure-Rust SMB3).
 pub async fn open_configured_storage(
     cfg: &DaemonConfig,
     smb_password: Option<&SecretString>,
@@ -136,9 +137,13 @@ async fn open_configured_storage_inner(
         })?;
         return Ok(Box::new(s3));
     }
+    if cfg.storage.kind() == StorageKind::Sftp {
+        let sftp_cfg = sftp_config(cfg, outage_tolerance_secs)?;
+        return Ok(Box::new(SftpStorageBackend::connect(&sftp_cfg).await?));
+    }
     let unc = cfg.storage.smb_unc.as_deref().ok_or_else(|| {
         PipelineError::InvalidStorageConfig(
-            "Configure `storage.local_path`, `storage.s3_endpoint`, or `storage.smb_unc`."
+            "Configure `storage.local_path`, `storage.s3_endpoint`, `storage.sftp_host`, or `storage.smb_unc`."
                 .to_string(),
         )
     })?;
@@ -161,6 +166,62 @@ async fn open_configured_storage_inner(
         .clamp(1, SMB_MAX_PARALLEL_STREAMS);
     smb_cfg.outage_tolerance_secs = outage_tolerance_secs;
     Ok(Box::new(Smb3StorageBackend::connect(&smb_cfg).await?))
+}
+
+/// Builds the SFTP connection settings with the one-time login if there is one, otherwise with the
+/// stored secrets.
+fn sftp_config(
+    cfg: &DaemonConfig,
+    outage_tolerance_secs: u64,
+) -> Result<SftpConfig, PipelineError> {
+    let storage = &cfg.storage;
+    let trimmed = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let username = trimmed(&storage.sftp_username);
+    if username.is_empty() {
+        return Err(PipelineError::InvalidStorageConfig(
+            "`storage.sftp_username` is required for SFTP targets.".to_string(),
+        ));
+    }
+    let login = match &storage.sftp_login_once {
+        Some(login) => login.clone(),
+        None => {
+            let stored = |key: &str| {
+                crate::secrets::resolve_secret_checked(&cfg.data_dir, key).map_err(|err| {
+                    PipelineError::InvalidStorageConfig(crate::secrets::format_vault_access_hint(
+                        &cfg.data_dir,
+                        &err,
+                    ))
+                })
+            };
+            SftpLogin {
+                password: stored(SFTP_PASSWORD_KEY)?,
+                private_key: stored(SFTP_PRIVATE_KEY_KEY)?,
+            }
+        }
+    };
+    let host_key = Some(trimmed(&storage.sftp_host_key)).filter(|key| !key.is_empty());
+    // Without a confirmed key the connection stops before the login and names the key.
+    if login.is_empty() && host_key.is_some() {
+        return Err(PipelineError::InvalidStorageConfig(format!(
+            "SFTP password or private key missing (set `{SFTP_PASSWORD_KEY}` or `{SFTP_PRIVATE_KEY_KEY}`, or save one of them in Settings -> Secret Vault)."
+        )));
+    }
+    Ok(SftpConfig {
+        host: trimmed(&storage.sftp_host),
+        port: storage.sftp_port_or_default(),
+        username,
+        base_path: trimmed(&storage.sftp_path),
+        password: login.password,
+        private_key: login.private_key,
+        host_key,
+        outage_tolerance_secs,
+    })
 }
 
 /// Defense-in-depth runtime guard for SMB3 transport encryption delegating to `db2worm-core`'s
@@ -318,7 +379,7 @@ pub fn format_transfer_throughput(bytes: u64, elapsed: std::time::Duration) -> S
     format!("{mb_per_sec:.1} MB/s ({mbit_per_sec:.1} Mbit/s)")
 }
 
-/// Extracts the configured remote storage host (from `s3_endpoint` or `smb_unc`) when `local_path` is unset (#70).
+/// Extracts the configured remote storage host (from `s3_endpoint`, `sftp_host` or `smb_unc`) when `local_path` is unset (#70).
 #[must_use]
 pub fn extract_remote_storage_host(cfg: &DaemonConfig) -> Option<String> {
     if cfg.storage.local_path.is_some() {
@@ -340,6 +401,13 @@ pub fn extract_remote_storage_host(cfg: &DaemonConfig) -> Option<String> {
         if !host.is_empty() {
             return Some(host.to_string());
         }
+    }
+    if cfg.storage.kind() == StorageKind::Sftp {
+        return cfg
+            .storage
+            .sftp_host
+            .as_deref()
+            .map(|host| host.trim().trim_matches(['[', ']']).to_string());
     }
     if let Some(unc) = cfg
         .storage

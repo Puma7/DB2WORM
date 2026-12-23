@@ -49,7 +49,9 @@ use db2worm_restore::{
     reconstruct_all_timelines_with_diagnostics, select_pg_timeline_history_manifests,
     select_postgres_restore_strategy,
 };
-use db2worm_storage::{NasVendorProfile, join_rel, normalize_rel_path, run_worm_probe};
+use db2worm_storage::{
+    NasVendorProfile, StorageError, join_rel, normalize_rel_path, run_worm_probe,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{
@@ -60,7 +62,7 @@ use crate::benchmark::{
 };
 use crate::config::{
     DaemonConfig, DatabaseTargetConfig, LZLAB_MISSING, LZLAB_SELFTEST_CACHE_FILE, OperatingMode,
-    RemoteVerifyMode, SmbTransportEncryption, Theme, UpdateChannel,
+    RemoteVerifyMode, SmbTransportEncryption, StorageKind, Theme, UpdateChannel,
     extract_tailscale_ip_from_storage, is_loopback_bind, resolve_lzlab_archiver,
 };
 use crate::config_history::{
@@ -140,6 +142,10 @@ mod jobs;
 mod restore;
 mod runs;
 mod settings;
+mod sftp;
+#[cfg(all(test, unix))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod sftp_tests;
 mod takeover;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -999,6 +1005,8 @@ pub struct SettingsForm {
     pub s3_bucket: Option<String>,
     pub s3_object_lock_mode: Option<String>,
     pub s3_ca_cert_path: Option<String>,
+    #[serde(flatten)]
+    pub sftp: sftp::SftpInput,
     pub subdir: Option<String>,
     pub webhook_url: Option<String>,
     pub webhook_urls: Option<String>,
@@ -1049,6 +1057,8 @@ pub struct StorageTestRequest {
     pub s3_ca_cert_path: Option<String>,
     pub s3_access_key_once: Option<String>,
     pub s3_secret_key_once: Option<String>,
+    #[serde(flatten)]
+    pub sftp: sftp::SftpInput,
     pub subdir: Option<String>,
 }
 
@@ -1059,6 +1069,9 @@ struct StorageTestResponse {
     warnings: Vec<String>,
     elapsed_ms: u64,
     operation_id: String,
+    /// Key of the SFTP server, waiting for the user to compare and accept it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sftp_host_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2049,6 +2062,7 @@ struct SettingsTemplate {
     cfg_s3_bucket: String,
     cfg_s3_object_lock_mode: String,
     cfg_s3_ca_cert_path: String,
+    sftp: sftp::SftpView,
     is_windows: bool,
     archive_key_fingerprint: String,
     config_snapshots: Vec<ConfigSnapshotView>,
@@ -2552,6 +2566,7 @@ fn vendor_profile_slug(profile: NasVendorProfile) -> &'static str {
         NasVendorProfile::S3ObjectLock => "s3_object_lock",
         NasVendorProfile::GenericSmb => "generic_smb",
         NasVendorProfile::LocalUsbOffline => "local_usb_offline",
+        NasVendorProfile::Sftp => "sftp",
     }
 }
 
@@ -2563,6 +2578,7 @@ fn parse_vendor_profile(raw: &str) -> NasVendorProfile {
         "s3_object_lock" => NasVendorProfile::S3ObjectLock,
         "generic_smb" => NasVendorProfile::GenericSmb,
         "local_usb_offline" => NasVendorProfile::LocalUsbOffline,
+        "sftp" => NasVendorProfile::Sftp,
         _ => NasVendorProfile::SynologyWriteOnce,
     }
 }

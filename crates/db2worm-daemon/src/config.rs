@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 
 use chrono_tz::Tz;
 use db2worm_core::{
-    DatabaseEngine, Locale, NetworkProfile, validate_smb_transport_encryption_policy,
+    DatabaseEngine, Locale, NetworkProfile, SecretString, SftpTargetFields, SftpTargetProblem,
+    WormProtectionLevel, validate_smb_transport_encryption_policy,
 };
 pub use db2worm_core::{RemoteVerifyMode, SmbTransportEncryption};
 use db2worm_notify::NotifyConfig;
@@ -170,6 +171,34 @@ impl Default for ScheduleConfig {
     }
 }
 
+/// Vault key of the SFTP password. With an encrypted private key it is the passphrase of that key.
+pub const SFTP_PASSWORD_KEY: &str = "DB2WORM_SFTP_PASSWORD";
+/// Vault key of the private key (OpenSSH format) for the SFTP login.
+pub const SFTP_PRIVATE_KEY_KEY: &str = "DB2WORM_SFTP_PRIVATE_KEY";
+
+/// Secrets for the login on an SFTP server.
+#[derive(Debug, Clone, Default)]
+pub struct SftpLogin {
+    pub password: Option<SecretString>,
+    pub private_key: Option<SecretString>,
+}
+
+impl SftpLogin {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.password.is_none() && self.private_key.is_none()
+    }
+}
+
+/// Which of the configured storage targets is in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StorageKind {
+    Local,
+    S3,
+    Sftp,
+    Smb,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageTargetConfig {
     pub target_id: String,
@@ -213,10 +242,153 @@ pub struct StorageTargetConfig {
     /// (preserves HTTPS-only verification; never weakens `allow_insecure_http = false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub s3_ca_cert_path: Option<PathBuf>,
+    /// SFTP server (beta). Used when neither `local_path` nor `s3_endpoint` is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_host: Option<String>,
+    /// `None` means port 22.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_username: Option<String>,
+    /// Folder on the server that holds `subdir`: absolute, or relative to the login folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_path: Option<String>,
+    /// Confirmed key of the server (`SHA256:...`). Without it nothing is sent, not even the login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sftp_host_key: Option<String>,
+    /// Login typed in for one action. When set, stored secrets are not used, so that they never
+    /// reach a server that is not saved.
+    #[serde(skip)]
+    pub sftp_login_once: Option<SftpLogin>,
     pub subdir: String,
     pub quota_gb: u64,
     pub retention_days: u32,
     pub worm_lock_days: u32,
+}
+
+fn filled(value: Option<&String>) -> Option<&str> {
+    value.map(|v| v.trim()).filter(|v| !v.is_empty())
+}
+
+impl StorageTargetConfig {
+    /// Precedence: local folder, S3, SFTP, SMB3. SMB is also the answer when nothing is configured.
+    #[must_use]
+    pub fn kind(&self) -> StorageKind {
+        if self.local_path.is_some() {
+            StorageKind::Local
+        } else if filled(self.s3_endpoint.as_ref()).is_some() {
+            StorageKind::S3
+        } else if filled(self.sftp_host.as_ref()).is_some() {
+            StorageKind::Sftp
+        } else {
+            StorageKind::Smb
+        }
+    }
+
+    #[must_use]
+    pub fn sftp_port_or_default(&self) -> u16 {
+        self.sftp_port.unwrap_or(db2worm_storage::DEFAULT_SFTP_PORT)
+    }
+
+    /// `user@host:port/folder` of the SFTP target, for display.
+    #[must_use]
+    pub fn sftp_address(&self) -> String {
+        let host = filled(self.sftp_host.as_ref()).unwrap_or("-");
+        let host = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]")
+        } else {
+            host.to_string()
+        };
+        let path = filled(self.sftp_path.as_ref()).unwrap_or("");
+        let sep = if path.is_empty() || path.starts_with('/') {
+            ""
+        } else {
+            "/"
+        };
+        format!(
+            "{}@{host}:{}{sep}{path}",
+            filled(self.sftp_username.as_ref()).unwrap_or("-"),
+            self.sftp_port_or_default(),
+        )
+    }
+
+    /// Whether both name the same SFTP server with the same confirmed key, so that the stored
+    /// login may be sent there.
+    #[must_use]
+    pub fn same_sftp_server(&self, other: &Self) -> bool {
+        let server = |s: &Self| {
+            Some((
+                filled(s.sftp_host.as_ref())?.to_ascii_lowercase(),
+                s.sftp_port_or_default(),
+                filled(s.sftp_username.as_ref())?.to_string(),
+                filled(s.sftp_host_key.as_ref())?.to_string(),
+            ))
+        };
+        server(self).is_some_and(|own| server(other) == Some(own))
+    }
+
+    /// SFTP cannot lock files: gives an SFTP target its own profile and no lock period, and takes
+    /// the SFTP profile away from any other target.
+    pub fn align_profile_with_kind(&mut self) {
+        match (self.kind(), self.vendor_profile) {
+            (StorageKind::Sftp, _) => {
+                self.vendor_profile = NasVendorProfile::Sftp;
+                self.worm_lock_days = 0;
+            }
+            (StorageKind::Local, NasVendorProfile::Sftp) => {
+                self.vendor_profile = NasVendorProfile::LocalUsbOffline;
+            }
+            (StorageKind::S3, NasVendorProfile::Sftp) => {
+                self.vendor_profile = NasVendorProfile::S3ObjectLock;
+            }
+            (StorageKind::Smb, NasVendorProfile::Sftp) => {
+                self.vendor_profile = NasVendorProfile::GenericSmb;
+            }
+            _ => {}
+        }
+    }
+
+    /// Protection to show for a backup on this target. Nothing on SFTP is protected, whatever a
+    /// manifest copied from another storage says.
+    #[must_use]
+    pub fn shown_worm_level(&self, recorded: WormProtectionLevel) -> WormProtectionLevel {
+        if self.kind() == StorageKind::Sftp {
+            WormProtectionLevel::Standard
+        } else {
+            recorded
+        }
+    }
+
+    /// Names the first wrong field of the SFTP target.
+    pub fn check_sftp_fields(&self) -> Result<(), SftpTargetProblem> {
+        SftpTargetFields {
+            host: self.sftp_host.as_deref().unwrap_or_default(),
+            port: self.sftp_port_or_default(),
+            username: self.sftp_username.as_deref().unwrap_or_default(),
+            path: self.sftp_path.as_deref().unwrap_or_default(),
+            host_key: filled(self.sftp_host_key.as_ref()),
+        }
+        .check()
+    }
+
+    fn validate_sftp(&self) -> Result<(), String> {
+        if self.kind() != StorageKind::Sftp {
+            return if self.vendor_profile == NasVendorProfile::Sftp {
+                Err("storage.vendor_profile = \"sftp\" needs storage.sftp_host, and no local_path or s3_endpoint".to_string())
+            } else {
+                Ok(())
+            };
+        }
+        self.check_sftp_fields()
+            .map_err(|problem| problem.to_string())?;
+        if self.vendor_profile != NasVendorProfile::Sftp || self.worm_lock_days != 0 {
+            return Err(
+                "an SFTP target cannot lock files: set storage.vendor_profile = \"sftp\" and storage.worm_lock_days = 0"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Default for StorageTargetConfig {
@@ -240,6 +412,12 @@ impl Default for StorageTargetConfig {
             s3_secret_key_env: None,
             s3_object_lock_mode: None,
             s3_ca_cert_path: None,
+            sftp_host: None,
+            sftp_port: None,
+            sftp_username: None,
+            sftp_path: None,
+            sftp_host_key: None,
+            sftp_login_once: None,
             subdir: "DB2WORM".to_string(),
             quota_gb: 4096,
             retention_days: 35,
@@ -727,12 +905,7 @@ impl DaemonConfig {
 
     /// Delegates SMB3 transport-encryption policy validation to `db2worm-core` (Single Source of Truth).
     pub fn validate_smb_transport_policy(&self) -> Result<(), String> {
-        let smb_active = self.storage.local_path.is_none()
-            && self
-                .storage
-                .s3_endpoint
-                .as_deref()
-                .is_none_or(|ep| ep.trim().is_empty());
+        let smb_active = self.storage.kind() == StorageKind::Smb;
         let literal_ts_ip = extract_tailscale_ip_from_storage(&self.storage).is_some();
         validate_smb_transport_encryption_policy(
             self.network_profile,
@@ -804,6 +977,9 @@ impl DaemonConfig {
                 "storage.quota_gb and storage.retention_days must be >= 1".to_string(),
             ));
         }
+        self.storage
+            .validate_sftp()
+            .map_err(ConfigError::Validation)?;
         const MAX_RETENTION_DAYS: u32 = 365_000;
         if self.storage.retention_days > MAX_RETENTION_DAYS {
             return Err(ConfigError::Validation(format!(
@@ -1089,6 +1265,9 @@ pub fn extract_tailscale_ip_from_storage(storage: &StorageTargetConfig) -> Optio
             .ok()
             .and_then(|parsed| parsed.host_str().and_then(parse_tailscale_ip));
     }
+    if storage.kind() == StorageKind::Sftp {
+        return storage.sftp_host.as_deref().and_then(parse_tailscale_ip);
+    }
     if let Some(raw_unc) = storage.smb_unc.as_deref() {
         let trimmed = raw_unc.trim();
         let rest = trimmed
@@ -1137,6 +1316,53 @@ mod tests {
         assert!(!is_valid(with(|_| {})));
         assert!(is_valid(with(|j| j.encrypt = false)));
         assert!(is_valid(with(|j| j.enabled = false)));
+    }
+
+    #[test]
+    fn a_stored_sftp_login_belongs_to_one_server() {
+        let secret = || Some(SecretString::new("pass-1"));
+        assert!(SftpLogin::default().is_empty());
+        let password = SftpLogin {
+            password: secret(),
+            private_key: None,
+        };
+        let private_key = SftpLogin {
+            password: None,
+            private_key: secret(),
+        };
+        assert!(!password.is_empty() && !private_key.is_empty());
+
+        let saved = StorageTargetConfig {
+            sftp_host: Some("sftp.example.com".to_string()),
+            sftp_username: Some("backup".to_string()),
+            sftp_host_key: Some(format!("SHA256:{}", "A".repeat(43))),
+            ..Default::default()
+        };
+        let mut same = saved.clone();
+        same.sftp_host = Some(" SFTP.example.com".to_string());
+        same.sftp_port = Some(22);
+        assert!(same.same_sftp_server(&saved));
+        let changes: [fn(&mut StorageTargetConfig); 4] = [
+            |s| s.sftp_host = Some("other.example.com".to_string()),
+            |s| s.sftp_port = Some(2222),
+            |s| s.sftp_username = Some("other".to_string()),
+            |s| s.sftp_host_key = None,
+        ];
+        for change in changes {
+            let mut other = saved.clone();
+            change(&mut other);
+            assert!(!other.same_sftp_server(&saved));
+            // Two targets without a confirmed key are never the same.
+            assert!(other.sftp_host_key.is_some() || !other.same_sftp_server(&other));
+        }
+
+        let locked = WormProtectionLevel::Verified;
+        assert_eq!(
+            saved.shown_worm_level(locked),
+            WormProtectionLevel::Standard
+        );
+        let share = StorageTargetConfig::default();
+        assert_eq!(share.shown_worm_level(locked), locked);
     }
 
     #[test]

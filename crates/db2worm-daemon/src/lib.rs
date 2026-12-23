@@ -65,9 +65,9 @@ pub use benchmark::{
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig,
     LZLAB_SELFTEST_CACHE_FILE, LzLabDaemonConfig, OperatingMode, PostgreSqlBackupMode,
-    RemoteVerifyMode, ScheduleConfig, SmbTransportEncryption, StorageTargetConfig, Theme,
-    UpdateChannel, UpdateConfig, ensure_lzlab_self_tested, extract_tailscale_ip_from_storage,
-    is_loopback_bind, resolve_lzlab_archiver,
+    RemoteVerifyMode, ScheduleConfig, SmbTransportEncryption, StorageKind, StorageTargetConfig,
+    Theme, UpdateChannel, UpdateConfig, ensure_lzlab_self_tested,
+    extract_tailscale_ip_from_storage, is_loopback_bind, resolve_lzlab_archiver,
 };
 pub use config_history::{
     CONFIG_HISTORY_DIR_NAME, ConfigDiffKind, ConfigDiffLine, ConfigHistoryError,
@@ -2495,17 +2495,19 @@ impl JobCoordinator {
             let mut cfg_snap = state.config_snapshot();
             let (allow_stored_storage_secrets, s3_keys_override) =
                 if let Some(ov) = storage_override {
-                    let still_matches_saved = if ov.storage.local_path.is_some() {
+                    let still_matches_saved = if ov.storage.kind() != cfg_snap.storage.kind()
+                        || ov.storage.kind() == StorageKind::Local
+                    {
                         false
-                    } else if ov.storage.s3_endpoint.is_some() {
-                        cfg_snap.storage.local_path.is_none()
-                            && ov
-                                .storage
-                                .s3_endpoint
-                                .as_deref()
-                                .map(str::trim)
-                                .zip(cfg_snap.storage.s3_endpoint.as_deref().map(str::trim))
-                                .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+                    } else if ov.storage.kind() == StorageKind::Sftp {
+                        ov.storage.same_sftp_server(&cfg_snap.storage)
+                    } else if ov.storage.kind() == StorageKind::S3 {
+                        ov.storage
+                            .s3_endpoint
+                            .as_deref()
+                            .map(str::trim)
+                            .zip(cfg_snap.storage.s3_endpoint.as_deref().map(str::trim))
+                            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
                             && ov
                                 .storage
                                 .s3_bucket
@@ -2514,20 +2516,12 @@ impl JobCoordinator {
                                 .zip(cfg_snap.storage.s3_bucket.as_deref().map(str::trim))
                                 .is_some_and(|(a, b)| !a.is_empty() && a == b)
                     } else {
-                        cfg_snap.storage.local_path.is_none()
-                            && cfg_snap
-                                .storage
-                                .s3_endpoint
-                                .as_deref()
-                                .map(str::trim)
-                                .is_none_or(str::is_empty)
-                            && ov
-                                .storage
-                                .smb_unc
-                                .as_deref()
-                                .map(str::trim)
-                                .zip(cfg_snap.storage.smb_unc.as_deref().map(str::trim))
-                                .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+                        ov.storage
+                            .smb_unc
+                            .as_deref()
+                            .map(str::trim)
+                            .zip(cfg_snap.storage.smb_unc.as_deref().map(str::trim))
+                            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
                     };
                     cfg_snap.network_profile = ov.network_profile;
                     cfg_snap.tailscale_target_ip = ov.tailscale_target_ip;
@@ -3157,9 +3151,6 @@ fn dispatch_scheduled_run(
     retried: bool,
 ) {
     let operation_id = match &job_id {
-        Some(id) if id.starts_with(file_jobs::FILE_JOB_SCOPE) => {
-            file_backup::spawn_file_backup(state, &id[file_jobs::FILE_JOB_SCOPE.len()..])
-        }
         Some(id) => state
             .coordinator
             .spawn_named_job(Arc::clone(state), id.clone(), action),
@@ -3173,6 +3164,28 @@ fn dispatch_scheduled_run(
             action,
             dispatched_utc,
             retried,
+            is_file_job: false,
+        });
+}
+
+/// Like [`dispatch_scheduled_run`], for a `[[file_jobs]]` entry.
+fn dispatch_scheduled_file_run(
+    state: &Arc<AppState>,
+    runs: &Mutex<ScheduledRuns>,
+    job_id: &str,
+    dispatched_utc: DateTime<Utc>,
+    retried: bool,
+) {
+    let operation_id = file_backup::spawn_file_backup(state, job_id);
+    runs.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .record(ScheduledRun {
+            operation_id,
+            job_id: Some(job_id.to_string()),
+            action: ScheduledAction::FullRegular,
+            dispatched_utc,
+            retried,
+            is_file_job: true,
         });
 }
 
@@ -3462,6 +3475,16 @@ pub async fn run_daemon_server_with_ready(
                 "Repeating a scheduled backup that the last daemon stop interrupted"
             );
             // The dispatch time stays, so the age limit counts from the original run.
+            if let Some(job_id) = run.file_job_id() {
+                dispatch_scheduled_file_run(
+                    &sched_state,
+                    &sched_runs,
+                    job_id,
+                    run.dispatched_utc,
+                    true,
+                );
+                continue;
+            }
             dispatch_scheduled_run(
                 &sched_state,
                 &sched_runs,
@@ -3546,11 +3569,10 @@ pub async fn run_daemon_server_with_ready(
                         for job in cfg_snap.file_jobs.iter().filter(|j| j.enabled) {
                             if file_jobs::is_due(job, &cfg_snap, last_evaluated, now) {
                                 info!(job_id = %job.id, "Dispatching scheduled file backup");
-                                dispatch_scheduled_run(
+                                dispatch_scheduled_file_run(
                                     &sched_state,
                                     &sched_runs,
-                                    Some(job.alert_scope()),
-                                    ScheduledAction::FullRegular,
+                                    &job.id,
                                     now,
                                     false,
                                 );
@@ -4066,14 +4088,7 @@ mod watermark_tests {
             now,
             false,
         );
-        dispatch_scheduled_run(
-            &state,
-            &runs,
-            Some("files:images".to_string()),
-            ScheduledAction::FullRegular,
-            now,
-            false,
-        );
+        dispatch_scheduled_file_run(&state, &runs, "images", now, false);
         let cancelled = state
             .coordinator
             .spawn_action(Arc::clone(&state), ScheduledAction::RestoreTest);

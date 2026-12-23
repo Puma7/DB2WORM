@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::file_index::archive_path;
+use crate::file_index::{archive_path, is_at_or_below};
 
 /// Prefix of the alert scope and of the coordinator key of a file backup job.
 pub const FILE_JOB_SCOPE: &str = "files:";
@@ -159,10 +159,7 @@ fn validate_folders(job: &str, folders: &[PathBuf]) -> Result<(), String> {
                 )
             })?;
         for (other, other_shown) in &known {
-            let is_inside = |inner: &str, outer: &str| {
-                inner == outer || outer.is_empty() || inner.starts_with(&format!("{outer}/"))
-            };
-            if is_inside(&path, other) || is_inside(other, &path) {
+            if is_at_or_below(&path, other) || is_at_or_below(other, &path) {
                 return Err(format!(
                     "file backup job '{job}': '{shown}' and '{other_shown}' overlap; keep only the outer folder"
                 ));
@@ -215,6 +212,8 @@ mod tests {
         (latest.start_hour, latest.start_minute) = (23, 59);
         assert_eq!(validate_file_jobs(&[latest]), Ok(()));
         assert!(check(|j| j.folders.push(j.folders[0].clone())).contains("overlap"));
+        #[cfg(windows)]
+        assert!(check(|j| j.folders.push(r"d:\images".into())).contains("overlap"));
         #[cfg(unix)]
         assert!(check(|j| j.folders.push("/".into())).contains("overlap"));
         assert!(check(|j| j.name = " ".to_string()).contains("needs a name"));

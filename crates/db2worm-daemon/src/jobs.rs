@@ -996,6 +996,8 @@ pub fn validate_db_password_env_name(raw: &str) -> Result<(), String> {
         "DB2WORM_SMB_PASSWORD",
         "DB2WORM_S3_ACCESS_KEY",
         "DB2WORM_S3_SECRET_KEY",
+        crate::config::SFTP_PASSWORD_KEY,
+        crate::config::SFTP_PRIVATE_KEY_KEY,
         "DB2WORM_SMTP_PASSWORD",
         "DB2WORM_TELEGRAM_BOT_TOKEN",
         "DB2WORM_ADMIN_TOKEN",

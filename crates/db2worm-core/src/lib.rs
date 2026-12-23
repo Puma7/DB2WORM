@@ -6,6 +6,7 @@ pub mod hash;
 pub mod i18n;
 pub mod manifest;
 pub mod observability;
+pub mod sftp;
 pub mod types;
 
 /// Maximum number of stuck WORM-locked `.part` files before the circuit breaker aborts uploads.
@@ -60,6 +61,10 @@ pub use manifest::{
     is_internal_storage_dir, sanitize_identifier, validate_single_filename,
 };
 pub use observability::{ActionableError, AuditEvent, AuditOutcome, OperationId};
+pub use sftp::{
+    SftpTargetFields, SftpTargetProblem, normalize_relative_path, normalize_sftp_base_path,
+    normalize_sftp_host_key,
+};
 pub use types::{
     ArchiveCodec, BackupId, BackupKind, DatabaseEngine, LzLabArchiveVariant, LzLabCodec,
     LzLabProfile, NetworkProfile, RecoveryProtectionStatus, RecoverySidecarFormat,

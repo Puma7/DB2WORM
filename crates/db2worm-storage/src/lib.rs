@@ -1,11 +1,16 @@
 pub mod backend;
 pub mod error;
 pub mod local;
+#[cfg(all(unix, any(test, feature = "test-utils")))]
+pub mod openssh_test_server;
 pub mod profiles;
 mod progress;
 pub mod protocol;
 pub mod retry;
 pub mod s3;
+pub mod sftp;
+#[cfg(all(unix, test))]
+mod sftp_openssh_tests;
 pub mod smb3;
 
 pub use backend::{
@@ -30,6 +35,7 @@ pub use s3::{
     parse_list_object_versions_xml, parse_list_objects_v2_xml, parse_s3_endpoint,
     rfc3986_percent_encode, rfc3986_percent_encode_path, sha256_hex, sha256_hex_and_base64,
 };
+pub use sftp::{DEFAULT_SFTP_PORT, SftpConfig, SftpStorageBackend};
 pub use smb3::{
     SMB_DEFAULT_PARALLEL_STREAMS, SMB_MAX_PARALLEL_STREAMS, Smb3Config, Smb3NegotiatedInfo,
     Smb3StorageBackend, Smb3UploadTelemetry, join_win_subpath, split_unc_share_and_subpath,
@@ -37,7 +43,7 @@ pub use smb3::{
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -91,7 +97,10 @@ mod tests {
         }
     }
 
-    fn sample_manifest(file_path: &std::path::Path, archive_name: &str) -> BackupManifest {
+    pub(crate) fn sample_manifest(
+        file_path: &std::path::Path,
+        archive_name: &str,
+    ) -> BackupManifest {
         sample_manifest_kind(file_path, "eazybusiness", BackupKind::Full, archive_name)
     }
 

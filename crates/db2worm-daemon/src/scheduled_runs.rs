@@ -13,7 +13,6 @@ use tracing::warn;
 
 use crate::ServerRole;
 use crate::config::DaemonConfig;
-use crate::file_jobs::FILE_JOB_SCOPE;
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 
 const SCHEDULED_RUNS_FILE: &str = "scheduled_runs.json";
@@ -23,19 +22,22 @@ const MAX_RETRY_AGE_HOURS: i64 = 24;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ScheduledRun {
     pub operation_id: OperationId,
-    /// `None` for the legacy top-level `[schedule]`. A file backup has [`FILE_JOB_SCOPE`] in front.
+    /// `None` for the legacy top-level `[schedule]`.
     pub job_id: Option<String>,
     pub action: ScheduledAction,
     pub dispatched_utc: DateTime<Utc>,
     /// The run already is the repetition of an interrupted one and is not repeated again.
     #[serde(default)]
     pub retried: bool,
+    /// `job_id` names a `[[file_jobs]]` entry, not one of `[[jobs]]`.
+    #[serde(default)]
+    pub is_file_job: bool,
 }
 
 impl ScheduledRun {
     /// The file backup job, if this is one.
     pub fn file_job_id(&self) -> Option<&str> {
-        self.job_id.as_deref()?.strip_prefix(FILE_JOB_SCOPE)
+        self.job_id.as_deref().filter(|_| self.is_file_job)
     }
 }
 
@@ -141,6 +143,7 @@ mod tests {
             action,
             dispatched_utc: now,
             retried: false,
+            is_file_job: false,
         }
     }
 
@@ -218,7 +221,8 @@ mod tests {
         disabled.jobs[0].enabled = false;
         assert!(!is_retryable(&full, &disabled, now));
 
-        let file_run = run(Some("files:images"), ScheduledAction::FullRegular, now);
+        let mut file_run = run(Some("images"), ScheduledAction::FullRegular, now);
+        file_run.is_file_job = true;
         assert!(!is_retryable(&file_run, &cfg, now));
         let mut files = test_mode;
         files.file_jobs = vec![crate::file_jobs::FileJobConfig {

@@ -340,13 +340,7 @@ fn read_passwords(
             )
         })
     };
-    let uses_smb = cfg.storage.local_path.is_none()
-        && cfg
-            .storage
-            .s3_endpoint
-            .as_deref()
-            .is_none_or(|ep| ep.trim().is_empty());
-    let smb = if uses_smb {
+    let smb = if cfg.storage.kind() == crate::config::StorageKind::Smb {
         read("DB2WORM_SMB_PASSWORD")?
     } else {
         None

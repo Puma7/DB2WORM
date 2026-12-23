@@ -54,6 +54,23 @@ pub enum StorageError {
     #[error("S3 protocol error: {0}")]
     S3(String),
 
+    #[error("SFTP error: {0}")]
+    Sftp(String),
+
+    #[error(
+        "The host key of the SFTP server {server} is not confirmed yet. It shows {presented}. Compare it with the fingerprint your provider publishes, then confirm it in the storage settings"
+    )]
+    SftpHostKeyUnconfirmed { server: String, presented: String },
+
+    #[error(
+        "The SFTP server {server} shows a different host key than the confirmed one: expected {expected}, got {presented}. No login was attempted. Confirm the new key only if your provider announced the change"
+    )]
+    SftpHostKeyChanged {
+        server: String,
+        expected: String,
+        presented: String,
+    },
+
     #[error("Core error: {0}")]
     Core(#[from] db2worm_core::CoreError),
 

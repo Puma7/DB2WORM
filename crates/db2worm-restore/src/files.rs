@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 
 use db2worm_archiver::{SevenZipArchiver, SevenZipConfig};
@@ -194,11 +194,18 @@ fn prepare_target(target: &Path) -> Result<(), RestoreError> {
 /// Reads the index of a tar file that a file backup wrote.
 pub fn read_index(tar: &Path) -> Result<FileIndex, RestoreError> {
     let mut archive = tar::Archive::new(File::open(tar)?);
+    // The last one: a backed up file can have the same name.
+    let mut found = None;
     for entry in archive.entries_with_seek()? {
         let entry = entry?;
-        if &*entry.path_bytes() != INDEX_ENTRY.as_bytes() {
-            continue;
+        if &*entry.path_bytes() == INDEX_ENTRY.as_bytes() {
+            found = Some((entry.raw_file_position(), entry.size()));
         }
+    }
+    if let Some((start, size)) = found {
+        let mut file = File::open(tar)?;
+        file.seek(SeekFrom::Start(start))?;
+        let entry = file.take(size);
         let index: FileIndex = serde_json::from_reader(io::BufReader::new(entry))
             .map_err(|err| RestoreError::Files(format!("The list of files is damaged: {err}")))?;
         if index.version > INDEX_VERSION {
@@ -532,5 +539,17 @@ mod tests {
         })
         .unwrap();
         assert!(write(INDEX_ENTRY, &newer).contains("update DB2WORM"));
+
+        // A backed up file with the name of the index comes first and is no index.
+        let path = dir.path().join("twice.tar");
+        let mut tar = tar::Builder::new(File::create(&path).unwrap());
+        add_raw(&mut tar, INDEX_ENTRY, b"{}");
+        let real = String::from_utf8(newer).unwrap().replace(
+            &format!("\"version\":{}", INDEX_VERSION + 1),
+            &format!("\"version\":{INDEX_VERSION}"),
+        );
+        add_raw(&mut tar, INDEX_ENTRY, real.as_bytes());
+        tar.finish().unwrap();
+        assert_eq!(read_index(&path).unwrap().version, INDEX_VERSION);
     }
 }

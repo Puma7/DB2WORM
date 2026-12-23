@@ -432,6 +432,7 @@ pub(super) async fn worm_estimate_api_handler(
     if let Some(d) = req.worm_lock_days {
         candidate.storage.worm_lock_days = d;
     }
+    candidate.storage.align_profile_with_kind();
     if let Some(sub) = req.subdir {
         candidate.storage.subdir = sub.trim().to_string();
     }

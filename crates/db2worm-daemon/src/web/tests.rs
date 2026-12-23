@@ -2,7 +2,7 @@ use super::*;
 use db2worm_core::AuditOutcome;
 use tempfile::tempdir;
 
-async fn spawn_test_web(
+pub(super) async fn spawn_test_web(
     admin_token: Option<&str>,
 ) -> (
     String,
@@ -941,6 +941,7 @@ async fn settings_ui_saves_and_validates_smb_encryption_remote_verify_and_test_u
             subdir: Some("DB2WORM".to_string()),
             telegram_chat_id: None,
             webhook_urls: None,
+            sftp: Default::default(),
         },
     );
     assert_eq!(
@@ -3608,7 +3609,7 @@ async fn an_old_watcher_report_is_not_shown_as_ok() {
     handle.abort();
 }
 
-fn stored_backup_manifest() -> db2worm_core::BackupManifest {
+pub(super) fn stored_backup_manifest() -> db2worm_core::BackupManifest {
     let now = Utc::now();
     db2worm_core::BackupManifest {
         schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
@@ -4704,6 +4705,7 @@ async fn files_page_saves_runs_restores_and_deletes_a_job() {
     let refused = post("restore", "backup_id=nope".to_string()).await;
     assert!(refused.contains("choose a backup first"));
     let refused = post("restore", format!("backup_id={id}&target_dir=out")).await;
+    assert!(refused.contains("with its full path") && refused.contains("(op="));
     assert!(refused.contains("not a complete path"));
     let target_field = percent_encode_query_value(&target.display().to_string());
     let running = post(

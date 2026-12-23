@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "sftp_fields.html" as sftp_form %}
 {% block content %}
 <div id="wizard-bootstrap"
      data-csrf="{{ csrf_token }}"
@@ -422,6 +423,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="type-tabs" role="tablist" aria-label="{% if is_de %}Speicher-Backend{% else %}Storage Backend{% endif %}" style="margin-top:10px;">
         <button type="button" id="w1-tab-smb" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w1-st="smb" onclick="selectWizStorage('w1','smb')">SMB3 / NAS</button>
         <button type="button" id="w1-tab-s3" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w1-st="s3" onclick="selectWizStorage('w1','s3')">S3 Object Lock</button>
+        <button type="button" id="w1-tab-sftp" role="tab" aria-selected="{% if active_storage_type == "sftp" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "sftp" %}active{% endif %}" data-w1-st="sftp" onclick="selectWizStorage('w1','sftp')">SFTP (Beta)</button>
         <button type="button" id="w1-tab-local" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-w1-st="local" onclick="selectWizStorage('w1','local')">{% if is_de %}Lokal / USB{% else %}Local / USB{% endif %}</button>
       </div>
       <input type="hidden" id="w1_storage_type" value="{{ active_storage_type }}" />
@@ -437,7 +439,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <label class="field-label" for="w1_ts_ip">{% if is_de %}Tailscale Ziel-IP (Auto-Sync){% else %}Tailscale Target IP (Auto-Sync){% endif %}</label>
           <input id="w1_ts_ip" type="text" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.x.y" oninput="syncWizFromTsIp('w1')" autocorrect="off" autocapitalize="none" spellcheck="false" />
         </div>
-        <div class="field">
+        <div class="field js-not-sftp">
           <label class="field-label" for="w1_vendor">{% if is_de %}Hardware-Profil{% else %}Hardware Profile{% endif %}</label>
           <select id="w1_vendor">
             <option value="synology_write_once"{% if cfg_vendor_profile == "synology_write_once" %} selected{% endif %}>Synology DSM WriteOnce</option>
@@ -447,6 +449,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             <option value="truenas"{% if cfg_vendor_profile == "truenas" %} selected{% endif %}>TrueNAS ZFS Snapshot</option>
             <option value="generic_smb"{% if cfg_vendor_profile == "generic_smb" %} selected{% endif %}>Generic SMB3 NAS</option>
             <option value="local_usb_offline"{% if cfg_vendor_profile == "local_usb_offline" %} selected{% endif %}>Local / Offline USB</option>
+            <option value="sftp" hidden{% if cfg_vendor_profile == "sftp" %} selected{% endif %}>SFTP (Beta)</option>
           </select>
         </div>
         <div class="field">
@@ -458,14 +461,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <label class="field-label" for="w1_quota_gb">{% if is_de %}NAS-Kontingent (GiB){% else %}NAS Quota (GiB){% endif %}</label>
           <input id="w1_quota_gb" type="number" min="1" value="{{ cfg_quota_gb }}" oninput="updateW1WormEstimate()" />
         </div>
-        <div class="field">
+        <div class="field js-not-sftp">
           <label class="field-label" for="w1_worm_lock_days">{% if is_de %}WORM-Sperrdauer (Tage){% else %}WORM Lock Period (Days){% endif %}</label>
           <input id="w1_worm_lock_days" type="number" min="0" value="{{ cfg_worm_lock_days }}" oninput="updateW1WormEstimate()" />
           <div class="small muted">{% if is_de %}Für Ersttest empfohlen: <strong>7 Tage</strong> auf separatem Test-Share, danach z. B. 30 Tage produktiv.{% else %}Recommended for initial trial: <strong>7 days</strong> on a separate trial share, then e.g. 30 days in production.{% endif %}</div>
         </div>
       </div>
 
-      <div class="alert alert-warn" id="w1-trial-folder-tip" style="margin-top:10px; display:block;">
+      <div class="alert alert-warn js-not-sftp" id="w1-trial-folder-tip" style="margin-top:10px; display:block;">
         <strong>{% if is_de %}Wichtig vor dem ersten WORM-Upload:{% else %}Important before your first WORM upload:{% endif %}</strong>
         <span class="small">{% if is_de %}Auf WORM-Speichern sind hochgeladene Archive bis zum Ablauf der Sperre unlöschbar (z. B. 60 GiB komprimiert × 30 Tage = ~1,8 TiB). Starte die Erprobung deshalb in einem <strong>separaten Test-Ordner mit kurzer Sperrfrist (z. B. 7 Tage)</strong>, bevor du auf das endgültige 30-Tage-Ziel umstellst.{% else %}On WORM targets every uploaded archive stays undeletable until its lock expires (e.g. 60 GiB compressed × 30 days = ~1.8 TiB). Start your trial in a <strong>separate trial folder with a short lock period (e.g. 7 days)</strong> before switching to the final 30-day target.{% endif %}</span>
       </div>
@@ -532,6 +535,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
       </div>
 
+      <div id="w1-st-sftp" role="tabpanel" aria-labelledby="w1-tab-sftp" class="sub-panel {% if active_storage_type != "sftp" %}hidden{% endif %}" style="margin-top:10px;">
+        {% call sftp_form::fields("w1_", "w1_net_profile", "w1_ts_ip", "w1_subdir", is_de, sftp) %}
+      </div>
       <div id="w1-st-local" role="tabpanel" aria-labelledby="w1-tab-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
         <label class="field-label" for="w1_local_path">{% if is_de %}Lokaler Pfad{% else %}Local Directory Path{% endif %}</label>
         <input id="w1_local_path" type="text" value="{{ cfg_local_path }}" placeholder="D:\DB2WORM_Backups" />
@@ -563,6 +569,19 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             {% else %}
             <li>Enable <strong>Versioning</strong> and <strong>Object Lock (Compliance Mode)</strong> when creating the bucket.</li>
             <li>Create a dedicated IAM user scoped strictly to this single bucket/prefix — never use root access keys.</li>
+            {% endif %}
+          </ol>
+        </div>
+        <div id="w1-st-guide-sftp" class="{% if active_storage_type != "sftp" %}hidden{% endif %}">
+          <ol class="guide-steps">
+            {% if is_de %}
+            <li>Lege beim Anbieter oder auf dem Server einen eigenen Benutzer nur für DB2WORM an, der nur seinen Backup-Ordner sieht.</li>
+            <li>Suche beim Anbieter den Fingerabdruck des Serverschlüssels (beginnt mit <code>SHA256:</code>) und vergleiche ihn mit dem gelesenen.</li>
+            <li>Kann der Server Snapshots anlegen, schalte sie ein. Sie helfen, wenn jemand die Backups löscht.</li>
+            {% else %}
+            <li>Create a separate user for DB2WORM at your provider or on the server that sees only its backup folder.</li>
+            <li>Look up the fingerprint of the server key at your provider (it starts with <code>SHA256:</code>) and compare it with the one read.</li>
+            <li>If the server can take snapshots, turn them on. They help when someone deletes the backups.</li>
             {% endif %}
           </ol>
         </div>
@@ -812,6 +831,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="type-tabs" role="tablist" aria-label="{% if is_de %}Speicher-Backend{% else %}Storage Backend{% endif %}" style="margin-top:10px;">
         <button type="button" id="w2-tab-smb" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w2-st="smb" onclick="selectWizStorage('w2','smb')">SMB3 / NAS</button>
         <button type="button" id="w2-tab-s3" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w2-st="s3" onclick="selectWizStorage('w2','s3')">S3 Object Lock</button>
+        <button type="button" id="w2-tab-sftp" role="tab" aria-selected="{% if active_storage_type == "sftp" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "sftp" %}active{% endif %}" data-w2-st="sftp" onclick="selectWizStorage('w2','sftp')">SFTP (Beta)</button>
         <button type="button" id="w2-tab-local" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-w2-st="local" onclick="selectWizStorage('w2','local')">{% if is_de %}Lokal{% else %}Local{% endif %}</button>
       </div>
       <input type="hidden" id="w2_storage_type" value="{{ active_storage_type }}" />
@@ -883,6 +903,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             </div>
           </div>
         </div>
+      </div>
+      <div id="w2-st-sftp" role="tabpanel" aria-labelledby="w2-tab-sftp" class="sub-panel {% if active_storage_type != "sftp" %}hidden{% endif %}" style="margin-top:10px;">
+        {% call sftp_form::fields("w2_", "w2_net_profile", "w2_ts_ip", "w2_subdir", is_de, sftp) %}
       </div>
       <div id="w2-st-local" role="tabpanel" aria-labelledby="w2-tab-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
         <label class="field-label" for="w2_local_path">{% if is_de %}Lokaler WORM-Pfad{% else %}Local WORM Path{% endif %}</label>
@@ -1199,6 +1222,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="type-tabs" role="tablist" aria-label="{% if is_de %}WORM-Quelle{% else %}WORM Source{% endif %}" style="margin-top:10px;">
         <button type="button" id="w3-tab-smb" role="tab" aria-selected="{% if active_storage_type == "smb" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "smb" %}active{% endif %}" data-w3-st="smb" onclick="selectWizStorage('w3','smb')">SMB3 / NAS</button>
         <button type="button" id="w3-tab-s3" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-w3-st="s3" onclick="selectWizStorage('w3','s3')">S3 Object Lock</button>
+        <button type="button" id="w3-tab-sftp" role="tab" aria-selected="{% if active_storage_type == "sftp" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "sftp" %}active{% endif %}" data-w3-st="sftp" onclick="selectWizStorage('w3','sftp')">SFTP (Beta)</button>
         <button type="button" id="w3-tab-local" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-w3-st="local" onclick="selectWizStorage('w3','local')">{% if is_de %}Lokal{% else %}Local{% endif %}</button>
       </div>
       <input type="hidden" id="w3_storage_type" value="{{ active_storage_type }}" />
@@ -1268,6 +1292,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
             </div>
           </div>
         </div>
+      </div>
+      <div id="w3-st-sftp" role="tabpanel" aria-labelledby="w3-tab-sftp" class="sub-panel {% if active_storage_type != "sftp" %}hidden{% endif %}" style="margin-top:10px;">
+        {% call sftp_form::fields("w3_", "w3_net_profile", "w3_ts_ip", "w3_subdir", is_de, sftp) %}
       </div>
       <div id="w3-st-local" role="tabpanel" aria-labelledby="w3-tab-local" class="field {% if active_storage_type != "local" %}hidden{% endif %}" style="margin-top:10px;">
         <label class="field-label" for="w3_local_path">{% if is_de %}Lokaler WORM-Pfad{% else %}Local WORM Path{% endif %}</label>
@@ -1604,6 +1631,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   const BOOT = document.getElementById('wizard-bootstrap');
   const CSRF = BOOT.dataset.csrf || '';
   const IS_DE = BOOT.dataset.isDe === '1';
+  const sftpCsrf = CSRF;
+  const sftpIsDe = IS_DE;
+{% include "sftp.js" %}
+  sftpSyncLockFields(document.getElementById('wizard-backup'), document.getElementById('w1_storage_type').value, 'w1_worm_lock_days', 'w1_vendor');
+  ['w1', 'w2', 'w3'].forEach(function (p) {
+    document.getElementById(p + '_sftp_host').addEventListener('input', function () { syncWizTsIp(p, true); });
+    document.getElementById(p + '-st-sftp').addEventListener('input', function () { if (p === 'w3') invalidateW3Plan(); });
+  });
   const LANG = BOOT.dataset.lang || 'en';
   const THEME = BOOT.dataset.theme || 'light';
   const TG_ENV = BOOT.dataset.tgEnv || 'DB2WORM_TELEGRAM_BOT_TOKEN';
@@ -1981,7 +2016,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       b.classList.toggle('active', active);
       b.setAttribute('aria-selected', active ? 'true' : 'false');
     });
-    ['smb', 's3', 'local'].forEach(function (k) {
+    if (prefix === 'w1') sftpSyncLockFields(document.getElementById('wizard-backup'), kind, 'w1_worm_lock_days', 'w1_vendor');
+    ['smb', 's3', 'sftp', 'local'].forEach(function (k) {
       document.getElementById(prefix + '-st-' + k)?.classList.toggle('hidden', k !== kind);
       document.getElementById(prefix + '-st-guide-' + k)?.classList.toggle('hidden', k !== kind);
     });
@@ -2005,6 +2041,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       if (m) host = m[1];
     } else if (kind === 's3') {
       try { host = new URL((document.getElementById(prefix + '_s3_endpoint')?.value || '').trim()).hostname; } catch (_) {}
+    } else if (kind === 'sftp') {
+      host = document.getElementById(prefix + '_sftp_host').value.trim();
     }
     if (typeof window.db2wormIsTailscaleIpv4 === 'function' && window.db2wormIsTailscaleIpv4(host)) {
       tsEl.value = host;
@@ -2294,6 +2332,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     showBox(resId, null, IS_DE ? 'Teste Speicherverbindung…' : 'Testing storage connection…', []);
     try {
       const d = await apiPost('/api/storage/test', {
+        ...sftpFields(prefix + '_'),
+        ...sftpLogin(prefix + '_'),
         storage_type: document.getElementById(prefix + '_storage_type').value,
         network_profile: document.getElementById(prefix + '_net_profile').value,
         tailscale_target_ip: document.getElementById(prefix + '_ts_ip').value,
@@ -2311,6 +2351,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         subdir: document.getElementById(prefix + '_subdir').value.trim()
       });
       const extra = (d.warnings || []).concat(['op=' + d.operation_id + ' · ' + d.elapsed_ms + ' ms']);
+      sftpOfferKey(prefix + '_', d);
       showBox(resId, !!d.ok, d.summary || 'Done', extra);
     } catch (e) { showBox(resId, false, String(e), []); }
   }
@@ -2343,6 +2384,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         const dbs = (document.getElementById('w1_selected_csv')?.value || '').split(',').map(function (s) { return s.trim(); }).filter(Boolean);
         payload = {
           wizard_mode: 'backup',
+          ...sftpFields('w1_'),
+          ...sftpLogin('w1_'),
           server_name: document.getElementById('w1_server_name')?.value || null,
           timezone: document.getElementById('w1_timezone')?.value || null,
           engine: document.getElementById('w1_engine')?.value || 'mssql',
@@ -2403,6 +2446,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     try {
       const pwInputId = prefix === 'w3' ? 'w3_smb_once' : (prefix + '_smb_pw');
       const payload = {
+        ...sftpFields(prefix + '_'),
+        ...sftpLogin(prefix + '_'),
         storage_type: document.getElementById(prefix + '_storage_type').value,
         network_profile: document.getElementById(prefix + '_net_profile').value,
         tailscale_target_ip: document.getElementById(prefix + '_ts_ip').value,
@@ -2538,6 +2583,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
   function collectW3StorageFields() {
     return {
+      ...sftpFields('w3_'),
       storage_type: document.getElementById('w3_storage_type')?.value || null,
       network_profile: document.getElementById('w3_net_profile')?.value || null,
       tailscale_target_ip: document.getElementById('w3_ts_ip')?.value ?? null,
@@ -2798,6 +2844,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         selection_mode: selMode,
         selected_databases: dbs,
         pg_backup_mode: document.getElementById('w1_engine')?.value === 'postgresql' ? (document.getElementById('w1_pg_backup_mode')?.value || 'logical_dump') : null,
+        ...sftpFields('w1_'),
         storage_type: document.getElementById('w1_storage_type').value,
         network_profile: document.getElementById('w1_net_profile').value,
         tailscale_target_ip: document.getElementById('w1_ts_ip').value,
@@ -2850,6 +2897,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     try {
       const d = await apiPost('/api/wizard/hotspare/apply', {
         combined_mode: !!document.getElementById('w2_combined')?.checked,
+        ...sftpFields('w2_'),
         storage_type: document.getElementById('w2_storage_type').value,
         network_profile: document.getElementById('w2_net_profile').value,
         tailscale_target_ip: document.getElementById('w2_ts_ip').value,
@@ -2921,7 +2969,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         smb_password_once: getWizardPasswordValue('w3_smb_once'),
         s3_access_key_once: getWizardPasswordValue('w3_s3_ak'),
         s3_secret_key_once: getWizardPasswordValue('w3_s3_sk'),
-        archive_password_once: getWizardPasswordValue('w3_enc_once')
+        archive_password_once: getWizardPasswordValue('w3_enc_once'),
+        ...sftpLogin('w3_')
       }));
       showBox('w3-exec-res', !!d.ok, d.summary || 'Done', ['op=' + d.operation_id]);
       if (d.ok && d.job_id) {

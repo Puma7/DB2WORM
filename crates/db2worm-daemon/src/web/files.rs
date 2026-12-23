@@ -291,9 +291,11 @@ impl Notice {
         }
     }
 
-    fn error(message: String) -> Self {
+    /// The message says what to do next. The operation id finds it again in the log.
+    fn error(op_id: OperationId, message: String) -> Self {
+        tracing::warn!(operation_id = %op_id, message, "File backup page showed an error");
         Self {
-            message,
+            message: format!("{message} (op={op_id})"),
             is_error: true,
         }
     }
@@ -319,7 +321,7 @@ async fn render_page(
         });
         let rows = listed.unwrap_or_else(|err| {
             if notice.message.is_empty() {
-                notice = Notice::error(err);
+                notice = Notice::error(OperationId::new(), err);
             }
             Vec::new()
         });
@@ -491,11 +493,10 @@ pub(super) async fn save_file_job_handler(
         candidate.file_jobs.push(job.clone());
     }
     if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
-        let notice = Notice::error(say!(
-            locale,
-            "Nicht gespeichert: {err} (op={op_id})",
-            "Not saved: {err} (op={op_id})"
-        ));
+        let notice = Notice::error(
+            op_id,
+            say!(locale, "Nicht gespeichert: {err}", "Not saved: {err}"),
+        );
         return render_page(&state, locale, theme, Some(entered), notice).await;
     }
     state.replace_config(candidate);
@@ -519,11 +520,14 @@ pub(super) async fn save_file_job_handler(
             "'{name}' is saved."
         ))
     } else {
-        Notice::error(say!(
-            locale,
-            "„{name}“ ist gespeichert, aber DB2WORM kann das gerade nicht lesen: {unreadable}. Prüfe den Pfad und ob der Dienst dort lesen darf.",
-            "'{name}' is saved, but DB2WORM cannot read this right now: {unreadable}. Check the path and whether the service may read there."
-        ))
+        Notice::error(
+            op_id,
+            say!(
+                locale,
+                "„{name}“ ist gespeichert, aber DB2WORM kann das gerade nicht lesen: {unreadable}. Prüfe den Pfad und ob der Dienst dort lesen darf.",
+                "'{name}' is saved, but DB2WORM cannot read this right now: {unreadable}. Check the path and whether the service may read there."
+            ),
+        )
     };
     back_to_page(&state, notice, locale, theme)
 }
@@ -566,11 +570,10 @@ pub(super) async fn delete_file_job_handler(
                 "'{name}' is deleted. Its backups stay on the storage and can still be restored."
             ))
         }
-        Err(err) => Notice::error(say!(
-            locale,
-            "Nicht gelöscht: {err} (op={op_id})",
-            "Not deleted: {err} (op={op_id})"
-        )),
+        Err(err) => Notice::error(
+            op_id,
+            say!(locale, "Nicht gelöscht: {err}", "Not deleted: {err}"),
+        ),
     };
     back_to_page(&state, notice, locale, theme)
 }
@@ -589,11 +592,14 @@ pub(super) async fn run_file_job_handler(
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let notice = if cfg.server.role == ServerRole::Hotspare {
-        Notice::error(say!(
-            locale,
-            "Nicht gestartet: Ein Ersatzserver macht keine Sicherungen. Ändere zuerst die Rolle in den Einstellungen.",
-            "Not started: a standby server makes no backups. Change its role in the settings first."
-        ))
+        Notice::error(
+            OperationId::new(),
+            say!(
+                locale,
+                "Nicht gestartet: Ein Ersatzserver macht keine Sicherungen. Ändere zuerst die Rolle in den Einstellungen.",
+                "Not started: a standby server makes no backups. Change its role in the settings first."
+            ),
+        )
     } else if let Some(job) = cfg.file_jobs.iter().find(|j| j.id == id) {
         let op = spawn_file_backup(&state, &job.id);
         let name = &job.name;
@@ -603,11 +609,14 @@ pub(super) async fn run_file_job_handler(
             "'{name}' has started (op={op}). You can close this page, the backup goes on."
         ))
     } else {
-        Notice::error(say!(
-            locale,
-            "Nicht gestartet: Diesen Job gibt es nicht mehr.",
-            "Not started: this job no longer exists."
-        ))
+        Notice::error(
+            OperationId::new(),
+            say!(
+                locale,
+                "Nicht gestartet: Diesen Job gibt es nicht mehr. Lade die Seite neu und wähle einen vorhandenen.",
+                "Not started: this job no longer exists. Reload the page and choose an existing one."
+            ),
+        )
     };
     back_to_page(&state, notice, locale, theme)
 }
@@ -665,11 +674,14 @@ pub(super) async fn restore_files_handler(
             .find(|m| m.backup_id.to_string() == id)
     });
     let Some(chosen) = chosen else {
-        let notice = Notice::error(say!(
-            locale,
-            "Nichts gestartet: Bitte wähle zuerst eine Sicherung aus.",
-            "Nothing started: choose a backup first."
-        ));
+        let notice = Notice::error(
+            OperationId::new(),
+            say!(
+                locale,
+                "Nichts gestartet: Bitte wähle zuerst eine Sicherung aus.",
+                "Nothing started: choose a backup first."
+            ),
+        );
         return back_to_page(&state, notice, locale, theme);
     };
     let target_dir = field("target_dir").map_or_else(
@@ -678,11 +690,14 @@ pub(super) async fn restore_files_handler(
     );
     if !Path::new(&target_dir).is_absolute() {
         let shown = target_dir.display();
-        let notice = Notice::error(say!(
-            locale,
-            "Nichts gestartet: „{shown}“ ist kein vollständiger Pfad.",
-            "Nothing started: '{shown}' is not a complete path."
-        ));
+        let notice = Notice::error(
+            OperationId::new(),
+            say!(
+                locale,
+                "Nichts gestartet: „{shown}“ ist kein vollständiger Pfad. Gib den Zielordner mit ganzem Pfad ein oder lass das Feld leer.",
+                "Nothing started: '{shown}' is not a complete path. Enter the target folder with its full path, or leave the field empty."
+            ),
+        );
         return back_to_page(&state, notice, locale, theme);
     }
     let shown = target_dir.display().to_string();
