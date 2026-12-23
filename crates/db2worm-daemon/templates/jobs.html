@@ -2082,7 +2082,10 @@
       return [
         'wal_level = replica',
         'archive_mode = on',
-        "archive_command = 'db2wormd archive-wal --config \"" + safeCfg + "\" --wal-path \"%p\" --wal-file \"%f\" --database \"" + safeDb + "\"'"
+        // As installed on Linux: the user postgres may not read the files of DB2WORM.
+        safeCfg === '/etc/db2worm/db2worm.toml'
+          ? "# {% if is_de %}Vorher einmal auf diesem Server aufrufen{% else %}Run once on this server first{% endif %}: sudo db2worm wal-setup\narchive_command = 'sudo -n -u db2worm /usr/local/bin/db2worm archive-wal \"%f\" \"" + safeDb + "\" < \"%p\"'"
+          : "archive_command = 'db2wormd archive-wal --config \"" + safeCfg + "\" --wal-path \"%p\" --wal-file \"%f\" --database \"" + safeDb + "\"'"
       ].join('\n');
     }
 

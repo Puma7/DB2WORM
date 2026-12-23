@@ -13,10 +13,15 @@ STUBS = {
     "sudo": 'echo "sudo" >> "$CALLS"\nshift\nTEST_EUID=0 SUDO_USER=alice exec "$@"\n',
     # runuser -u <user> -- <command…>
     "runuser": 'echo "runuser $2" >> "$CALLS"\nshift 3\nexec "$@"\n',
+    "id": 'if [[ "$1" == "-un" ]]; then echo "${TEST_USER:-root}"; else exec /usr/bin/id "$@"; fi\n',
+    "visudo": 'cat "$2" >> "$CALLS"\n',
+    # install -m 0440 -o root -g root <from> <to>
+    "install": 'cp "$7" "$8"\n',
     "systemctl": 'echo "systemctl $*" >> "$CALLS"\n[[ "$1" != "${FAIL_SYSTEMCTL:-}" ]]\n',
     "journalctl": 'echo "journalctl $*" >> "$CALLS"\n',
     "db2wormd": 'echo "db2wormd $*" >> "$CALLS"\necho "secret=${DB2WORM_7Z_PASSWORD:-}" >> "$CALLS"\n'
     'echo "custom=${ERP_PASS_1:-}/${OTHER_PASS:-}" >> "$CALLS"\n'
+    'if [[ "$1" == "archive-wal" ]]; then echo "wal=$(cat "$5")" >> "$CALLS"; fi\n'
     'if [[ "$1 $2" == "auth status" ]]; then\n'
     '  if [[ -n "${DB2WORM_ADMIN_TOKEN:-}" ]]; then s=env; else s=vault; fi\n'
     '  printf \'{\\n  "source": "%s"\\n}\\n\' "$s"\nelse\n  echo "output of $1"\nfi\n'
@@ -44,7 +49,8 @@ class LinuxCommandTests(unittest.TestCase):
         for old, new in {
             "/etc/db2worm/db2worm.toml": self.config,
             "/etc/db2worm/db2worm.env": self.env_file,
-            "/usr/local/bin/db2wormd": self.bin / "db2wormd",
+            '"/usr/local/bin/db2wormd"': self.bin / "db2wormd",
+            '"/etc/sudoers.d"': self.root,
             "${EUID}": "${TEST_EUID}",
         }.items():
             self.assertIn(old, text)
@@ -100,6 +106,14 @@ class LinuxCommandTests(unittest.TestCase):
             f'DB2WORM_7Z_PASSWORD="a b$(touch {marker})#x"': f"a b$(touch {marker})#x",
             "DB2WORM_7Z_PASSWORD='it=1'": "it=1",
             "DB2WORM_7Z_PASSWORD=plain  ": "plain",
+            # The rules of systemd for quotes and backslashes.
+            r"DB2WORM_7Z_PASSWORD=a\\b\ c\d": r"a\b cd",
+            r"DB2WORM_7Z_PASSWORD='a\b\\c\"d'": r"a\b\\c\"d'"[:-1],
+            r'DB2WORM_7Z_PASSWORD="a\\b\"c\$d\e"': r'a\b"c$d\e',
+            """DB2WORM_7Z_PASSWORD = 'a ' "b"c'd \r""": "a bc'd",
+            "DB2WORM_7Z_PASSWORD=a\\\nb": "ab",
+            "; DB2WORM_7Z_PASSWORD=no\n# DB2WORM_7Z_PASSWORD=no\nDB2WORM_7Z_PASSWORD=ümlaut€": "ümlaut€",
+            "nonsense\nDB2WORM_7Z_PASSWORD='no\nDB2WORM_X=y'\nDB2WORM_7Z_PASSWORD=second": "second",
             "PATH=/nowhere\nDB2WORM_7Z_PASSWORD=last-line-without-newline": "last-line-without-newline",
         }.items():
             with self.subTest(line=line):
@@ -108,6 +122,52 @@ class LinuxCommandTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(f"secret={expected}", calls)
         self.assertFalse(marker.exists())
+
+    def test_postgresql_hands_over_wal_files_without_access_to_the_configuration(self):
+        self.config.write_text(f'data_dir = "{self.root}"\n')
+        self.env_file.write_text("DB2WORM_7Z_PASSWORD=x\n")
+        wal = "0000000100000000000000AB"
+        for name in (wal, f"{wal}.partial", f"{wal}.00000028.backup", "00000002.history"):
+            with self.subTest(name=name):
+                result, calls = self.run_command(
+                    "archive-wal", name, "my cluster", stdin="wal-data", TEST_USER="db2worm"
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("wal=wal-data", calls)
+                self.assertIn("secret=x", calls)
+                call = next(c for c in calls if c.startswith("db2wormd archive-wal"))
+                self.assertTrue(call.endswith(f"/{name} --wal-file {name} --database my cluster"))
+        # PostgreSQL gives up on codes above 125; the copy never stays behind.
+        failed, _ = self.run_command(
+            "archive-wal", wal, "c", TEST_USER="db2worm", FAIL_DAEMON="archive-wal"
+        )
+        self.assertEqual(failed.returncode, 1)
+        self.assertEqual(list(self.root.glob(".wal-in.*")), [])
+
+        for args in (["../x", "c"], [wal], [wal, "--config"], [wal, ""], [wal, "c", "--json"], [f"{wal}/a", "c"]):
+            with self.subTest(args=args):
+                result, calls = self.run_command("archive-wal", *args, TEST_USER="db2worm")
+                self.assertEqual(result.returncode, 1)
+                self.assertEqual(calls, [])
+        self.assertIn("wal-setup", self.run_command("archive-wal", wal, "c")[0].stderr)
+
+    def test_wal_setup_allows_only_the_handover(self):
+        user = self.current_user()
+        rule = self.root / "db2worm-wal"
+        self.run_command("wal-setup", user, stdin="n\n")
+        self.assertFalse(rule.exists())
+        self.assertEqual(self.run_command("wal-setup", "no-such-user")[0].returncode, 1)
+        result, _ = self.run_command("wal-setup", user, stdin="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            rule.read_text().splitlines()[1],
+            f"{user} ALL=(db2worm) NOPASSWD: /usr/local/bin/db2worm archive-wal *",
+        )
+        self.assertIn("archive_command = 'sudo -n -u db2worm", result.stdout)
+
+    @staticmethod
+    def current_user():
+        return subprocess.run(["id", "-un"], capture_output=True, text=True, check=True).stdout.strip()
 
     def test_custom_password_names_come_from_the_config(self):
         self.config.write_text('[[connections]]\npassword_env = "ERP_PASS_1"\n')

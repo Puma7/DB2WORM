@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, SevenZipConfig};
-use db2worm_catalog::CatalogStore;
+use db2worm_catalog::{CatalogStore, ChainBreak};
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
     LzLabCodec, LzLabProfile, OperationId, SecretString, WormProtectionLevel,
@@ -428,13 +428,14 @@ pub async fn execute_scheduled_action_with_job_options(
         .await;
     }
 
-    // If this action applies to zero configured databases (e.g. LOG/DIFF on PostgreSQL-only),
-    // skip cleanly without touching alert state or pinging the heartbeat (#17)!
+    // PostgreSQL and the system databases of SQL Server get FULL backups only. If this action applies
+    // to none of the databases, skip cleanly without touching alert state or pinging the heartbeat (#17)!
     let applicable_dbs: Vec<_> = enabled_dbs
         .iter()
         .filter(|db| {
-            !(db.engine == DatabaseEngine::PostgreSql
-                && matches!(action, ScheduledAction::Diff | ScheduledAction::Log))
+            !matches!(action, ScheduledAction::Diff | ScheduledAction::Log)
+                || (db.engine == DatabaseEngine::MsSql
+                    && !db2worm_core::is_system_database(db.engine, &db.name))
         })
         .cloned()
         .collect();
@@ -1363,6 +1364,18 @@ pub async fn execute_scheduled_action_with_job_options(
                                 "E_AFTER_BACKUP_SQL",
                             ));
                         }
+                        if db.engine == DatabaseEngine::MsSql
+                            && let Some(detail) =
+                                broken_chain_detail(cfg, catalog, &db.name, &source_id, kind)
+                        {
+                            error!(operation_id = %op_id, db = %db.name, "{detail}");
+                            failed_dbs.push((format!("{}:chain", db.name), detail));
+                            problem_keys.push(ProblemKey::new(
+                                &db.name,
+                                "chain",
+                                "E_BACKUP_CHAIN_BROKEN",
+                            ));
+                        }
                         // Instance-wide msdb cleanup is decoupled from NAS retention and requires explicit opt-in (#36).
                         if matches!(action, ScheduledAction::FullRegular)
                             && db.engine == DatabaseEngine::MsSql
@@ -1546,7 +1559,7 @@ async fn dispatch_preflight_warning_alert(
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let cur = AlertState::load(&state_path).unwrap_or_default();
     let keys = vec![ProblemKey::new("tailscale", "preflight", "W_KEY_EXPIRING")];
-    let (decision, next_state) = plan_scoped_alert_transition(
+    let (decision, mut next_state) = plan_scoped_alert_transition(
         &cur,
         "tailscale.preflight",
         &keys,
@@ -1566,9 +1579,12 @@ async fn dispatch_preflight_warning_alert(
                 body: warnings.join("\n"),
             })
             .await;
-        if notifier.confirms_delivery(&disp) {
-            let _ = next_state.save(&state_path);
+        if !notifier.confirms_delivery(&disp) {
+            next_state.mark_undelivered(&cur, "tailscale.preflight");
         }
+    }
+    if next_state != cur {
+        let _ = next_state.save(&state_path);
     }
 }
 
@@ -1617,7 +1633,7 @@ async fn dispatch_derp_relay_warning_alert(
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let cur = AlertState::load(&state_path).unwrap_or_default();
     let keys = vec![ProblemKey::new("tailscale", "derp", "W_DERP_RELAY")];
-    let (decision, next_state) = plan_scoped_alert_transition(
+    let (decision, mut next_state) = plan_scoped_alert_transition(
         &cur,
         "tailscale.derp",
         &keys,
@@ -1640,9 +1656,12 @@ async fn dispatch_derp_relay_warning_alert(
                 ),
             })
             .await;
-        if notifier.confirms_delivery(&disp) {
-            let _ = next_state.save(&state_path);
+        if !notifier.confirms_delivery(&disp) {
+            next_state.mark_undelivered(&cur, "tailscale.derp");
         }
+    }
+    if next_state != cur {
+        let _ = next_state.save(&state_path);
     }
 }
 
@@ -1730,8 +1749,8 @@ async fn finalize_with_notify_opts(
     let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let current_state = AlertState::load(&state_path).unwrap_or_default();
-    // Scope incidents per action using structured `ProblemKey`s (#17, #69) and commit ONLY after delivery (#34)!
-    let (decision, next_state) = plan_scoped_alert_transition(
+    // Scope incidents per action using structured `ProblemKey`s (#17, #69).
+    let (decision, mut next_state) = plan_scoped_alert_transition(
         &current_state,
         action_scope,
         &problem_keys,
@@ -1749,13 +1768,24 @@ async fn finalize_with_notify_opts(
     .to_string();
 
     let mut dead_man_pinged = false;
-    let mut state_committed = true;
 
+    // After the cutover no COPY_ONLY FULL runs any more that could settle its own failure.
+    if action == ScheduledAction::FullRegular
+        && problems.is_empty()
+        && !succeeded_dbs.is_empty()
+        && let Some(prefix) = action_scope.strip_suffix("FullRegular")
+    {
+        next_state.scoped.remove(&format!("{prefix}FullCopyOnly"));
+    }
+    if !problems.is_empty() && !notify_on_failure {
+        // The light shows the failure, but the operator wants no messages about it (#37).
+        next_state.mark_silent(action_scope);
+    }
     if let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg)) {
         if problems.is_empty() {
             // Only ping Dead-Man's-Switch when at least one DB succeeded, caller did not defer
             // until after `after_backup_script` (#37), AND no other scope has an unresolved incident (#17)!
-            if !defer_dms_ping && !succeeded_dbs.is_empty() && next_state.scoped.is_empty() {
+            if !defer_dms_ping && !succeeded_dbs.is_empty() && !next_state.blocks_heartbeat() {
                 match notifier.ping_dead_man_switch(op_id).await {
                     Ok(pinged) => dead_man_pinged = pinged,
                     Err(err) => {
@@ -1777,18 +1807,16 @@ async fn finalize_with_notify_opts(
                     })
                     .await;
                 if !notifier.confirms_delivery(&disp) {
-                    warn!(operation_id = %op_id, errors = ?disp.errors, "Recovery delivery failed; deferring AlertState commit (#34)");
-                    state_committed = false;
+                    warn!(operation_id = %op_id, errors = ?disp.errors, "Recovery delivery failed; the next run tries again (#34)");
+                    next_state.mark_undelivered(&current_state, action_scope);
                 }
             }
-        } else if !notify_on_failure {
-            // Do not record silent/suppressed job failures into global incident state (avoids blocking
-            // DMS globally or sending unprompted ALL CLEAR recovery later, #37).
-            state_committed = false;
-        } else if matches!(
-            decision,
-            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
-        ) {
+        } else if notify_on_failure
+            && matches!(
+                decision,
+                AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
+            )
+        {
             let disp = notifier
                 .dispatch_report(&NotificationMessage {
                     operation_id: op_id,
@@ -1798,13 +1826,15 @@ async fn finalize_with_notify_opts(
                 })
                 .await;
             if !notifier.confirms_delivery(&disp) {
-                warn!(operation_id = %op_id, errors = ?disp.errors, "Alert delivery failed; deferring AlertState commit so next run retries (#34)");
-                state_committed = false;
+                warn!(operation_id = %op_id, errors = ?disp.errors, "Alert delivery failed; the next run tries again (#34)");
+                next_state.mark_undelivered(&current_state, action_scope);
             }
         }
+    } else if !problems.is_empty() {
+        next_state.mark_undelivered(&current_state, action_scope);
     }
 
-    if state_committed && (next_state != current_state || !state_path.is_file()) {
+    if next_state != current_state || !state_path.is_file() {
         let _ = next_state.save(&state_path);
     }
 
@@ -2076,75 +2106,22 @@ pub async fn execute_named_backup_job_with_override(
     }
     let mut discovered_all_offline = false;
     let db_names = if job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem {
-        let probe_target = conn.to_database_target("master", &job.options);
-        let prod_opts = ProducerExecutionOptions {
-            encrypt_connection: conn.encrypt_connection,
-            secrets_data_dir: Some(cfg.data_dir.clone()),
-            ..ProducerExecutionOptions::from_legacy_target(&probe_target)
-        };
-        let discovered: Result<(Vec<String>, bool), String> = match conn.engine {
-            DatabaseEngine::MsSql => {
-                async {
-                    let ms_cfg = crate::producers::MsSqlBackupProducer::with_options(
-                        probe_target,
-                        prod_opts,
-                    )
-                    .build_client_config()
-                    .map_err(|e| e.to_string())?;
-                    let mut client = db2worm_db_mssql::MsSqlClient::connect(&ms_cfg)
-                        .await
-                        .map_err(|e| format!("MS SQL connect failed during discovery: {e}"))?;
-                    let found = client
-                        .discover_databases()
-                        .await
-                        .map_err(|e| format!("MS SQL database discovery failed: {e}"))?;
+        let discovered: Result<(Vec<String>, bool), String> =
+            crate::coverage::list_server_databases(&conn, &cfg.data_dir)
+                .await
+                .map(|found| {
                     let user_dbs: Vec<_> = found
                         .into_iter()
-                        .filter(|d| {
-                            !matches!(
-                                d.name.to_ascii_lowercase().as_str(),
-                                "master" | "model" | "msdb" | "tempdb"
-                            )
-                        })
+                        .filter(|d| !db2worm_core::is_system_database(conn.engine, &d.name))
                         .collect();
                     let online: Vec<String> = user_dbs
                         .iter()
-                        .filter(|d| {
-                            !job.options.ignore_offline_databases
-                                || d.state.eq_ignore_ascii_case("ONLINE")
-                        })
+                        .filter(|d| !job.options.ignore_offline_databases || d.is_online)
                         .map(|d| d.name.clone())
                         .collect();
-                    let all_off = !user_dbs.is_empty()
-                        && online.is_empty()
-                        && job.options.ignore_offline_databases;
-                    Ok((online, all_off))
-                }
-                .await
-            }
-            DatabaseEngine::PostgreSql => {
-                async {
-                    let pg_cfg = crate::producers::PostgresBackupProducer::with_options(
-                        probe_target,
-                        prod_opts,
-                    )
-                    .build_pg_config()
-                    .map_err(|e| e.to_string())?;
-                    let found = db2worm_db_postgres::discover_postgres_databases(&pg_cfg)
-                        .await
-                        .map_err(|e| format!("PostgreSQL database discovery failed: {e}"))?;
-                    Ok((
-                        found
-                            .into_iter()
-                            .filter(|d| d.name != "postgres")
-                            .map(|d| d.name)
-                            .collect(),
-                        false,
-                    ))
-                }
-                .await
-            }
-        };
+                    let all_offline = !user_dbs.is_empty() && online.is_empty();
+                    (online, all_offline)
+                });
         match discovered {
             Ok((list, all_off)) => {
                 discovered_all_offline = all_off;
@@ -2376,7 +2353,7 @@ pub async fn execute_named_backup_job_with_override(
         if summary.failed_dbs.is_empty() && !summary.succeeded_dbs.is_empty() {
             let state_path = effective_cfg.data_dir.join("daemon_alert_state.json");
             let no_open_incidents = AlertState::load(&state_path).is_err()
-                || AlertState::load(&state_path).is_ok_and(|st| st.scoped.is_empty());
+                || AlertState::load(&state_path).is_ok_and(|st| !st.blocks_heartbeat());
             if no_open_incidents
                 && let Ok(notifier) = Notifier::new(hydrated_notify_config(&effective_cfg))
                 && let Ok(pinged) = notifier.ping_dead_man_switch(summary.operation_id).await
@@ -2806,6 +2783,10 @@ fn resolve_live_restore_verifier(
     job_id_slug: Option<&str>,
     allow_on_source_server: bool,
 ) -> Option<LiveDbRestoreVerifier> {
+    // DBCC CHECKDB always reports errors in a copy of `master` that is not the server's own one.
+    if db.engine == DatabaseEngine::MsSql && db.name.trim().eq_ignore_ascii_case("master") {
+        return None;
+    }
     let reserve_bytes = cfg
         .server
         .min_free_disk_gb
@@ -2888,6 +2869,14 @@ async fn finalize_standby_alerts(
 ) -> StandbyTaskRunSummary {
     let base_scope = format!("standby:{}", summary.task_id.trim().to_ascii_lowercase());
     let sync_scope = format!("{base_scope}:sync");
+    let standby_state = crate::standby::StandbyStateStore::load_checked(&cfg.data_dir).ok();
+    let promoted: Vec<String> = standby_state
+        .iter()
+        .flat_map(|store| store.entries_for_task(&summary.task_id))
+        .filter(|e| e.promoted_at_utc.is_some())
+        .map(|e| e.target_database.trim().to_string())
+        .collect();
+    skip_promoted_mirrors(&mut summary, &promoted);
 
     // Split sync vs per-database CHECKDB scopes so skipped cooldown polls — including mixed
     // wildcard runs where DB B runs CHECKDB while DB A is in cooldown — never emit a false
@@ -2965,7 +2954,7 @@ async fn finalize_standby_alerts(
             .restore_tasks
             .iter()
             .find(|t| t.id.eq_ignore_ascii_case(summary.task_id.trim()))
-        && let Ok(store) = crate::standby::StandbyStateStore::load_checked(&cfg.data_dir)
+        && let Some(store) = standby_state.as_ref()
     {
         let clock = cfg.display_clock(db2worm_core::Locale::En);
         let silent = store.silent_sources(task);
@@ -2991,7 +2980,7 @@ async fn finalize_standby_alerts(
             .collect::<Vec<_>>()
             .join("\n");
         if silent.is_empty() {
-            silent_body = silence_ended_body(&store, task);
+            silent_body = silence_ended_body(store, task);
         }
         (silent_decision, next_state) = plan_scoped_alert_transition(
             &next_state,
@@ -3001,8 +2990,15 @@ async fn finalize_standby_alerts(
             now,
         );
     }
+    // A database that took over is no mirror any more, so no later check could close its incident.
+    for target in &promoted {
+        next_state
+            .scoped
+            .remove(&format!("{base_scope}:checkdb:{target}"));
+    }
     let mut checkdb_decision = AlertDecision::HealthyNoOp;
-    let mut checkdb_send_alert = false;
+    let mut checkdb_alert_scopes: Vec<String> = Vec::new();
+    let mut checkdb_recovered_scopes: Vec<String> = Vec::new();
     let mut checkdb_recovered_dbs: Vec<String> = Vec::new();
     for r in summary.results.iter().filter(|r| r.checkdb_ran) {
         let db_scope = format!("{base_scope}:checkdb:{}", r.target_database.trim());
@@ -3025,10 +3021,11 @@ async fn finalize_standby_alerts(
         next_state = updated_state;
         match db_dec {
             AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
-                checkdb_send_alert = true;
+                checkdb_alert_scopes.push(db_scope);
             }
             AlertDecision::SendRecovery => {
                 checkdb_recovered_dbs.push(r.source_database.clone());
+                checkdb_recovered_scopes.push(db_scope);
             }
             AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
         }
@@ -3084,7 +3081,6 @@ async fn finalize_standby_alerts(
         let _ = cat.record_audit_event(&ev);
     }
 
-    let mut state_committed = true;
     if let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg)) {
         let sync_body = summary
             .results
@@ -3108,10 +3104,10 @@ async fn finalize_standby_alerts(
         } else {
             sync_body.join("\n")
         };
-        let mut messages: Vec<(&str, NotificationMessage)> = Vec::new();
+        let mut messages: Vec<(Vec<String>, NotificationMessage)> = Vec::new();
         match &sync_decision {
             AlertDecision::SendRecovery => messages.push((
-                "Sync",
+                vec![sync_scope.clone()],
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "RECOVERY".to_string(),
@@ -3128,7 +3124,7 @@ async fn finalize_standby_alerts(
             )),
             AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
                 messages.push((
-                    "Sync",
+                    vec![sync_scope.clone()],
                     NotificationMessage {
                         operation_id: summary.operation_id,
                         severity: "CRITICAL".to_string(),
@@ -3145,7 +3141,7 @@ async fn finalize_standby_alerts(
         }
         match silent_decision {
             AlertDecision::SendRecovery => messages.push((
-                "Silent source",
+                vec![silent_scope.clone()],
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "RECOVERY".to_string(),
@@ -3158,7 +3154,7 @@ async fn finalize_standby_alerts(
             )),
             AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
                 messages.push((
-                    "Silent source",
+                    vec![silent_scope.clone()],
                     NotificationMessage {
                         operation_id: summary.operation_id,
                         severity: "CRITICAL".to_string(),
@@ -3174,9 +3170,9 @@ async fn finalize_standby_alerts(
             }
             AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
         }
-        if checkdb_send_alert {
+        if !checkdb_alert_scopes.is_empty() {
             messages.push((
-                "CHECKDB",
+                checkdb_alert_scopes,
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "CRITICAL".to_string(),
@@ -3190,7 +3186,7 @@ async fn finalize_standby_alerts(
         }
         if !checkdb_recovered_dbs.is_empty() {
             messages.push((
-                "CHECKDB",
+                checkdb_recovered_scopes,
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "RECOVERY".to_string(),
@@ -3207,24 +3203,48 @@ async fn finalize_standby_alerts(
             ));
         }
 
-        for (label, m) in messages {
+        for (scopes, m) in messages {
             let disp = notifier.dispatch_report(&m).await;
             if !notifier.confirms_delivery(&disp) {
                 warn!(
                     operation_id = %summary.operation_id,
-                    scope = label,
+                    scope = %scopes.join(", "),
                     errors = ?disp.errors,
-                    "Standby alert delivery failed; deferring AlertState commit so next run retries"
+                    "Standby alert delivery failed; the next run tries again"
                 );
-                state_committed = false;
+                for scope in &scopes {
+                    next_state.mark_undelivered(&current_state, scope);
+                }
             }
         }
     }
 
-    if state_committed && (next_state != loaded_state || !state_path.is_file()) {
+    if next_state != loaded_state || !state_path.is_file() {
         let _ = next_state.save(&state_path);
     }
     summary
+}
+
+/// A database that took over after a failover is refused on purpose, so it is no failed sync. The
+/// other databases of a `*` task keep their mirrors and their alerts.
+fn skip_promoted_mirrors(summary: &mut StandbyTaskRunSummary, promoted: &[String]) {
+    for r in &mut summary.results {
+        if r.sync_action != "refused_promoted"
+            || !promoted
+                .iter()
+                .any(|target| target.eq_ignore_ascii_case(r.target_database.trim()))
+        {
+            continue;
+        }
+        if let Some(refusal) = r.error.take()
+            && let Some(at) = summary
+                .failed_dbs
+                .iter()
+                .position(|(db, err)| *db == r.source_database && *err == refusal)
+        {
+            summary.failed_dbs.remove(at);
+        }
+    }
 }
 
 /// Says why no mirror misses backups any more. A promotion also ends the alert, without new backups.
@@ -3366,7 +3386,15 @@ pub async fn execute_standby_mirror_task_with_progress(
         .await;
     }
 
-    match check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id).await {
+    // A failover does not wait until an outage is over.
+    let gate = crate::standby::unless_failover_waits(
+        &cfg.data_dir,
+        crate::standby::OUTAGE_GRACE,
+        check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id),
+    )
+    .await
+    .unwrap_or(Err(PipelineError::Cancelled));
+    match gate {
         Ok(_) => {}
         Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
@@ -3409,15 +3437,20 @@ pub async fn execute_standby_mirror_task_with_progress(
     let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, pw_env_key)
         .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
 
-    let backend = match open_configured_storage_with_outage_retry(
-        cfg,
-        smb_pw.as_ref(),
-        None,
-        progress.as_ref(),
-        op_id,
+    let opened = crate::standby::unless_failover_waits(
+        &cfg.data_dir,
+        crate::standby::OUTAGE_GRACE,
+        open_configured_storage_with_outage_retry(
+            cfg,
+            smb_pw.as_ref(),
+            None,
+            progress.as_ref(),
+            op_id,
+        ),
     )
     .await
-    {
+    .unwrap_or(Err(PipelineError::Cancelled));
+    let backend = match opened {
         Ok(b) => b,
         Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
@@ -3522,6 +3555,13 @@ pub async fn promote_standby_mirror_task(
         };
     };
 
+    // A sync that runs now stops its check and all work on other databases.
+    let _request = crate::standby::PromotionRequest::announce(
+        op_id,
+        &cfg.data_dir,
+        &task.id,
+        target_db_override,
+    );
     let _standby_guard = crate::standby::STANDBY_LOCK.lock().await;
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
     let summary = promote_standby_task_with_executor(
@@ -4015,6 +4055,33 @@ async fn missing_base_full(
     }
 }
 
+/// Says so when the backup that was just stored cannot be restored, because something before it is
+/// missing. Every later run finds the gap again, so the incident stays open until a DIFF or FULL
+/// closes it.
+pub(crate) fn broken_chain_detail(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    source_id: &str,
+    kind: BackupKind,
+) -> Option<String> {
+    let chain_break = catalog
+        .lock()
+        .ok()?
+        .mssql_chain_break(database_name, source_id, &cfg.storage.target_id)
+        .map_err(|err| warn!(db = database_name, error = %err, "Could not check the backup chain"))
+        .ok()??;
+    match (chain_break, kind) {
+        (ChainBreak::LogGap, BackupKind::Log) => Some(format!(
+            "The LOG backup of '{database_name}' is stored, but the one before it is missing, so everything since that gap cannot be restored. Next step: run a DIFF or FULL backup now; it closes the gap for all later backups. If another program backs up the log of this database, switch that off"
+        )),
+        (ChainBreak::DiffWithoutBase, BackupKind::Diff) => Some(format!(
+            "The DIFF backup of '{database_name}' is stored, but DB2WORM does not have the FULL backup it builds on, so it cannot be restored. Next step: run a FULL backup now. If another program makes FULL backups of this database, set it to copy-only"
+        )),
+        _ => None,
+    }
+}
+
 fn describe_pending_replay_failure(data_dir: &std::path::Path, err: &PipelineError) -> String {
     if pending_failure_affects_new_uploads(err) {
         return err.to_string();
@@ -4192,6 +4259,142 @@ mod tests {
         assert!(push_only.telegram.is_some());
     }
 
+    /// Runs a job result through the alert path and returns the saved state.
+    #[allow(clippy::unwrap_used)]
+    async fn finish_run(
+        cfg: &super::DaemonConfig,
+        action: super::ScheduledAction,
+        is_ok: bool,
+        notify_on_failure: bool,
+    ) -> (super::ActionRunSummary, db2worm_notify::AlertState) {
+        let scope = format!("job:shop:{action:?}");
+        let (failed, keys) = if is_ok {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                vec![("erp".to_string(), "disk".to_string())],
+                vec![super::ProblemKey::new("erp", &scope, "E_X")],
+            )
+        };
+        let summary = super::finalize_with_notify_opts(
+            cfg,
+            super::OperationId::new(),
+            action,
+            &scope,
+            vec!["crm".to_string()],
+            failed,
+            keys,
+            Vec::new(),
+            notify_on_failure,
+            false,
+        )
+        .await;
+        let path = cfg.data_dir.join("daemon_alert_state.json");
+        (summary, db2worm_notify::AlertState::load(&path).unwrap())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_failure_that_reached_nobody_stays_open() {
+        use super::ScheduledAction::{FullCopyOnly, FullRegular, Log};
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing listens on this port.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg = super::DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.notify.webhook_urls = vec![format!("http://127.0.0.1:{port}/")];
+        let (first, state) = finish_run(&cfg, Log, false, true).await;
+        assert_eq!(first.alert_decision, "send_new_alert");
+        assert_eq!(state.scoped["job:shop:Log"].last_notified_utc, None);
+        assert!(state.blocks_heartbeat());
+        let (again, _) = finish_run(&cfg, Log, false, true).await;
+        assert_eq!(again.alert_decision, "send_reminder");
+        // Nobody was told, so a broken channel cannot keep the incident open.
+        assert!(finish_run(&cfg, Log, true, true).await.1.scoped.is_empty());
+
+        // Alerts switched off for the job: the light knows, the heartbeat goes on.
+        let (_, state) = finish_run(&cfg, Log, false, false).await;
+        assert!(state.scoped.contains_key("job:shop:Log") && !state.blocks_heartbeat());
+
+        // The FULL of the cutover settles the last failure of the test mode.
+        cfg.notify.webhook_urls.clear();
+        let (_, state) = finish_run(&cfg, FullCopyOnly, false, true).await;
+        assert!(state.scoped.contains_key("job:shop:FullCopyOnly"));
+        let (_, state) = finish_run(&cfg, FullRegular, true, true).await;
+        assert!(!state.scoped.contains_key("job:shop:FullCopyOnly"));
+        assert!(state.scoped.contains_key("job:shop:Log"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_promoted_mirror_is_no_failed_sync() {
+        use crate::standby::{StandbyDbRunResult, StandbyDbState, StandbyStateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = super::DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let cat =
+            super::Mutex::new(super::CatalogStore::open(&dir.path().join("catalog.db")).unwrap());
+        let refused = |db: &str| StandbyDbRunResult {
+            source_database: db.to_string(),
+            target_database: db.to_string(),
+            sync_action: "refused_promoted".to_string(),
+            applied_steps: 0,
+            covered_until_utc: None,
+            checkdb_ran: false,
+            checkdb_passed: None,
+            checkdb_summary: None,
+            error: Some(format!("{db} refused")),
+        };
+        let summary = |dbs: &[&str]| super::StandbyTaskRunSummary {
+            operation_id: super::OperationId::new(),
+            task_id: "mirror".to_string(),
+            task_name: "Mirror".to_string(),
+            results: dbs.iter().map(|db| refused(db)).collect(),
+            succeeded_dbs: Vec::new(),
+            failed_dbs: dbs
+                .iter()
+                .map(|db| ((*db).to_string(), format!("{db} refused")))
+                .collect(),
+            alert_decision: String::new(),
+            cancelled: false,
+        };
+        let engine = db2worm_core::DatabaseEngine::MsSql;
+        let mut store = StandbyStateStore::default();
+        let mut promoted = StandbyDbState::empty("mirror", "erp", "erp", "erp", engine);
+        promoted.promoted_at_utc = Some(chrono::Utc::now());
+        store.upsert(promoted);
+        store.save(&cfg.data_dir).unwrap();
+        let path = dir.path().join("daemon_alert_state.json");
+        let mut alerts = db2worm_notify::AlertState::default();
+        alerts.scoped.insert(
+            "standby:mirror:checkdb:erp".to_string(),
+            db2worm_notify::ScopedIncident::default(),
+        );
+        alerts.save(&path).unwrap();
+
+        let done = super::finalize_standby_alerts(&cfg, &cat, summary(&["erp"])).await;
+        assert_eq!(done.alert_decision, "healthy_noop");
+        assert!(done.failed_dbs.is_empty() && done.results[0].error.is_none());
+        let state = db2worm_notify::AlertState::load(&path).unwrap();
+        assert!(state.scoped.is_empty(), "{:?}", state.scoped);
+
+        // A database that is online without a failover stays an error.
+        let failed = super::finalize_standby_alerts(&cfg, &cat, summary(&["erp", "crm"])).await;
+        assert_eq!(failed.alert_decision, "send_new_alert");
+        assert_eq!(
+            failed.failed_dbs,
+            [("crm".to_string(), "crm refused".to_string())]
+        );
+    }
+
     #[tokio::test]
     #[allow(clippy::unwrap_used)]
     async fn a_silent_main_server_raises_and_clears_its_own_alert() {
@@ -4349,6 +4552,7 @@ mod tests {
             db2worm_notify::ScopedIncident {
                 active_fingerprint: Some("legacy-fp".to_string()),
                 last_notified_utc: Some(chrono::Utc::now()),
+                ..Default::default()
             },
         );
         legacy.save(&state_path).unwrap();
@@ -4371,6 +4575,7 @@ mod tests {
             db2worm_notify::ScopedIncident {
                 active_fingerprint: Some("legacy-fp".to_string()),
                 last_notified_utc: Some(chrono::Utc::now()),
+                ..Default::default()
             },
         );
         both.save(&state_path).unwrap();
@@ -4608,6 +4813,7 @@ mod tests {
             db2worm_notify::ScopedIncident {
                 active_fingerprint: Some("stale".to_string()),
                 last_notified_utc: Some(now),
+                ..Default::default()
             },
         );
         stale.save(&alert_state_path).unwrap();
@@ -4715,6 +4921,12 @@ mod tests {
 
         // 3) Explicit opt-in (`allow_on_source_server = true`) -> returns Some(...)
         assert!(resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), true).is_some());
+
+        let system = |name| {
+            let db = prod_conn.to_database_target(name, &crate::jobs::JobOptionsConfig::default());
+            resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), true).is_some()
+        };
+        assert!(!system("master") && system("msdb"));
 
         // 4) Dedicated off-host standby server -> returns Some(...) even with `allow_on_source_server = false`!
         let mut hotspare = prod_conn.clone();

@@ -1,11 +1,19 @@
-//! Drops open incidents whose job or task no longer runs. The dead-man's switch is pinged only when
-//! no incident is open, so an orphaned one would silence it forever.
+//! Drops open incidents whose job, task or action no longer runs. The dead-man's switch is pinged
+//! only when no incident is open, so an orphaned one would silence it forever.
 
-use db2worm_core::NetworkProfile;
-use db2worm_notify::AlertState;
+use chrono::{DateTime, Duration, Utc};
+use db2worm_core::{DatabaseEngine, NetworkProfile, is_system_database};
+use db2worm_notify::{AlertState, ScopedIncident};
 use tracing::{info, warn};
 
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, OperatingMode};
+use crate::jobs::{BackupJobConfig, ServerRole};
+use crate::schedule_clock::{next_job_run, next_run};
+use crate::scheduler::ScheduledAction;
+
+/// No later run settles the failure of an action that only ran by hand (a restore test, the FULL of
+/// a failed cutover). It stays visible this long after it failed.
+const UNSCHEDULED_INCIDENT_HOURS: i64 = 24;
 
 /// Persists the pruned `daemon_alert_state.json`. Call with the full configuration, not with the
 /// per-job copy that carries synthetic `databases`.
@@ -19,47 +27,122 @@ pub(crate) async fn prune_orphaned_alert_scopes(cfg: &DaemonConfig) {
         return;
     };
     let before = state.scoped.len();
-    state.scoped.retain(|scope, _| is_live_scope(cfg, scope));
+    let now = Utc::now();
+    state
+        .scoped
+        .retain(|scope, incident| is_live_scope(cfg, scope, incident, now));
     if state.scoped.len() == before {
         return;
     }
     info!(
         removed = before - state.scoped.len(),
-        "Closed open incidents of removed, renamed or disabled jobs"
+        "Closed open incidents of jobs and actions that no longer run"
     );
     if let Err(err) = state.save(&path) {
         warn!(error = %err, "Could not save alert state after closing orphaned incidents");
     }
 }
 
-fn is_live_scope(cfg: &DaemonConfig, scope: &str) -> bool {
-    let belongs_to = |rest: &str, id: &str| {
+fn is_live_scope(
+    cfg: &DaemonConfig,
+    scope: &str,
+    incident: &ScopedIncident,
+    now: DateTime<Utc>,
+) -> bool {
+    // What follows the ID, or `None` when the scope belongs to another ID.
+    let tail_after = |rest: &str, id: &str| {
         rest.strip_prefix(id.trim().to_ascii_lowercase().as_str())
-            .is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
+            .filter(|tail| tail.is_empty() || tail.starts_with(':'))
+            .map(|tail| tail.trim_start_matches(':').to_string())
     };
+    let failed_recently = incident
+        .last_failed_utc
+        .or(incident.last_notified_utc)
+        .is_some_and(|at| (now - at).abs() < Duration::hours(UNSCHEDULED_INCIDENT_HOURS));
     if let Some(rest) = scope.strip_prefix("job:") {
-        cfg.jobs
-            .iter()
-            .any(|j| j.enabled && belongs_to(rest, &j.id))
+        cfg.jobs.iter().filter(|j| j.enabled).any(|job| {
+            tail_after(rest, &job.id).is_some_and(|action| {
+                if action == "post_script" {
+                    return runs_post_script(job);
+                }
+                failed_recently
+                    || parse_action(&action).is_some_and(|a| is_scheduled(cfg, job, a, now))
+            })
+        })
     } else if let Some(rest) = scope.strip_prefix("standby:") {
         cfg.restore_tasks
             .iter()
-            .any(|t| t.enabled && belongs_to(rest, &t.id))
+            .any(|t| t.enabled && tail_after(rest, &t.id).is_some())
     } else if scope.starts_with("tailscale.") {
         cfg.network_profile == NetworkProfile::TailscaleStrict
     } else {
         // Bare action scopes belong to the legacy `[[databases]]` schedule.
-        cfg.databases.iter().any(|d| d.enabled)
-            || (cfg.jobs.is_empty() && cfg.restore_tasks.is_empty())
+        cfg.runs_legacy_schedule()
+            && (failed_recently
+                || parse_action(scope).is_none_or(|a| is_legacy_scheduled(cfg, a, now)))
     }
+}
+
+fn parse_action(name: &str) -> Option<ScheduledAction> {
+    [
+        ScheduledAction::FullCopyOnly,
+        ScheduledAction::FullRegular,
+        ScheduledAction::Diff,
+        ScheduledAction::Log,
+        ScheduledAction::RestoreTest,
+    ]
+    .into_iter()
+    .find(|action| format!("{action:?}") == name)
+}
+
+fn runs_post_script(job: &BackupJobConfig) -> bool {
+    job.scripts.enabled
+        && job
+            .scripts
+            .after_backup_script
+            .as_deref()
+            .is_some_and(|script| !script.trim().is_empty())
+}
+
+fn is_scheduled(
+    cfg: &DaemonConfig,
+    job: &BackupJobConfig,
+    action: ScheduledAction,
+    now: DateTime<Utc>,
+) -> bool {
+    // A `copy_only` job runs the regular FULL of the production schedule as COPY_ONLY.
+    let planned = match (action, cfg.mode) {
+        (ScheduledAction::FullRegular, _) if job.options.copy_only => return false,
+        (ScheduledAction::FullCopyOnly, OperatingMode::Production) if job.options.copy_only => {
+            ScheduledAction::FullRegular
+        }
+        (ScheduledAction::Diff | ScheduledAction::Log, _) if !job.takes_diff_and_log(cfg) => {
+            return false;
+        }
+        _ => action,
+    };
+    cfg.server.role != ServerRole::Hotspare
+        && next_job_run(&job.schedule, cfg.mode, planned, cfg.schedule_clock(), now).is_some()
+}
+
+fn is_legacy_scheduled(cfg: &DaemonConfig, action: ScheduledAction, now: DateTime<Utc>) -> bool {
+    let mut enabled = cfg.databases.iter().filter(|d| d.enabled).peekable();
+    // Without any database the schedule still runs and reports exactly that.
+    if matches!(action, ScheduledAction::Diff | ScheduledAction::Log)
+        && enabled.peek().is_some()
+        && !enabled
+            .any(|d| d.engine == DatabaseEngine::MsSql && !is_system_database(d.engine, &d.name))
+    {
+        return false;
+    }
+    cfg.server.role != ServerRole::Hotspare
+        && next_run(&cfg.schedule, cfg.mode, action, cfg.schedule_clock(), now).is_some()
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::jobs::BackupJobConfig;
-    use db2worm_notify::ScopedIncident;
 
     fn job(id: &str, enabled: bool) -> BackupJobConfig {
         BackupJobConfig {
@@ -91,6 +174,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = DaemonConfig {
             data_dir: dir.path().to_path_buf(),
+            mode: OperatingMode::Production,
             network_profile: NetworkProfile::OfflineLan,
             ..Default::default()
         };
@@ -137,5 +221,59 @@ mod tests {
         );
         cfg.restore_tasks[0].enabled = false;
         assert!(remaining(&cfg, &scopes).await.is_empty());
+    }
+
+    #[test]
+    fn incidents_of_actions_that_no_longer_run_are_closed() {
+        let now = Utc::now();
+        let mut cfg = DaemonConfig {
+            jobs: vec![job("shop", true)],
+            ..Default::default()
+        };
+        let live = |cfg: &DaemonConfig, action: &str, failed_hours_ago: i64| {
+            let incident = ScopedIncident {
+                last_failed_utc: Some(now - Duration::hours(failed_hours_ago)),
+                ..Default::default()
+            };
+            is_live_scope(cfg, &format!("job:shop:{action}"), &incident, now)
+        };
+        // Test mode: a failed cutover is worth seeing, but only for a day.
+        assert!(live(&cfg, "FullCopyOnly", 900));
+        for action in ["FullRegular", "Log", "Diff", "RestoreTest"] {
+            assert!(live(&cfg, action, 23), "{action}");
+            assert!(!live(&cfg, action, 25), "{action}");
+        }
+
+        cfg.mode = OperatingMode::Production;
+        for action in ["FullRegular", "Log", "Diff"] {
+            assert!(live(&cfg, action, 900), "{action}");
+        }
+        assert!(!live(&cfg, "FullCopyOnly", 25));
+        cfg.jobs[0].schedule.log_enabled = false;
+        cfg.jobs[0].schedule.restore_test_enabled = true;
+        assert!(!live(&cfg, "Log", 25) && live(&cfg, "RestoreTest", 900));
+        cfg.jobs[0].options.copy_only = true;
+        assert!(live(&cfg, "FullCopyOnly", 900) && !live(&cfg, "FullRegular", 25));
+
+        // The script is switched off, so nothing can settle its failure.
+        assert!(!live(&cfg, "post_script", 0));
+        cfg.jobs[0].scripts.enabled = true;
+        cfg.jobs[0].scripts.after_backup_script = Some("done.sh".to_string());
+        assert!(live(&cfg, "post_script", 900));
+
+        // The hotspare role pauses all backup jobs.
+        cfg.server.role = ServerRole::Hotspare;
+        assert!(!live(&cfg, "FullCopyOnly", 25));
+
+        // The plain schedule follows the same rule. Files of older versions lack the failure time.
+        let mut legacy = DaemonConfig::default();
+        let old = ScopedIncident {
+            last_notified_utc: Some(now - Duration::hours(25)),
+            ..Default::default()
+        };
+        assert!(!is_live_scope(&legacy, "Log", &old, now));
+        legacy.mode = OperatingMode::Production;
+        assert!(is_live_scope(&legacy, "Log", &old, now));
+        assert!(!is_live_scope(&legacy, "FullCopyOnly", &old, now));
     }
 }

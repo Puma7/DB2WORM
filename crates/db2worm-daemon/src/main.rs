@@ -5,12 +5,12 @@ use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
 use db2worm_daemon::{
     CheckStatus, CompressionBenchmarkRequest, CompressionPriority, DEFAULT_PROJECTED_DB_GB,
-    DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, JobExecutionOptions,
-    MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat, ScheduledAction,
-    SecretSource, ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
-    UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir, archive_postgres_wal_segment,
-    build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
-    default_benchmark_profiles, execute_named_backup_job_with_override,
+    DEFAULT_SAMPLE_MIB, DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, ExclusiveRunLock,
+    JobExecutionOptions, MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat,
+    ScheduledAction, SecretSource, ServiceLogMakeWriter, SupportBundleOptions,
+    TeeStderrLogMakeWriter, UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir,
+    archive_postgres_wal_segment, build_daemon_runtime, clear_admin_token_in_vault,
+    collect_daemon_status, default_benchmark_profiles, execute_named_backup_job_with_override,
     execute_scheduled_action_with_job_options, execute_standby_mirror_task,
     format_vault_access_hint, generate_recovery_sheet, generate_secure_admin_token,
     generate_support_bundle, list_config_snapshots, parse_smb_transport_encryption_strict,
@@ -48,6 +48,10 @@ enum Commands {
         /// Overwrite an existing configuration file at `--output` (#125).
         #[arg(long, default_value_t = false)]
         force: bool,
+        /// Leave the time zone empty; the service enters that of its own machine at the first start
+        /// (for installers that are built elsewhere).
+        #[arg(long, default_value_t = false)]
+        time_zone_at_first_start: bool,
     },
     /// Runs the background scheduler + embedded local Web UI (`127.0.0.1:8742`).
     Serve {
@@ -352,7 +356,8 @@ fn main() -> ExitCode {
             output,
             data_dir,
             force,
-        } => run_init_config(output, data_dir, force, op_id),
+            time_zone_at_first_start,
+        } => run_init_config(output, data_dir, force, time_zone_at_first_start, op_id),
         Commands::Status { config, lang, json } => run_status_cmd(config, &lang, json),
         Commands::RecoverySheet {
             config,
@@ -548,6 +553,7 @@ fn run_init_config(
     output: PathBuf,
     data_dir: Option<PathBuf>,
     force: bool,
+    time_zone_at_first_start: bool,
     op_id: OperationId,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if output.exists() && !force {
@@ -558,7 +564,11 @@ fn run_init_config(
         .into());
     }
     let mut cfg = DaemonConfig::for_config_path(&output, data_dir);
-    cfg.server.timezone = system_time_zone_name();
+    cfg.server.timezone = if time_zone_at_first_start {
+        String::new()
+    } else {
+        system_time_zone_name()
+    };
     cfg.use_local_schedules_if_unused();
     cfg.save(&output)?;
     info!(
@@ -929,6 +939,9 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 )
                 .into());
             }
+            let _run_lock =
+                ExclusiveRunLock::acquire(&cfg.data_dir, std::time::Duration::from_secs(60))
+                    .await?;
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
@@ -3356,6 +3369,8 @@ mod tests {
         assert!(unit.contains("NoNewPrivileges=true"));
         assert!(unit.contains("User=db2worm"));
         assert!(unit.contains("TimeoutStopSec=120"));
+        assert!(unit.contains("\nKillMode=mixed\n"));
+        assert!(unit.contains("\nNice=10\n"));
         assert!(unit.contains("ReadWritePaths=/var/lib/db2worm /etc/db2worm"));
 
         let win_cmds = render_windows_service_commands(
@@ -4270,6 +4285,7 @@ mod tests {
             pg_write_protected: false,
             newer_backup_expected_by_utc: None,
             seed_failure: None,
+            requires_absent_target: false,
         });
         sb.save(&data_dir).unwrap();
 
@@ -4384,6 +4400,57 @@ mod tests {
         assert_eq!(resume_resp.status(), reqwest::StatusCode::SEE_OTHER);
         let resumed_cfg = DaemonConfig::load(&cfg_path).unwrap();
         assert!(resumed_cfg.restore_tasks[0].enabled);
+
+        // After a failover the page offers the way back. It needs a confirmation and lifts the fence.
+        let mut sb = StandbyStateStore::load(&data_dir);
+        let mut promoted = sb.get(&task_id, "eazybusiness").unwrap().clone();
+        promoted.promoted_at_utc = Some(Utc::now());
+        sb.upsert(promoted);
+        let mirror_again = async |extra: &str| {
+            client
+                .post(format!("{base}/restore/tasks/mirror-again?lang=en"))
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(format!("csrf_token={csrf}&id={task_id}{extra}"))
+                .send()
+                .await
+                .unwrap()
+        };
+        let none = mirror_again("&confirm_mirror_again=true").await;
+        assert!(none.text().await.unwrap().contains("no promoted database"));
+        sb.save(&data_dir).unwrap();
+        no_redir_client
+            .post(format!("{base}/restore/tasks/toggle"))
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("csrf_token={csrf}&id={task_id}"))
+            .send()
+            .await
+            .unwrap();
+        assert!(!DaemonConfig::load(&cfg_path).unwrap().restore_tasks[0].enabled);
+        let page = client.get(format!("{base}/standby?lang=en")).send().await;
+        let page = page.unwrap().text().await.unwrap();
+        assert!(page.contains("Main server is back: mirror again"));
+        assert!(page.contains("<option value=\"eazybusiness\">"));
+        let unconfirmed = mirror_again("&target_db=eazybusiness").await;
+        assert!(
+            unconfirmed
+                .text()
+                .await
+                .unwrap()
+                .contains("Nothing changed")
+        );
+        assert!(
+            StandbyStateStore::load(&data_dir)
+                .get(&task_id, "eazybusiness")
+                .unwrap()
+                .promoted_at_utc
+                .is_some()
+        );
+        let done = mirror_again("&target_db=eazybusiness&confirm_mirror_again=true").await;
+        assert_eq!(done.status(), reqwest::StatusCode::SEE_OTHER);
+        let released = StandbyStateStore::load(&data_dir);
+        let released = released.get(&task_id, "eazybusiness").unwrap();
+        assert!(released.promoted_at_utc.is_none() && released.requires_absent_target);
+        assert!(DaemonConfig::load(&cfg_path).unwrap().restore_tasks[0].enabled);
 
         // 7) DBMS Connection Edit (`editing_id`) updates existing connection cleanly (#126)
         let edit_conn_resp = client
@@ -7153,6 +7220,7 @@ mod tests {
                 pg_write_protected: false,
                 newer_backup_expected_by_utc: None,
                 seed_failure: None,
+                requires_absent_target: false,
             },
         );
         sb.save(&cfg.data_dir).unwrap();

@@ -322,12 +322,12 @@
 </div>
 
 {% if watcher_present %}
-<div class="alert {% if watcher_healthy %}alert-ok{% else %}alert-err{% endif %}" id="watcher-details" style="margin-bottom:16px;">
+<div class="alert {% if watcher_silent %}alert-warn{% else if watcher_healthy %}alert-ok{% else %}alert-err{% endif %}" id="watcher-details" style="margin-bottom:16px;">
   <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
     <div>
       <strong>{% if is_de %}NAS-Wächter (<code>db2worm-watch</code>):{% else %}NAS watcher (<code>db2worm-watch</code>):{% endif %}</strong>
-      <span class="badge {% if watcher_healthy %}badge-ok{% else %}badge-err{% endif %}" style="margin-left:6px;">
-        {% if watcher_healthy %}OK{% else %}{% if is_de %}ALARM ({{ watcher_problems_count }}){% else %}ALERT ({{ watcher_problems_count }}){% endif %}{% endif %}
+      <span class="badge {% if watcher_silent %}badge-warn{% else if watcher_healthy %}badge-ok{% else %}badge-err{% endif %}" style="margin-left:6px;">
+        {% if watcher_silent %}{% if is_de %}Alter Bericht{% else %}Old report{% endif %}{% else if watcher_healthy %}OK{% else %}{% if is_de %}ALARM ({{ watcher_problems_count }}){% else %}ALERT ({{ watcher_problems_count }}){% endif %}{% endif %}
       </span>
       {% if watcher_degraded_sidecars > 0 %}
       <span class="badge badge-warn" style="margin-left:4px;">{{ watcher_degraded_sidecars }} {% if is_de %}beschädigte Begleitdatei(en){% else %}degraded sidecar(s){% endif %}</span>

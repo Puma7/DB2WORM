@@ -75,6 +75,9 @@ pub struct WatchConfig {
     /// (`0` = no minimum). A value above 0 also enables the `require_worm_locked` checks.
     pub min_worm_lock_days: u32,
     pub verify_scrub_ttl_hours: i64,
+    /// Longest time one audit spends on hashing archives (`None` = no limit). What is left over
+    /// comes first in the next audit, so alerts, status file and ping never wait for a full scrub.
+    pub scrub_time_limit: Option<std::time::Duration>,
     pub allow_empty_inventory: bool,
     pub reminder_hours: i64,
 }
@@ -103,6 +106,7 @@ impl Default for WatchConfig {
             worm_lock_grace_minutes: 15,
             min_worm_lock_days: 0,
             verify_scrub_ttl_hours: 168,
+            scrub_time_limit: None,
             allow_empty_inventory: false,
             reminder_hours: db2worm_notify::DEFAULT_REMINDER_HOURS,
         }
@@ -177,6 +181,9 @@ pub struct WatchAuditReport {
     /// Manifests whose optional LZLab parity sidecar (`.lzf`/`.lzr`) is missing or corrupt while the archive itself may remain intact.
     #[serde(default)]
     pub degraded_sidecars: usize,
+    /// Archives and sidecars whose checksum check is due but was left for the next audit.
+    #[serde(default)]
+    pub scrub_pending: usize,
     pub total_used_bytes: u64,
     pub active_checks: Vec<String>,
     pub problems: Vec<String>,
@@ -211,7 +218,75 @@ pub(crate) struct AuditCounters {
     pub(crate) worm_immutable_archives: usize,
     pub(crate) orphaned_archives: usize,
     pub(crate) degraded_sidecars: usize,
+    pub(crate) scrub_pending: usize,
     pub(crate) total_used_bytes: u64,
+}
+
+/// How often the checksum cache is saved during a long scrub.
+const SCRUB_CACHE_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Time spent on hashing in one audit, compared with [`WatchConfig::scrub_time_limit`].
+pub(crate) struct ScrubBudget {
+    limit: Option<std::time::Duration>,
+    spent: std::time::Duration,
+    last_save: std::time::Instant,
+}
+
+impl ScrubBudget {
+    pub(crate) fn new(cfg: &WatchConfig) -> Self {
+        Self {
+            limit: cfg.scrub_time_limit,
+            spent: std::time::Duration::ZERO,
+            last_save: std::time::Instant::now(),
+        }
+    }
+
+    /// `false`: leave this file for the next audit.
+    pub(crate) fn allows_next(&self) -> bool {
+        self.limit.is_none_or(|limit| self.spent < limit)
+    }
+
+    /// Counts one hashed file. `true`: save the cache now, so that an interruption loses little.
+    pub(crate) fn hashed(&mut self, started: std::time::Instant) -> bool {
+        self.spent += started.elapsed();
+        let save = self.last_save.elapsed() >= SCRUB_CACHE_SAVE_INTERVAL;
+        if save {
+            self.last_save = std::time::Instant::now();
+        }
+        save
+    }
+}
+
+/// Clocks differ a little; a backup dated later than this comes from a wrong clock.
+const MAX_CLOCK_SKEW_MINUTES: i64 = 60;
+
+fn is_future_dated(manifest: &BackupManifest, now_utc: DateTime<Utc>) -> bool {
+    manifest.created_at_utc - now_utc > Duration::minutes(MAX_CLOCK_SKEW_MINUTES)
+}
+
+/// Newest future-dated backup of a database while its clock still looks wrong. Locked backups keep
+/// their wrong date, so a newer backup with a correct date ends the report.
+fn unresolved_future_date(
+    manifests: &[BackupManifest],
+    now_utc: DateTime<Utc>,
+    max_full_age_hours: i64,
+) -> Option<DateTime<Utc>> {
+    let (future, normal): (Vec<_>, Vec<_>) =
+        manifests.iter().partition(|m| is_future_dated(m, now_utc));
+    let newest = future.iter().map(|m| m.created_at_utc).max()?;
+    let last_lsn = |list: &[&BackupManifest]| {
+        list.iter()
+            .filter_map(|m| m.mssql_lsn.as_ref()?.last_lsn.parse::<u128>().ok())
+            .max()
+    };
+    let clock_corrected = match (last_lsn(&future), last_lsn(&normal)) {
+        (Some(wrong), Some(correct)) => correct > wrong,
+        _ => normal.iter().any(|m| {
+            m.backup_kind == BackupKind::Full
+                && now_utc - m.created_at_utc <= Duration::hours(max_full_age_hours)
+        }),
+    };
+    (!clock_corrected).then_some(newest)
 }
 
 pub(crate) fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String) {
@@ -245,7 +320,7 @@ pub(crate) fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String)
     }
 }
 
-pub(crate) fn manifest_server_key(manifest: &BackupManifest) -> String {
+fn manifest_server_key(manifest: &BackupManifest) -> String {
     if let Some(sid) = manifest
         .source_id
         .as_deref()
@@ -329,6 +404,13 @@ fn parse_db_expectation(raw: &str) -> DbExpectation {
         expect_diff,
         expect_log,
     }
+}
+
+fn relative_key(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 fn metadata_ctime_ns(meta: &std::fs::Metadata) -> i128 {
@@ -445,11 +527,18 @@ pub fn run_nas_audit_planned_with_cancel(
     let mut manifest_referenced_archives: HashSet<PathBuf> = HashSet::new();
     let mut discovered_archives: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
     let mut by_db: BTreeMap<String, AuditedBucket> = BTreeMap::new();
-    let mut latest_server_free_by_server: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
+    let mut scrub_pending = 0usize;
+    let mut scrub_budget = ScrubBudget::new(cfg);
     let mut cache_dirty = false;
 
     let mut files = Vec::new();
     collect_files_recursive(&cfg.backup_root, 0, &mut files)?;
+    // Never checked first, then the oldest check, so that a time limit reaches every archive.
+    files.sort_by_cached_key(|path| {
+        let key = relative_key(&cfg.backup_root, path);
+        let checked = cache.entries.get(&key).map(|e| e.verified_at_epoch);
+        (checked, key)
+    });
 
     let scrub_ttl_secs = cfg.verify_scrub_ttl_hours.saturating_mul(3600);
     let now_epoch = now_utc.timestamp();
@@ -502,11 +591,7 @@ pub fn run_nas_audit_planned_with_cancel(
         }
 
         manifests_total += 1;
-        let rel_key = path
-            .strip_prefix(&cfg.backup_root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let rel_key = relative_key(&cfg.backup_root, path);
         seen_manifest_keys.insert(rel_key.clone());
 
         if meta.len() > MAX_MANIFEST_BYTES {
@@ -601,6 +686,7 @@ pub fn run_nas_audit_planned_with_cancel(
                 && now_epoch >= entry.verified_at_epoch
                 && (now_epoch - entry.verified_at_epoch) < scrub_ttl_secs
         });
+        let scrub_now = !still_fresh && scrub_budget.allows_next();
         // Reuse cached immutability ONLY when `lsattr` was actually checked for this `(mtime, ctime)`
         // (`chattr +i/-i` always bumps `ctime`), avoiding both `lsattr` fork storms and stale `false`
         // results when `require_worm_locked` is enabled after an earlier disabled audit.
@@ -639,7 +725,7 @@ pub fn run_nas_audit_planned_with_cancel(
 
         // Compare cached computed digest against current manifest expected SHA-256 EVERY run (#18)!
         // Extract the owned digest BEFORE any mutable cache invalidation below so borrows stay disjoint.
-        let cached_digest = if still_fresh && arch_meta.len() == manifest.archive_size_bytes {
+        let cached_digest = if !scrub_now && arch_meta.len() == manifest.archive_size_bytes {
             cached_entry.map(|entry| entry.computed_sha256.clone())
         } else {
             None
@@ -669,8 +755,15 @@ pub fn run_nas_audit_planned_with_cancel(
                 entry.immutable_checked = cache_immutable_checked;
                 cache_dirty = true;
             }
+            scrub_pending += usize::from(!still_fresh);
             Some(sha)
+        } else if !scrub_now {
+            // New or changed: without a cache entry it comes first in the next audit.
+            scrub_pending += 1;
+            cache_dirty |= cache.entries.remove(&rel_key).is_some();
+            None
         } else {
+            let started = std::time::Instant::now();
             match sha256_file_with_cancel(&archive_path, cancel) {
                 Ok(Some((sha, _))) => {
                     manifests_verified_now += 1;
@@ -688,6 +781,9 @@ pub fn run_nas_audit_planned_with_cancel(
                         },
                     );
                     cache_dirty = true;
+                    if scrub_budget.hashed(started) {
+                        write_file_atomic(&cache_path, &serde_json::to_string(&cache)?)?;
+                    }
                     Some(sha)
                 }
                 Ok(None) => {
@@ -786,7 +882,11 @@ pub fn run_nas_audit_planned_with_cancel(
                             sc_meta.len()
                         ));
                     } else {
-                        let sc_sha_opt = if sc_still_fresh && let Some(entry) = sc_cached_entry {
+                        // Checked together with its archive, so that it cannot fall behind.
+                        let sc_scrub_now =
+                            !sc_still_fresh && (scrub_now || scrub_budget.allows_next());
+                        let sc_sha_opt = if !sc_scrub_now && let Some(entry) = sc_cached_entry {
+                            scrub_pending += usize::from(!sc_still_fresh);
                             let sha = entry.computed_sha256.clone();
                             if let Some(entry_mut) = cache.entries.get_mut(&sidecar_cache_key)
                                 && (entry_mut.is_immutable != sc_cache_immutable
@@ -797,7 +897,11 @@ pub fn run_nas_audit_planned_with_cancel(
                                 cache_dirty = true;
                             }
                             Some(sha)
+                        } else if !sc_scrub_now {
+                            scrub_pending += 1;
+                            None
                         } else {
+                            let started = std::time::Instant::now();
                             match sha256_file_with_cancel(&sidecar_path, cancel) {
                                 Ok(Some((sha, _))) => {
                                     cache.entries.insert(
@@ -814,6 +918,12 @@ pub fn run_nas_audit_planned_with_cancel(
                                         },
                                     );
                                     cache_dirty = true;
+                                    if scrub_budget.hashed(started) {
+                                        write_file_atomic(
+                                            &cache_path,
+                                            &serde_json::to_string(&cache)?,
+                                        )?;
+                                    }
                                     Some(sha)
                                 }
                                 Ok(None) => {
@@ -875,17 +985,6 @@ pub fn run_nas_audit_planned_with_cancel(
             continue;
         }
 
-        let server_key = manifest_server_key(&manifest);
-        match latest_server_free_by_server.get(&server_key) {
-            Some((ts, _)) if *ts >= manifest.created_at_utc => {}
-            _ => {
-                latest_server_free_by_server.insert(
-                    server_key,
-                    (manifest.created_at_utc, manifest.server_free_bytes),
-                );
-            }
-        }
-
         let (bucket_key, display_name) = manifest_bucket_key(&manifest);
         let engine = manifest.engine;
         by_db
@@ -907,11 +1006,7 @@ pub fn run_nas_audit_planned_with_cancel(
             && now_utc - *mod_utc > Duration::minutes(cfg.orphan_archive_grace_minutes)
         {
             orphaned_archives += 1;
-            let rel = arch_path
-                .strip_prefix(&cfg.backup_root)
-                .unwrap_or(arch_path)
-                .to_string_lossy()
-                .replace('\\', "/");
+            let rel = relative_key(&cfg.backup_root, arch_path);
             problems.push(format!(
                 "Orphaned archive without manifest (> {} min old): '{}'",
                 cfg.orphan_archive_grace_minutes, rel
@@ -942,12 +1037,12 @@ pub fn run_nas_audit_planned_with_cancel(
             worm_immutable_archives,
             orphaned_archives,
             degraded_sidecars,
+            scrub_pending,
             total_used_bytes,
         },
         active_checks,
         problems,
         &by_db,
-        &latest_server_free_by_server,
     )
 }
 
@@ -971,7 +1066,6 @@ pub(crate) fn evaluate_inventory_and_plan(
     active_checks: Vec<String>,
     mut problems: Vec<String>,
     by_db: &BTreeMap<String, AuditedBucket>,
-    latest_server_free_by_server: &BTreeMap<String, (DateTime<Utc>, u64)>,
 ) -> Result<PlannedWatchAudit, WatchError> {
     // Empty inventory MUST NOT report healthy unless explicitly opted in (#10)!
     if counters.manifests_total == 0 && !cfg.allow_empty_inventory {
@@ -1021,7 +1115,11 @@ pub(crate) fn evaluate_inventory_and_plan(
 
     // An explicit requirement wins over the list of retired databases.
     let is_retired = |bucket: &AuditedBucket| {
-        cfg.required_databases.is_empty()
+        let required = !cfg.required_databases.is_empty()
+            && audit_targets
+                .iter()
+                .any(|(_, target, _)| target.is_some_and(|t| std::ptr::eq(t, bucket)));
+        !required
             && cfg
                 .retired_databases
                 .iter()
@@ -1045,7 +1143,20 @@ pub(crate) fn evaluate_inventory_and_plan(
             .or_else(|| db_manifests.first().map(|m| m.engine))
             .unwrap_or(DatabaseEngine::MsSql);
 
-        let latest_full = db_manifests
+        if !retired
+            && let Some(ts) = unresolved_future_date(db_manifests, now_utc, cfg.max_full_age_hours)
+        {
+            problems.push(format!(
+                "Database '{db}': the newest backup is dated in the future ({}), so its age cannot be checked. Next step: Correct the clock of the database server or of this watcher and run a new backup",
+                ts.to_rfc3339()
+            ));
+        }
+        let dated_manifests: Vec<&BackupManifest> = db_manifests
+            .iter()
+            .filter(|m| !is_future_dated(m, now_utc))
+            .collect();
+
+        let latest_full = dated_manifests
             .iter()
             .filter(|m| m.backup_kind == BackupKind::Full)
             .map(|m| m.created_at_utc)
@@ -1057,6 +1168,10 @@ pub(crate) fn evaluate_inventory_and_plan(
                 ts.to_rfc3339(),
                 cfg.max_full_age_hours
             )),
+            // Only future-dated ones: reported above.
+            None if db_manifests
+                .iter()
+                .any(|m| m.backup_kind == BackupKind::Full) => {}
             None => problems.push(format!(
                 "Database '{db}': no FULL backup found on {target_label}"
             )),
@@ -1075,7 +1190,7 @@ pub(crate) fn evaluate_inventory_and_plan(
                 cfg.max_diff_age_minutes_day,
                 cfg.max_diff_age_minutes_night,
             );
-            let latest_diff = db_manifests
+            let latest_diff = dated_manifests
                 .iter()
                 .filter(|m| m.backup_kind == BackupKind::Diff)
                 .map(|m| m.created_at_utc)
@@ -1124,7 +1239,7 @@ pub(crate) fn evaluate_inventory_and_plan(
                 .expect_log
                 .unwrap_or(cfg.check_logs && (engine == DatabaseEngine::MsSql || active_pg_pitr));
         if should_check_log {
-            let latest_log = db_manifests
+            let latest_log = dated_manifests
                 .iter()
                 .filter(|m| {
                     m.backup_kind == BackupKind::Log
@@ -1224,7 +1339,22 @@ pub(crate) fn evaluate_inventory_and_plan(
         }
     }
 
-    for (server_key, &(_, free_bytes)) in latest_server_free_by_server {
+    // Newest value per server. Backups of a retired database keep their last value forever.
+    let mut latest_server_free: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
+    for manifest in by_db
+        .values()
+        .filter(|bucket| !is_retired(bucket))
+        .flat_map(|bucket| &bucket.manifests)
+        .filter(|m| !is_future_dated(m, now_utc))
+    {
+        let newest = latest_server_free
+            .entry(manifest_server_key(manifest))
+            .or_insert((manifest.created_at_utc, manifest.server_free_bytes));
+        if manifest.created_at_utc > newest.0 {
+            *newest = (manifest.created_at_utc, manifest.server_free_bytes);
+        }
+    }
+    for (server_key, (_, free_bytes)) in latest_server_free {
         if free_bytes < cfg.min_server_free_bytes {
             let label = if server_key == "default" {
                 String::new()
@@ -1298,6 +1428,7 @@ pub(crate) fn evaluate_inventory_and_plan(
             worm_immutable_archives: counters.worm_immutable_archives,
             orphaned_archives: counters.orphaned_archives,
             degraded_sidecars: counters.degraded_sidecars,
+            scrub_pending: counters.scrub_pending,
             total_used_bytes: counters.total_used_bytes,
             active_checks,
             problems,

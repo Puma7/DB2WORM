@@ -3346,6 +3346,146 @@ fn a_chosen_time_zone_is_checked_and_starts_new_servers_in_local_time() {
     assert_eq!(time_zone_options(&cfg)[0], "Pacific/Auckland");
 }
 
+#[test]
+fn a_page_from_before_the_cutover_does_not_end_production() {
+    use ModeChoice::*;
+    const T: OperatingMode = OperatingMode::Test;
+    const P: OperatingMode = OperatingMode::Production;
+    for (current, shown, sent, confirmed, expected) in [
+        (P, Some("test"), "test", false, Keep),
+        (P, Some("test"), "test", true, Keep),
+        (P, None, "test", true, Keep),
+        (P, Some("production"), "production", false, Keep),
+        (P, Some("production"), "test", false, UnconfirmedLeave),
+        (P, Some("production"), "test", true, LeaveProduction),
+        (T, Some("test"), "test", false, Keep),
+        (T, Some("production"), "production", false, Keep),
+        (T, Some("test"), "production", false, EnterProduction),
+        (T, None, "production", false, EnterProduction),
+    ] {
+        assert_eq!(
+            choose_mode(current, shown, sent, confirmed),
+            expected,
+            "{current:?} {shown:?} {sent} {confirmed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn saving_the_settings_leaves_production_only_when_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let save = |shown: Option<&'static str>, confirm: bool| {
+        let state = Arc::clone(&state);
+        async move {
+            let mut form = serde_json::json!({
+                "csrf_token": state.csrf_token, "locale": "en", "theme": "light",
+                "mode": "test", "quota_gb": "4096", "retention_days": "35",
+                "worm_lock_days": "30", "full_hour_utc": "1", "full_minute_utc": "5",
+                "log_interval_minutes": "10", "subdir": "DB2WORM",
+                "local_path": state.config_snapshot().storage.local_path,
+                "storage_type": "local", "mode_shown": shown,
+            });
+            if confirm {
+                form["confirm_leave_production"] = "true".into();
+            }
+            let resp = save_settings_handler(
+                State(Arc::clone(&state)),
+                csrf_headers(&state),
+                Query(UiParams::default()),
+                Form(serde_json::from_value(form).unwrap()),
+            )
+            .await;
+            let body = body_text(resp).await;
+            (state.config_snapshot().mode, body)
+        }
+    };
+    let (mode, body) = save(Some("test"), false).await;
+    assert_eq!(mode, OperatingMode::Production);
+    assert!(!body.contains("Not saved"), "the other settings are saved");
+    let (mode, body) = save(Some("production"), false).await;
+    assert_eq!(mode, OperatingMode::Production);
+    assert!(body.contains("In test mode DB2WORM no longer makes DIFF and LOG backups"));
+    assert_eq!(save(Some("production"), true).await.0, OperatingMode::Test);
+}
+
+#[tokio::test]
+async fn a_database_can_stay_without_a_backup_on_purpose() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let known = crate::coverage::KnownDatabases {
+        servers: [(
+            crate::coverage::server_key(&state.config_snapshot().connections[0]),
+            crate::coverage::KnownServer {
+                checked_at_utc: Utc::now(),
+                databases: vec!["shop".to_string(), "old & <dusty>".to_string()],
+            },
+        )]
+        .into(),
+    };
+    known.save(dir.path()).unwrap();
+    let page = |state: Arc<AppState>| async move {
+        let cfg = state.config_snapshot();
+        render_settings_page_async(cfg, state, Locale::En, Theme::Light, String::new(), false)
+            .await
+            .0
+    };
+    let html = page(Arc::clone(&state)).await;
+    assert!(html.contains("id=\"section-unsaved-databases\""));
+    assert!(!html.contains("<dusty>"));
+
+    let form = format!(
+        "csrf_token={}&shown=sql%2Fold+%26+%3Cdusty%3E&ignored=sql%2Fold+%26+%3Cdusty%3E",
+        state.csrf_token
+    );
+    let resp = save_ignored_databases_handler(
+        State(Arc::clone(&state)),
+        csrf_headers(&state),
+        Query(UiParams::default()),
+        form,
+    )
+    .await;
+    assert!(resp.status().is_redirection());
+    let saved = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+    assert_eq!(saved.ignored_databases, ["sql/old & <dusty>"]);
+    // The card stays, so that the decision can be taken back.
+    let html = page(Arc::clone(&state)).await;
+    assert!(html.contains("id=\"section-unsaved-databases\""));
+
+    let refused = save_ignored_databases_handler(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Query(UiParams::default()),
+        "shown=sql%2Fshop".to_string(),
+    )
+    .await;
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn an_old_watcher_report_is_not_shown_as_ok() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let data_dir = state.config_snapshot().data_dir;
+    std::fs::create_dir_all(&data_dir).unwrap();
+    for (days_ago, badge) in [(0, "OK"), (4, "Old report")] {
+        let report = serde_json::json!({
+            "checked_at_utc": Utc::now() - chrono::Duration::days(days_ago),
+            "healthy": true,
+        });
+        std::fs::write(data_dir.join("watcher_status.json"), report.to_string()).unwrap();
+        let page = reqwest::get(format!("{base}/?lang=en"))
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let details = page.split("id=\"watcher-details\"").nth(1).unwrap();
+        let shown = details.split("class=\"badge").nth(1).unwrap();
+        assert!(shown.split("</span>").next().unwrap().contains(badge));
+    }
+    handle.abort();
+}
+
 fn stored_backup_manifest() -> db2worm_core::BackupManifest {
     let now = Utc::now();
     db2worm_core::BackupManifest {

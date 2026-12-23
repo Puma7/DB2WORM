@@ -62,6 +62,10 @@ pub trait StandbyTargetExecutor: Send + Sync {
     async fn release_postgres_hotspare(&self, _db_name: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Drops the leftover of an interrupted check. A database that DB2WORM did not create stays.
+    async fn drop_postgres_check_database(&self, _db_name: &str) -> Result<(), String> {
+        Ok(())
+    }
     async fn restore_and_verify_postgres(
         &self,
         target_db: &str,
@@ -353,6 +357,62 @@ fn save_standby_state_logged(state_store: &StandbyStateStore, data_dir: &Path) {
     }
 }
 
+/// Counts a failed rebuild from the backup `full_id` and adds the time of the next attempt to `err`.
+fn record_seed_failure(cur_state: &mut StandbyDbState, full_id: &str, err: &str) -> String {
+    let earlier = cur_state
+        .seed_failure
+        .take()
+        .filter(|f| f.full_guid.eq_ignore_ascii_case(full_id))
+        .map_or(0, |f| f.count);
+    let failed_at = Utc::now();
+    let failure = SeedFailure {
+        full_guid: full_id.to_string(),
+        count: earlier.saturating_add(1),
+        last_failed_utc: failed_at,
+    };
+    let next = seed_retry_not_before(Some(&failure), full_id);
+    cur_state.seed_failure = Some(failure);
+    next.map_or_else(
+        || err.to_string(),
+        |next| {
+            format!(
+                "{err} (next automatic attempt in {} minutes, or press Sync Now)",
+                (next - failed_at).num_minutes()
+            )
+        },
+    )
+}
+
+/// Last step before a rebuild overwrites the target database.
+///
+/// The download can take hours, so this looks at the target again: someone may have brought it
+/// online meanwhile. Then it forgets the old cursor. An interrupted RESTORE leaves the database in
+/// RESTORING, and with the old cursor it would count as up to date.
+pub(super) async fn begin_mssql_reseed(
+    executor: &dyn StandbyTargetExecutor,
+    target_db: &str,
+    planned_for: &TargetDbState,
+    cur_state: &mut StandbyDbState,
+    state_store: &mut StandbyStateStore,
+    data_dir: &Path,
+) -> Result<(), String> {
+    let now = executor.query_mssql_db_state(target_db).await?;
+    if now != *planned_for {
+        return Err(format!(
+            "Target database '{target_db}' changed from {planned_for:?} to {now:?} during the download; refusing to overwrite it. Next step: if it is in use now, press Emergency Failover for this task. Otherwise the next sync looks at it again."
+        ));
+    }
+    let mut cleared = cur_state.clone();
+    cleared.clear_cursor();
+    cleared.requires_absent_target = false;
+    state_store.upsert(cleared.clone());
+    state_store.save(data_dir).map_err(|err| {
+        format!("Could not save the standby state, so '{target_db}' was not touched: {err}")
+    })?;
+    *cur_state = cleared;
+    Ok(())
+}
+
 /// Executes Spur 1 (incremental Warm-Standby sync from WORM storage without requiring Server A's SQLite)
 /// and Spur 2 (isolated `*_DB2WORM_Check` restore + `DBCC CHECKDB DATA_PURITY` / `pg_restore` with
 /// guaranteed drop cleanup and real `RestoreTestRecord` recording).
@@ -499,26 +559,35 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
     if let Some(p) = progress {
         p.set_phase("reconstructing", Some(task.source_worm_subdir.clone()));
     }
-    let report = match if let Some(p) = progress {
-        tokio::select! {
-            biased;
-            () = p.wait_cancelled_while_unprotected() => {
-                summary.cancelled = true;
-                summary.alert_decision = "cancelled".to_string();
-                return summary;
+    let scan = async {
+        if let Some(p) = progress {
+            tokio::select! {
+                biased;
+                () = p.wait_cancelled_while_unprotected() => None,
+                res = db2worm_restore::reconstruct_all_timelines_with_diagnostics(
+                    backend,
+                    &task.source_worm_subdir,
+                ) => Some(res),
             }
-            res = db2worm_restore::reconstruct_all_timelines_with_diagnostics(
-                backend,
-                &task.source_worm_subdir,
-            ) => res,
+        } else {
+            Some(
+                db2worm_restore::reconstruct_all_timelines_with_diagnostics(
+                    backend,
+                    &task.source_worm_subdir,
+                )
+                .await,
+            )
         }
-    } else {
-        db2worm_restore::reconstruct_all_timelines_with_diagnostics(
-            backend,
-            &task.source_worm_subdir,
-        )
+    };
+    let Some(scanned) = unless_failover_waits_elsewhere(data_dir, &task.id, None, scan)
         .await
-    } {
+        .flatten()
+    else {
+        summary.cancelled = true;
+        summary.alert_decision = "cancelled".to_string();
+        return summary;
+    };
+    let report = match scanned {
         Ok(r) => r,
         Err(err) => {
             summary.failed_dbs.push((
@@ -553,7 +622,9 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
         .into_iter()
         .filter(|t| {
             t.engine == target_conn.engine
-                && (wildcard
+                // `*` leaves the standby server its own `master` and `msdb`.
+                && ((wildcard
+                    && !db2worm_core::is_system_database(t.engine, &t.database_name))
                     || db2worm_core::db_names_match(
                         target_conn.engine,
                         &t.database_name,
@@ -622,6 +693,11 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
             }
             p.set_current_db(Some(timeline.database_name.clone()), db_idx, total_dbs);
         }
+        if is_waiting_elsewhere(data_dir, &task.id, Some(&target_db)) {
+            summary.cancelled = true;
+            summary.alert_decision = "cancelled".to_string();
+            continue;
+        }
         let source_db = timeline.database_name.clone();
         let source_key = timeline
             .source_id
@@ -674,6 +750,20 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
             fenced.promoted_at_utc = Some(promoted_ts);
             prev_state = Some(fenced);
         }
+        if state_store.take_absent_target_mark(target_conn.engine, &task.id, &target_db) {
+            let mut marked = prev_state.unwrap_or_else(|| {
+                StandbyDbState::empty(
+                    &task.id,
+                    &source_key,
+                    &source_db,
+                    &target_db,
+                    target_conn.engine,
+                )
+            });
+            marked.requires_absent_target = true;
+            state_store.upsert(marked.clone());
+            prev_state = Some(marked);
+        }
         // An emergency restore into the same database runs in its own lane.
         let target_lock = {
             let target = target_conn.to_database_target(&target_db, &Default::default());
@@ -682,14 +772,24 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
                 &crate::producers::build_source_id(&target, &target_db),
             )
         };
-        let _target_guard = tokio::select! {
+        let target_guard = tokio::select! {
             biased;
             () = crate::executor::wait_for_operator_cancel(progress) => {
                 summary.cancelled = true;
                 summary.alert_decision = "cancelled".to_string();
                 break;
             }
-            guard = target_lock.lock_owned() => guard,
+            guard = unless_failover_waits_elsewhere(
+                data_dir,
+                &task.id,
+                Some(&target_db),
+                target_lock.lock_owned(),
+            ) => guard,
+        };
+        let Some(_target_guard) = target_guard else {
+            summary.cancelled = true;
+            summary.alert_decision = "cancelled".to_string();
+            continue;
         };
         // When target SQL Server uses a shared `sql_server_staging_dir`, stage extracted files inside
         // `<data_dir>/staging/_standby_*` so the remote mount exposes them to SQL Server (#114).
@@ -788,7 +888,11 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
             summary.cancelled = true;
             summary.alert_decision = "cancelled".to_string();
             summary.results.push(db_result);
-            break;
+            if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
+                break;
+            }
+            // Only this database made way for a failover.
+            continue;
         }
         if let Some(ref err) = db_result.error {
             summary.failed_dbs.push((source_db.clone(), err.clone()));
@@ -934,6 +1038,17 @@ async fn execute_single_mssql_standby_db_with_progress(
             DatabaseEngine::MsSql,
         )
     });
+    let mut prev_state = prev_state;
+    if !db2worm_core::db_names_match(DatabaseEngine::MsSql, &cur_state.target_database, target_db) {
+        // The cursor describes the old target, not a database that already has the new name.
+        for state in [Some(&mut cur_state), prev_state.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            state.clear_cursor();
+            state.seed_failure = None;
+        }
+    }
     cur_state.target_database = target_db.to_string();
 
     let plan = match build_mssql_plan_from_manifests(manifests, None) {
@@ -1131,7 +1246,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                 covered_until_utc: plan.covered_until_utc,
             };
             let sync_dir = work_dir.join("sync");
-            let extracted = stage_and_decrypt_chain_with_hooks(
+            let staging = stage_and_decrypt_chain_with_hooks(
                 backend,
                 &task.source_worm_subdir,
                 manifests,
@@ -1141,14 +1256,17 @@ async fn execute_single_mssql_standby_db_with_progress(
                 archive_password,
                 &sync_dir,
                 &stage_hooks,
-            )
-            .await
-            .map_err(|e| match e {
-                RestoreError::Cancelled => PreCommitError::Cancelled,
-                other => PreCommitError::Failed(format!(
-                    "Failed staging incremental chain for '{source_db}': {other}"
-                )),
-            });
+            );
+            let extracted =
+                unless_failover_waits_elsewhere(data_dir, &task.id, Some(target_db), staging)
+                    .await
+                    .unwrap_or(Err(RestoreError::Cancelled))
+                    .map_err(|e| match e {
+                        RestoreError::Cancelled => PreCommitError::Cancelled,
+                        other => PreCommitError::Failed(format!(
+                            "Failed staging incremental chain for '{source_db}': {other}"
+                        )),
+                    });
             if let Some(p) = progress {
                 p.clear_transfer_progress();
             }
@@ -1345,7 +1463,7 @@ async fn execute_single_mssql_standby_db_with_progress(
             } else {
                 seed_attempted = true;
                 let sync_dir = work_dir.join("sync");
-                let extracted = stage_and_decrypt_chain_with_hooks(
+                let staging = stage_and_decrypt_chain_with_hooks(
                     backend,
                     &task.source_worm_subdir,
                     manifests,
@@ -1355,14 +1473,17 @@ async fn execute_single_mssql_standby_db_with_progress(
                     archive_password,
                     &sync_dir,
                     &stage_hooks,
-                )
-                .await
-                .map_err(|e| match e {
-                    RestoreError::Cancelled => PreCommitError::Cancelled,
-                    other => PreCommitError::Failed(format!(
-                        "Failed staging FULL chain for '{source_db}': {other}"
-                    )),
-                });
+                );
+                let extracted =
+                    unless_failover_waits_elsewhere(data_dir, &task.id, Some(target_db), staging)
+                        .await
+                        .unwrap_or(Err(RestoreError::Cancelled))
+                        .map_err(|e| match e {
+                            RestoreError::Cancelled => PreCommitError::Cancelled,
+                            other => PreCommitError::Failed(format!(
+                                "Failed staging FULL chain for '{source_db}': {other}"
+                            )),
+                        });
                 if let Some(p) = progress {
                     p.clear_transfer_progress();
                 }
@@ -1436,13 +1557,27 @@ async fn execute_single_mssql_standby_db_with_progress(
                                             ) {
                                                 Err(PreCommitError::Cancelled)
                                             } else {
-                                                let mut step_err: Option<String> = None;
-                                                if matches!(
-                                                    db_state,
-                                                    TargetDbState::Online | TargetDbState::Standby
-                                                ) && let Err(e) = executor
-                                                    .disconnect_mssql_sessions(target_db)
-                                                    .await
+                                                let may_replace = task.overwrite_existing
+                                                    && !cur_state.requires_absent_target;
+                                                let mut step_err = begin_mssql_reseed(
+                                                    executor,
+                                                    target_db,
+                                                    &db_state,
+                                                    &mut cur_state,
+                                                    state_store,
+                                                    data_dir,
+                                                )
+                                                .await
+                                                .err();
+                                                if step_err.is_none()
+                                                    && matches!(
+                                                        db_state,
+                                                        TargetDbState::Online
+                                                            | TargetDbState::Standby
+                                                    )
+                                                    && let Err(e) = executor
+                                                        .disconnect_mssql_sessions(target_db)
+                                                        .await
                                                 {
                                                     step_err = Some(e);
                                                 }
@@ -1474,7 +1609,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                                                                 *kind,
                                                                 &server_path,
                                                                 &recovery,
-                                                                is_first && task.overwrite_existing,
+                                                                is_first && may_replace,
                                                                 use_checksum,
                                                                 if is_first {
                                                                     logical_files.as_slice()
@@ -1568,25 +1703,7 @@ async fn execute_single_mssql_standby_db_with_progress(
         }
         Err(PreCommitError::Failed(mut err)) => {
             if seed_attempted {
-                let full_guid = full_step.backup_set_guid.clone();
-                let earlier = cur_state
-                    .seed_failure
-                    .take()
-                    .filter(|f| f.full_guid.eq_ignore_ascii_case(&full_guid))
-                    .map_or(0, |f| f.count);
-                let failed_at = Utc::now();
-                let failure = SeedFailure {
-                    full_guid,
-                    count: earlier.saturating_add(1),
-                    last_failed_utc: failed_at,
-                };
-                if let Some(next) = seed_retry_not_before(Some(&failure), &failure.full_guid) {
-                    err = format!(
-                        "{err} (next automatic attempt in {} minutes, or press Sync Now)",
-                        (next - failed_at).num_minutes()
-                    );
-                }
-                cur_state.seed_failure = Some(failure);
+                err = record_seed_failure(&mut cur_state, &full_step.backup_set_guid, &err);
             }
             cur_state.last_sync_utc = Some(now_utc);
             cur_state.last_error = Some(err.clone());
@@ -1659,7 +1776,8 @@ async fn execute_single_mssql_standby_db_with_progress(
         let check_started = Instant::now();
         let check_db =
             build_safe_verification_db_name(target_db, DatabaseEngine::MsSql, "_DB2WORM_Check");
-        let check_res: Result<(CheckDbReport, usize), PreCommitError> = async {
+        let check_db_touched = AtomicBool::new(false);
+        let check = async {
             let files = if let Some(reused) = reusable_full_chain {
                 reused
             } else {
@@ -1753,6 +1871,8 @@ async fn execute_single_mssql_standby_db_with_progress(
                 return Err(PreCommitError::Cancelled);
             }
 
+            check_db_touched.store(true, Ordering::Relaxed);
+
             // Clean any leftover check DB from a prior hard crash before restoring (propagating errors, #114).
             if executor
                 .query_mssql_db_state(&check_db)
@@ -1815,15 +1935,25 @@ async fn execute_single_mssql_standby_db_with_progress(
             inner
                 .map(|report| (report, files.len()))
                 .map_err(PreCommitError::Failed)
-        }
-        .await;
+        };
+        // A failover does not wait for the check. A later run repeats it.
+        let check_res: Result<(CheckDbReport, usize), PreCommitError> =
+            match unless_failover_waits(data_dir, Duration::ZERO, check).await {
+                Some(res) => res,
+                None => {
+                    if check_db_touched.load(Ordering::Relaxed) {
+                        drop_interrupted_check(executor, DatabaseEngine::MsSql, &check_db).await;
+                    }
+                    Err(PreCommitError::Cancelled)
+                }
+            };
 
         let duration_secs = check_started.elapsed().as_secs();
         let attempted_at = Utc::now();
 
         match check_res {
             Err(PreCommitError::Cancelled) => {
-                // Operator cancelled Spur 2 before CHECKDB DB restore started:
+                // Operator cancelled Spur 2 before CHECKDB DB restore started, or a failover cut it off:
                 // preserve Spur 1 state cleanly without recording a fake CHECKDB failure.
                 if sync_action == "up_to_date" {
                     state_store.upsert(cur_state);
@@ -2047,7 +2177,7 @@ async fn execute_single_postgres_standby_db_with_progress(
 
     if let Some(promoted_at) = cur_state.promoted_at_utc {
         let msg = format!(
-            "Standby database '{target_db}' was promoted at {} (failover fence active); refusing automatic overwrite.",
+            "Standby database '{target_db}' was promoted at {} (failover fence active); refusing automatic overwrite. {MIRROR_AGAIN_HINT}",
             promoted_at.to_rfc3339()
         );
         cur_state.last_sync_utc = Some(now_utc);
@@ -2118,8 +2248,8 @@ async fn execute_single_postgres_standby_db_with_progress(
     if target_changed {
         // Invalidate inherited restore cursor/CHECKDB fields before any failure path can persist
         // `cur_state` with the new `target_database`, so retries never falsely report `up_to_date` (#65).
-        cur_state.applied_backup_id = None;
-        cur_state.covered_until_utc = None;
+        cur_state.clear_cursor();
+        cur_state.seed_failure = None;
         cur_state.verified_full_guid = None;
         cur_state.last_checkdb_utc = None;
         cur_state.last_checkdb_passed = None;
@@ -2127,12 +2257,30 @@ async fn execute_single_postgres_standby_db_with_progress(
         cur_state.last_attempted_checkdb_full_guid = None;
         cur_state.last_attempted_checkdb_utc = None;
     }
-    let up_to_date = !target_changed
+    let hotspare = executor.query_postgres_hotspare(target_db).await;
+    let unmarked_mirror = !target_changed
+        && prev_state
+            .as_ref()
+            .is_some_and(|p| p.applied_backup_id.is_some() && !p.pg_write_protected);
+    // The state file only knows the last restore, so ask the server whether the mirror still exists.
+    // Writes to the mirror matter only once a new dump would replace it.
+    let is_mirror_there = match &hotspare {
+        Ok(PgHotspareStatus::Managed { .. }) => true,
+        Ok(PgHotspareStatus::Foreign) => unmarked_mirror,
+        Ok(PgHotspareStatus::NotFound) | Err(_) => false,
+    };
+    let up_to_date = is_mirror_there
+        && !target_changed
+        && !cur_state.requires_absent_target
         && prev_state
             .as_ref()
             .is_some_and(|p| p.applied_backup_id.as_deref() == Some(latest_id.as_str()));
+    if matches!(hotspare, Ok(PgHotspareStatus::NotFound)) {
+        cur_state.clear_cursor();
+    }
     if !target_changed
         && !up_to_date
+        && is_mirror_there
         && let Some(prev_ts) = prev_state.as_ref().and_then(|p| p.covered_until_utc)
         && manifest.created_at_utc < prev_ts
     {
@@ -2187,11 +2335,12 @@ async fn execute_single_postgres_standby_db_with_progress(
     }
 
     if !up_to_date {
-        let unmarked_mirror = !target_changed
-            && prev_state
-                .as_ref()
-                .is_some_and(|p| p.applied_backup_id.is_some() && !p.pg_write_protected);
-        let refusal = match executor.query_postgres_hotspare(target_db).await {
+        let refusal = match hotspare {
+            Ok(PgHotspareStatus::Foreign | PgHotspareStatus::Managed { .. })
+                if cur_state.requires_absent_target =>
+            {
+                Some(("refused_promoted", ABSENT_TARGET_REASON.to_string()))
+            }
             Ok(PgHotspareStatus::NotFound | PgHotspareStatus::Managed { written: false }) => None,
             // Mirrors created before the write mark existed.
             Ok(PgHotspareStatus::Foreign) if unmarked_mirror => None,
@@ -2232,7 +2381,29 @@ async fn execute_single_postgres_standby_db_with_progress(
         }
     }
 
-    let dump_stage_res = stage_and_decrypt_postgres_dump_with_hooks(
+    if !up_to_date
+        && !force_verify
+        && let Some(last_error) = cur_state.last_error.clone()
+        && seed_retry_not_before(cur_state.seed_failure.as_ref(), &latest_id)
+            .is_some_and(|t| now_utc < t)
+    {
+        cur_state.last_sync_utc = Some(now_utc);
+        state_store.upsert(cur_state);
+        save_standby_state_logged(state_store, data_dir);
+        return StandbyDbRunResult {
+            source_database: source_db.to_string(),
+            target_database: target_db.to_string(),
+            sync_action: "waiting_to_retry".to_string(),
+            applied_steps: 0,
+            covered_until_utc: None,
+            checkdb_ran: false,
+            checkdb_passed: None,
+            checkdb_summary: None,
+            error: Some(last_error),
+        };
+    }
+
+    let staging = stage_and_decrypt_postgres_dump_with_hooks(
         backend,
         &task.source_worm_subdir,
         manifest,
@@ -2241,8 +2412,14 @@ async fn execute_single_postgres_standby_db_with_progress(
         archive_password,
         work_dir,
         &stage_hooks,
-    )
-    .await;
+    );
+    let dump_stage_res = if up_to_date {
+        // Only the check needs this download.
+        unless_failover_waits(data_dir, Duration::ZERO, staging).await
+    } else {
+        unless_failover_waits_elsewhere(data_dir, &task.id, Some(target_db), staging).await
+    }
+    .unwrap_or(Err(RestoreError::Cancelled));
     if let Some(p) = progress {
         p.clear_transfer_progress();
     }
@@ -2250,7 +2427,18 @@ async fn execute_single_postgres_standby_db_with_progress(
         Ok((dump, _)) => dump,
         Err(RestoreError::Cancelled) => return make_cancelled(),
         Err(err) => {
-            let msg = format!("Failed staging PostgreSQL dump for '{source_db}': {err}");
+            let mut msg = format!("Failed staging PostgreSQL dump for '{source_db}': {err}");
+            if up_to_date {
+                // Without a recorded attempt every poll would download the dump again.
+                let attempted_at = Utc::now();
+                cur_state.last_attempted_checkdb_full_guid = Some(latest_id);
+                cur_state.last_attempted_checkdb_utc = Some(attempted_at);
+                cur_state.last_checkdb_utc = Some(attempted_at);
+                cur_state.last_checkdb_passed = Some(false);
+                cur_state.last_checkdb_summary = Some(msg.clone());
+            } else {
+                msg = record_seed_failure(&mut cur_state, &latest_id, &msg);
+            }
             cur_state.last_sync_utc = Some(now_utc);
             cur_state.last_error = Some(msg.clone());
             state_store.upsert(cur_state);
@@ -2261,9 +2449,11 @@ async fn execute_single_postgres_standby_db_with_progress(
                 sync_action: "error".to_string(),
                 applied_steps: 0,
                 covered_until_utc: None,
-                checkdb_ran: false,
-                checkdb_passed: None,
-                checkdb_summary: None,
+                // A failed check needs its own incident: the next poll skips the check and would
+                // otherwise report that everything is fine again.
+                checkdb_ran: up_to_date,
+                checkdb_passed: up_to_date.then_some(false),
+                checkdb_summary: up_to_date.then(|| msg.clone()),
                 error: Some(msg),
             };
         }
@@ -2288,13 +2478,14 @@ async fn execute_single_postgres_standby_db_with_progress(
             .restore_and_verify_postgres(
                 target_db,
                 Path::new(&dump_path),
-                task.overwrite_existing,
+                task.overwrite_existing && !cur_state.requires_absent_target,
                 PgRestorePurpose::Hotspare,
             )
             .await
         {
             Err(err) => {
                 let duration_secs = sync_started.elapsed().as_secs();
+                let err = record_seed_failure(&mut cur_state, &latest_id, &err);
                 cur_state.last_sync_utc = Some(now_utc);
                 cur_state.last_error = Some(err.clone());
                 if need_verify {
@@ -2333,6 +2524,8 @@ async fn execute_single_postgres_standby_db_with_progress(
                 let duration_secs = sync_started.elapsed().as_secs();
                 applied_steps = 1;
                 cur_state.pg_write_protected = true;
+                cur_state.requires_absent_target = false;
+                cur_state.seed_failure = None;
                 cur_state.applied_backup_id = Some(latest_id.clone());
                 cur_state.covered_until_utc = Some(manifest.created_at_utc);
                 // Live pg_restore + relation verification already validated this dump; avoid redundant double-restore (#113)!
@@ -2387,16 +2580,21 @@ async fn execute_single_postgres_standby_db_with_progress(
             save_standby_state_logged(state_store, data_dir);
             return make_cancelled();
         }
-        checkdb_ran = true;
         let started = Instant::now();
-        let res = executor
-            .restore_and_verify_postgres(
-                &check_db,
-                Path::new(&dump_path),
-                true,
-                PgRestorePurpose::Test,
-            )
-            .await;
+        let check = executor.restore_and_verify_postgres(
+            &check_db,
+            Path::new(&dump_path),
+            true,
+            PgRestorePurpose::Test,
+        );
+        let Some(res) = unless_failover_waits(data_dir, Duration::ZERO, check).await else {
+            // A failover does not wait for the check. A later run repeats it.
+            drop_interrupted_check(executor, DatabaseEngine::PostgreSql, &check_db).await;
+            state_store.upsert(cur_state);
+            save_standby_state_logged(state_store, data_dir);
+            return make_cancelled();
+        };
+        checkdb_ran = true;
         let duration_secs = started.elapsed().as_secs();
         let attempted_at = Utc::now();
         cur_state.last_attempted_checkdb_full_guid = Some(latest_id.clone());

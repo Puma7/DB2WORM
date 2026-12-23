@@ -748,6 +748,7 @@ where
             alerts: &AlertState::load(&cfg.data_dir.join("daemon_alert_state.json"))
                 .unwrap_or_default(),
             standby: &sb_state,
+            known_databases: &crate::coverage::KnownDatabases::load(&cfg.data_dir),
             last_restore_test: last_restore_test.as_ref(),
             watcher: watcher_status.as_ref(),
             pending_uploads,
@@ -1411,6 +1412,7 @@ mod tests {
                 pg_write_protected: false,
                 newer_backup_expected_by_utc: None,
                 seed_failure: None,
+                requires_absent_target: false,
             },
         );
         sb.save(&data_dir).unwrap();
@@ -1570,6 +1572,7 @@ mod tests {
             pg_write_protected: false,
             newer_backup_expected_by_utc: None,
             seed_failure: None,
+            requires_absent_target: false,
         });
         sb.save(&test_mode_cfg.data_dir).unwrap();
         let sb_rep =

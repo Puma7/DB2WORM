@@ -58,6 +58,10 @@ pub struct StandbyDbState {
     /// Spaces out rebuilds that keep failing, because each one downloads the whole FULL again.
     #[serde(default)]
     pub seed_failure: Option<SeedFailure>,
+    /// Set by "Mirror again" after a failover: the target may still hold the production database, so
+    /// the mirror is only rebuilt once no database with that name exists.
+    #[serde(default)]
+    pub requires_absent_target: bool,
 }
 
 impl StandbyDbState {
@@ -95,7 +99,19 @@ impl StandbyDbState {
             pg_write_protected: false,
             newer_backup_expected_by_utc: None,
             seed_failure: None,
+            requires_absent_target: false,
         }
+    }
+
+    /// Forgets which backups the target contains, so that the next sync rebuilds it.
+    pub(super) fn clear_cursor(&mut self) {
+        self.applied_full_guid = None;
+        self.applied_recovery_fork_id = None;
+        self.applied_last_lsn = None;
+        self.applied_backup_id = None;
+        self.covered_until_utc = None;
+        self.applied_restore_mode = None;
+        self.applied_logical_files.clear();
     }
 
     /// Whether the last look at the storage found no newer backup although one was due.
@@ -313,6 +329,64 @@ impl StandbyStateStore {
             store.save(data_dir)?;
         }
         Ok(())
+    }
+
+    /// Lifts the failover fence of `target_database`, or of all promoted databases of the task.
+    ///
+    /// The forgotten mirror is rebuilt from scratch, but never over an existing database. Returns the
+    /// released databases. Needs [`super::STANDBY_LOCK`].
+    pub(crate) fn mirror_again(
+        data_dir: &Path,
+        task_id: &str,
+        target_database: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        let mut store = Self::load_checked(data_dir)?;
+        let prefix = format!("{}::", task_id.trim().to_ascii_lowercase());
+        let mut released = BTreeSet::new();
+        for (key, entry) in &mut store.entries {
+            if !key.starts_with(&prefix)
+                || entry.promoted_at_utc.is_none()
+                || target_database.is_some_and(|db| {
+                    !db2worm_core::db_names_match(entry.engine, &entry.target_database, db)
+                })
+            {
+                continue;
+            }
+            released.insert(entry.target_database.clone());
+            let mut fresh = StandbyDbState::empty(
+                &entry.task_id,
+                &entry.source_key,
+                &entry.source_database,
+                &entry.target_database,
+                entry.engine,
+            );
+            fresh.requires_absent_target = true;
+            *entry = fresh;
+        }
+        if !released.is_empty() {
+            store.save(data_dir)?;
+        }
+        Ok(released.into_iter().collect())
+    }
+
+    /// Moves the [`StandbyDbState::requires_absent_target`] mark away from entries that a promotion
+    /// without an earlier sync stored under the target name. Returns whether there was one.
+    pub(super) fn take_absent_target_mark(
+        &mut self,
+        engine: DatabaseEngine,
+        task_id: &str,
+        target_database: &str,
+    ) -> bool {
+        let prefix = format!("{}::", task_id.trim().to_ascii_lowercase());
+        let mut found = false;
+        self.entries.retain(|key, e| {
+            let is_marked = key.starts_with(&prefix)
+                && e.requires_absent_target
+                && db2worm_core::db_names_match(engine, &e.target_database, target_database);
+            found |= is_marked;
+            !is_marked
+        });
+        found
     }
 
     /// Mirrors of `task` whose main server stopped delivering backups.

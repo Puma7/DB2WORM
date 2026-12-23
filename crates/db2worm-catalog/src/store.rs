@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
 use db2worm_core::{
@@ -6,10 +6,10 @@ use db2worm_core::{
     MANIFEST_FILE_SUFFIX, OperationId, PgPitrMetadata, WormProtectionLevel,
     is_internal_storage_dir,
 };
-use db2worm_db_mssql::{BackupHeaderInfo, resolve_best_reachable_chain};
+use db2worm_db_mssql::{BackupHeaderInfo, BestReachablePlan, resolve_best_reachable_chain};
 use db2worm_db_postgres::{
     DEFAULT_PG_WAL_SEGSIZE_BYTES, PgBaseBackupInfo, PgWalSegmentInfo, parse_wal_filename,
-    resolve_pg_best_reachable_chain_with_segsize,
+    pg_system_identifiers_compatible, resolve_pg_best_reachable_chain_with_segsize,
 };
 use db2worm_storage::{StorageBackend, join_rel, normalize_rel_path};
 use rusqlite::{Connection, params};
@@ -157,6 +157,16 @@ pub struct BackupWindowAggregate {
     pub total_archive_bytes: u64,
 }
 
+/// Why the newest backups of a database cannot be restored although they are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainBreak {
+    /// A LOG (or WAL segment) between the last recoverable point and the newest one is missing.
+    LogGap,
+    /// The newest DIFF builds on a FULL that DB2WORM does not have.
+    DiffWithoutBase,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DatabaseSummary {
     pub database_name: String,
@@ -182,6 +192,9 @@ pub struct DatabaseSummary {
     /// `pg_basebackup` + WAL PITR (not superseded by a newer logical `pg_dump`).
     #[serde(default)]
     pub pg_physical_pitr: bool,
+    /// Set while the newest stored backups are useless because something before them is missing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chain_break: Option<ChainBreak>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +254,39 @@ impl CatalogStore {
         };
         store.configure_and_migrate()?;
         Ok(store)
+    }
+
+    /// Like [`Self::open`], but moves an unreadable database file aside and starts with an empty
+    /// one. Returns where the damaged file went. Every other error still fails.
+    pub fn open_or_replace_damaged(path: &Path) -> Result<(Self, Option<PathBuf>), CatalogError> {
+        match Self::open(path) {
+            Ok(store) => return Ok((store, None)),
+            Err(CatalogError::Sqlite(rusqlite::Error::SqliteFailure(err, _)))
+                if matches!(
+                    err.code,
+                    rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase
+                ) => {}
+            Err(err) => return Err(err),
+        }
+        let suffix = format!(".damaged-{}", Utc::now().format("%Y%m%dT%H%M%S%3fZ"));
+        let with_suffix = |suffix: &str| {
+            let mut name = path.as_os_str().to_owned();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        // SQLite would replay a left-over journal into the new file.
+        for part in ["-wal", "-shm", ""] {
+            let from = with_suffix(part);
+            if let Err(source) = std::fs::rename(&from, with_suffix(&format!("{suffix}{part}")))
+                && source.kind() != std::io::ErrorKind::NotFound
+            {
+                return Err(CatalogError::Core(db2worm_core::CoreError::Io {
+                    path: from.display().to_string(),
+                    source,
+                }));
+            }
+        }
+        Ok((Self::open(path)?, Some(with_suffix(&suffix))))
     }
 
     pub fn open_in_memory() -> Result<Self, CatalogError> {
@@ -1123,9 +1169,10 @@ impl CatalogStore {
         source_id: Option<&str>,
         kind: BackupKind,
     ) -> Result<Option<String>, CatalogError> {
+        // A DIFF bridges a gap in the LOG chain, so it is an anchor for `Log` as well.
         let kind_filter = match kind {
             BackupKind::Diff => "backup_kind = 'FULL'",
-            BackupKind::Log => "backup_kind IN ('FULL', 'LOG')",
+            BackupKind::Log => "backup_kind IN ('FULL', 'DIFF', 'LOG')",
             BackupKind::Full => return Ok(None),
         };
         let exact_sql = format!(
@@ -1138,6 +1185,9 @@ impl CatalogStore {
         let wanted_source = source_id.map(str::trim).filter(|s| !s.is_empty());
         let mut stmt = self.conn.prepare(&exact_sql)?;
         let rows = stmt.query_map(params![database_name], |r| r.get::<_, String>(0))?;
+        // Newer DIFFs whose FULL has not come up yet: (own GUID, GUID of the FULL).
+        let mut diffs: Vec<(String, String)> = Vec::new();
+        let mut newest_other: Option<String> = None;
         for json_res in rows {
             let json = json_res?;
             let Ok(m) = serde_json::from_str::<BackupManifest>(&json) else {
@@ -1162,10 +1212,35 @@ impl CatalogStore {
                 .map(|l| l.backup_set_guid.trim())
                 .filter(|g| !g.is_empty())
             {
-                return Ok(Some(guid.to_string()));
+                if m.backup_kind == BackupKind::Diff {
+                    // Useless without its FULL, so it only counts once that one is found.
+                    if let Some(base) = m
+                        .mssql_lsn
+                        .as_ref()
+                        .and_then(|l| l.differential_base_guid.as_deref())
+                    {
+                        diffs.push((guid.to_string(), base.trim().to_string()));
+                    }
+                    continue;
+                }
+                if diffs.is_empty() {
+                    return Ok(Some(guid.to_string()));
+                }
+                if m.backup_kind == BackupKind::Full {
+                    let bridging = diffs
+                        .iter()
+                        .find(|(_, base)| base.eq_ignore_ascii_case(guid))
+                        .map(|(own, _)| own.clone());
+                    return Ok(Some(
+                        bridging
+                            .or(newest_other)
+                            .unwrap_or_else(|| guid.to_string()),
+                    ));
+                }
+                newest_other.get_or_insert_with(|| guid.to_string());
             }
         }
-        Ok(None)
+        Ok(newest_other)
     }
 
     /// Archive path of the newest active non-copy-only `FULL` of a database on `target_id`, i.e. the
@@ -1211,15 +1286,45 @@ impl CatalogStore {
         &self,
         target_id: Option<&str>,
     ) -> Result<Vec<DatabaseSummary>, CatalogError> {
+        self.summarize(target_id, None)
+    }
+
+    /// Whether the newest backups of one SQL Server database can be restored. Cheap enough to ask
+    /// after every backup, because it reads this database only.
+    pub fn mssql_chain_break(
+        &self,
+        database_name: &str,
+        source_id: &str,
+        target_id: &str,
+    ) -> Result<Option<ChainBreak>, CatalogError> {
+        let wanted = db2worm_core::source_id_key(DatabaseEngine::MsSql, source_id);
+        Ok(self
+            .summarize(Some(target_id), Some(database_name))?
+            .into_iter()
+            .find(|s| {
+                s.engine == DatabaseEngine::MsSql
+                    && s.source_id.as_deref().is_some_and(|known| {
+                        db2worm_core::source_id_key(DatabaseEngine::MsSql, known) == wanted
+                    })
+            })
+            .and_then(|s| s.chain_break))
+    }
+
+    fn summarize(
+        &self,
+        target_id: Option<&str>,
+        database_name: Option<&str>,
+    ) -> Result<Vec<DatabaseSummary>, CatalogError> {
         let target_id = target_id.map(str::trim).filter(|s| !s.is_empty());
         let mut stmt = self.conn.prepare(
             "SELECT verified_worm_level, manifest_json
              FROM backups
              WHERE lifecycle_state = 'active'
                AND (?1 IS NULL OR LOWER(target_id) = LOWER(?1))
+               AND (?2 IS NULL OR LOWER(database_name) = LOWER(?2))
              ORDER BY created_at_epoch DESC",
         )?;
-        let rows = stmt.query_map(params![target_id], |row| {
+        let rows = stmt.query_map(params![target_id, database_name], |row| {
             let worm_str: String = row.get(0)?;
             let manifest_str: String = row.get(1)?;
             let worm: WormProtectionLevel = serde_json::from_str(&worm_str).map_err(|e| {
@@ -1269,6 +1374,7 @@ impl CatalogStore {
                             worm_level: verified_worm_level,
                             worm_lock_until_utc: None,
                             pg_physical_pitr: false,
+                            chain_break: None,
                         },
                         Vec::new(),
                     )
@@ -1350,6 +1456,7 @@ impl CatalogStore {
             }
             summary.worm_lock_until_utc = honest.worm_lock_until_utc;
             summary.pg_physical_pitr = honest.pg_physical_pitr;
+            summary.chain_break = honest.chain_break;
             summaries.push(summary);
         }
         Ok(summaries)
@@ -1888,15 +1995,64 @@ struct HonestChainSummary {
     chain_worm: Option<WormProtectionLevel>,
     worm_lock_until_utc: Option<DateTime<Utc>>,
     pg_physical_pitr: bool,
+    chain_break: Option<ChainBreak>,
+}
+
+struct PgPhysicalSummary {
+    covered_until_utc: DateTime<Utc>,
+    chain_worm: WormProtectionLevel,
+    worm_lock_until_utc: Option<DateTime<Utc>>,
+    chain_break: Option<ChainBreak>,
+    newest_wal_utc: Option<DateTime<Utc>>,
+}
+
+/// WAL segments may arrive late, for example right after a base backup. Only what stays unreachable
+/// this long is reported as a gap.
+const WAL_GAP_GRACE_MINUTES: i64 = 60;
+
+/// Finds out whether the newest SQL Server backups continue the best restorable chain.
+fn find_mssql_chain_break(
+    headers: &[BackupHeaderInfo],
+    best: &BestReachablePlan,
+) -> Option<ChainBreak> {
+    let last_step = best.plan.steps.last()?;
+    // Damaged LOGs count here: they are stored but cannot be restored.
+    if headers
+        .iter()
+        .filter(|h| h.backup_kind == BackupKind::Log)
+        .max_by_key(|h| h.backup_finish_utc)
+        .is_some_and(|log| {
+            log.backup_finish_utc > best.plan.covered_until_utc
+                && (!log
+                    .recovery_fork_id
+                    .eq_ignore_ascii_case(&last_step.recovery_fork_id)
+                    || log.last_lsn > last_step.last_lsn)
+        })
+    {
+        return Some(ChainBreak::LogGap);
+    }
+    let fulls = || {
+        headers
+            .iter()
+            .filter(|h| h.backup_kind == BackupKind::Full && !h.is_copy_only && !h.is_damaged)
+    };
+    let newest_diff = headers
+        .iter()
+        .filter(|h| h.backup_kind == BackupKind::Diff)
+        .max_by_key(|h| h.backup_finish_utc)?;
+    let base = newest_diff.differential_base_guid.as_deref()?;
+    (!fulls().any(|f| {
+        f.backup_set_guid.eq_ignore_ascii_case(base)
+            || f.backup_finish_utc > newest_diff.backup_finish_utc
+    }))
+    .then_some(ChainBreak::DiffWithoutBase)
 }
 
 /// Computes the best intact reachable PostgreSQL physical PITR
 /// `(covered_until_utc, weakest_worm, chain_lock_until)` via the shared
 /// `db2worm_db_postgres::resolve_pg_best_reachable_chain_with_segsize` Single Source of Truth so
 /// catalog summaries, WORM reconstruction, and `--latest-reachable` restores agree 100%.
-fn best_pg_physical_pitr_summary(
-    items: &[SummaryChainItem],
-) -> Option<(DateTime<Utc>, WormProtectionLevel, Option<DateTime<Utc>>)> {
+fn best_pg_physical_pitr_summary(items: &[SummaryChainItem]) -> Option<PgPhysicalSummary> {
     let mut bases: Vec<PgBaseBackupInfo> = Vec::new();
     let mut wals: Vec<PgWalSegmentInfo> = Vec::new();
     let mut worm_by_archive: std::collections::HashMap<&str, WormProtectionLevel> =
@@ -1977,11 +2133,41 @@ fn best_pg_physical_pitr_summary(
         let seg_lock = lock_by_archive.get(seg.path.as_str()).copied().flatten();
         chain_lock = combine_chain_worm_lock(chain_lock, seg_lock);
     }
-    Some((
-        best.plan.covered_until_utc,
+    let newest_wal_utc = wals.iter().map(|w| w.archived_at_utc).max();
+    let reached_utc = best.plan.archive_current_until_utc();
+    let base = &best.plan.base_backup;
+    let chain_end = best.plan.wal_segments.last().map_or_else(
+        || parse_wal_filename(&base.stop_wal).ok(),
+        |seg| parse_wal_filename(&seg.file_name).ok(),
+    );
+    let is_unreachable = |wal: &PgWalSegmentInfo| {
+        let coords = parse_wal_filename(&wal.file_name).ok();
+        let continues_chain = coords.is_some_and(|(timeline, _, _)| timeline == base.timeline_id)
+            && pg_system_identifiers_compatible(base.system_identifier, wal.system_identifier);
+        if continues_chain {
+            // Segments can arrive out of order, so their position decides and not their arrival.
+            // Older ones are left over from a cluster that was re-initialised.
+            coords > chain_end && wal.archived_at_utc > base.finished_at_utc
+        } else {
+            wal.archived_at_utc > reached_utc
+        }
+    };
+    let first_unreachable_utc = wals
+        .iter()
+        .filter(|wal| is_unreachable(wal))
+        .map(|wal| wal.archived_at_utc)
+        .min();
+    let has_gap = best.limitation.is_some()
+        && first_unreachable_utc.is_some_and(|archived| {
+            Utc::now() - archived > chrono::Duration::minutes(WAL_GAP_GRACE_MINUTES)
+        });
+    Some(PgPhysicalSummary {
+        covered_until_utc: best.plan.covered_until_utc,
         chain_worm,
-        gate_worm_lock_by_level(chain_worm, chain_lock),
-    ))
+        worm_lock_until_utc: gate_worm_lock_by_level(chain_worm, chain_lock),
+        chain_break: has_gap.then_some(ChainBreak::LogGap),
+        newest_wal_utc,
+    })
 }
 
 /// Computes an honest chain summary using real chain/FULL-anchor rules (#9, #29):
@@ -2008,6 +2194,15 @@ fn compute_honest_recoverable_until(
                     )
                 });
             let best_physical = best_pg_physical_pitr_summary(items);
+            // Old WAL of a database that has moved on to logical dumps is no gap.
+            let chain_break = best_physical.as_ref().and_then(|p| {
+                p.chain_break.filter(|_| {
+                    best_logical
+                        .is_none_or(|(dump, _, _)| p.newest_wal_utc.is_some_and(|wal| wal > dump))
+                })
+            });
+            let best_physical =
+                best_physical.map(|p| (p.covered_until_utc, p.chain_worm, p.worm_lock_until_utc));
             match (best_logical, best_physical) {
                 (Some((lt, lw, ll)), Some((pt, pw, pl))) => {
                     if pt >= lt {
@@ -2016,6 +2211,7 @@ fn compute_honest_recoverable_until(
                             chain_worm: Some(pw),
                             worm_lock_until_utc: pl,
                             pg_physical_pitr: true,
+                            chain_break,
                         }
                     } else {
                         HonestChainSummary {
@@ -2023,6 +2219,7 @@ fn compute_honest_recoverable_until(
                             chain_worm: Some(lw),
                             worm_lock_until_utc: ll,
                             pg_physical_pitr: false,
+                            chain_break,
                         }
                     }
                 }
@@ -2031,18 +2228,21 @@ fn compute_honest_recoverable_until(
                     chain_worm: Some(pw),
                     worm_lock_until_utc: pl,
                     pg_physical_pitr: true,
+                    chain_break,
                 },
                 (Some((lt, lw, ll)), None) => HonestChainSummary {
                     recoverable_until_utc: Some(lt),
                     chain_worm: Some(lw),
                     worm_lock_until_utc: ll,
                     pg_physical_pitr: false,
+                    chain_break,
                 },
                 (None, None) => HonestChainSummary {
                     recoverable_until_utc: None,
                     chain_worm: None,
                     worm_lock_until_utc: None,
                     pg_physical_pitr: false,
+                    chain_break,
                 },
             }
         }
@@ -2093,6 +2293,7 @@ fn compute_honest_recoverable_until(
                             .flatten();
                         let effective_worm = chain_worm.unwrap_or(summary.worm_level);
                         HonestChainSummary {
+                            chain_break: find_mssql_chain_break(&headers, &best),
                             recoverable_until_utc: Some(best.plan.covered_until_utc),
                             chain_worm,
                             worm_lock_until_utc: gate_worm_lock_by_level(effective_worm, raw_lock),
@@ -2104,6 +2305,7 @@ fn compute_honest_recoverable_until(
                         chain_worm: None,
                         worm_lock_until_utc: None,
                         pg_physical_pitr: false,
+                        chain_break: None,
                     },
                 }
             } else {
@@ -2128,6 +2330,7 @@ fn compute_honest_recoverable_until(
                     chain_worm: None,
                     worm_lock_until_utc: lock,
                     pg_physical_pitr: false,
+                    chain_break: None,
                 }
             }
         }
@@ -2214,5 +2417,246 @@ mod store_tests {
         assert!(!rec(true, false, archive).is_archive_only());
         assert_eq!(rec(false, true, archive).result_label(), "FAIL");
         assert_eq!(rec(false, false, "Restore failed").result_label(), "FAIL");
+    }
+
+    /// Backup `step` of one database covers the LSN range `[first, last]` and ends at minute `step`.
+    fn mssql_backup(
+        kind: BackupKind,
+        step: i64,
+        (first, last): (u32, u32),
+        base: Option<&str>,
+    ) -> BackupManifest {
+        let created = DateTime::from_timestamp(1_750_000_000 + step * 60, 0).unwrap();
+        serde_json::from_value(serde_json::json!({
+            "schema_version": db2worm_core::MANIFEST_SCHEMA_VERSION,
+            "backup_id": db2worm_core::BackupId::new(),
+            "engine": DatabaseEngine::MsSql,
+            "database_name": "shop",
+            "backup_kind": kind,
+            "is_copy_only": false,
+            "created_at_utc": created,
+            "created_at_epoch": created.timestamp(),
+            "archive_file_name": format!("shop_{step}.7z"),
+            "archive_size_bytes": 1,
+            "archive_sha256": "a".repeat(64),
+            "original_file_name": "shop.bak",
+            "original_size_bytes": 1,
+            "encrypted": false,
+            "header_encrypted": false,
+            "compression_level": 0,
+            "server_free_bytes": 0,
+            "worm_level_at_upload": WormProtectionLevel::Configured,
+            "mssql_lsn": {
+                "first_lsn": first.to_string(),
+                "last_lsn": last.to_string(),
+                "checkpoint_lsn": first.to_string(),
+                "database_backup_lsn": "100",
+                "backup_set_guid": format!("guid-{step}"),
+                "differential_base_guid": base,
+                "recovery_fork_id": "fork",
+                "is_damaged": false,
+                "backup_start_utc": created,
+                "backup_finish_utc": created
+            },
+            "tool_version": "test",
+            "source_id": "mssql:sql1:default:-:shop"
+        }))
+        .unwrap()
+    }
+
+    fn store_with(backups: &[BackupManifest]) -> CatalogStore {
+        let store = CatalogStore::open_in_memory().unwrap();
+        for m in backups {
+            let rel_path = format!("shop/{}", m.archive_file_name);
+            store.record_backup("nas", &rel_path, m).unwrap();
+        }
+        store
+    }
+
+    fn chain_break(store: &CatalogStore) -> Option<ChainBreak> {
+        let found = store
+            .mssql_chain_break("SHOP", "MSSQL:SQL1:default:-:Shop", "NAS")
+            .unwrap();
+        let summaries = store.database_summaries().unwrap();
+        assert_eq!(summaries[0].chain_break, found);
+        found
+    }
+
+    #[test]
+    fn a_missing_wal_segment_is_reported_once_it_had_time_to_arrive() {
+        let pg_backup = |kind: BackupKind, archived: DateTime<Utc>, pitr: serde_json::Value| {
+            let mut m = mssql_backup(kind, 0, (1, 2), None);
+            m.engine = DatabaseEngine::PostgreSql;
+            m.source_id = Some("postgresql:pg1:5432:-:shop".to_string());
+            m.mssql_lsn = None;
+            m.archive_file_name = format!("{}.7z", m.backup_id);
+            m.created_at_utc = archived;
+            m.created_at_epoch = archived.timestamp();
+            m.pg_pitr = Some(serde_json::from_value(pitr).unwrap());
+            m
+        };
+        // Segment 2 is missing. Both segments behind it arrived within a few minutes, and
+        // segment 1 is on time or arrives after them.
+        let gap = Some(ChainBreak::LogGap);
+        for (minutes_ago, first_after, expected) in
+            [(30, 1, None), (30, 9, None), (120, 1, gap), (120, 9, gap)]
+        {
+            let start = Utc::now() - chrono::Duration::minutes(minutes_ago);
+            let after = |minutes| start + chrono::Duration::minutes(minutes);
+            let wal = |number: u32, minutes| {
+                let name = format!("0000000100000000{number:08X}");
+                let pitr = serde_json::json!({
+                    "timeline_id": 1, "wal_segment_name": name, "wal_commits_inspected": true
+                });
+                pg_backup(BackupKind::Log, after(minutes), pitr)
+            };
+            let first = "000000010000000000000001";
+            let base = serde_json::json!({"timeline_id": 1, "start_wal": first, "stop_wal": first});
+            let store = store_with(&[
+                pg_backup(BackupKind::Full, start, base),
+                wal(1, first_after),
+                wal(3, 2),
+                wal(4, 3),
+            ]);
+            let summary = &store.database_summaries().unwrap()[0];
+            assert_eq!(
+                summary.chain_break, expected,
+                "{minutes_ago}, {first_after}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_log_is_a_chain_break_until_a_diff_or_full_closes_it() {
+        use BackupKind::{Diff, Full, Log};
+        let full = mssql_backup(Full, 0, (100, 110), None);
+        let log = mssql_backup(Log, 1, (90, 200), None);
+        assert_eq!(chain_break(&store_with(&[full.clone(), log.clone()])), None);
+
+        // The LOG (200, 300) never reached the catalog.
+        let after_gap = mssql_backup(Log, 3, (300, 400), None);
+        let store = store_with(&[full, log, after_gap]);
+        assert_eq!(chain_break(&store), Some(ChainBreak::LogGap));
+        let later = mssql_backup(Log, 4, (400, 500), None);
+        store.record_backup("nas", "shop/4", &later).unwrap();
+        assert_eq!(chain_break(&store), Some(ChainBreak::LogGap));
+
+        let diff = mssql_backup(Diff, 5, (450, 510), Some("guid-0"));
+        store.record_backup("nas", "shop/5", &diff).unwrap();
+        assert_eq!(chain_break(&store), None);
+        let next_log = mssql_backup(Log, 6, (500, 600), None);
+        store.record_backup("nas", "shop/6", &next_log).unwrap();
+        assert_eq!(chain_break(&store), None);
+    }
+
+    #[test]
+    fn a_full_closes_a_log_gap_and_a_copy_only_log_is_no_gap() {
+        use BackupKind::{Full, Log};
+        let mut copy_only = mssql_backup(Log, 2, (200, 250), None);
+        copy_only.is_copy_only = true;
+        let store = store_with(&[
+            mssql_backup(Full, 0, (100, 110), None),
+            mssql_backup(Log, 1, (90, 200), None),
+            copy_only,
+        ]);
+        assert_eq!(chain_break(&store), None);
+        // A quiet database logs nothing between two backups.
+        for (step, range) in [(3, (200, 300)), (4, (300, 300))] {
+            let log = mssql_backup(Log, step, range, None);
+            store
+                .record_backup("nas", &format!("shop/{step}"), &log)
+                .unwrap();
+            assert_eq!(chain_break(&store), None);
+        }
+        let after_gap = mssql_backup(Log, 5, (400, 500), None);
+        store.record_backup("nas", "shop/5", &after_gap).unwrap();
+        assert_eq!(chain_break(&store), Some(ChainBreak::LogGap));
+        let full = mssql_backup(Full, 6, (510, 520), None);
+        store.record_backup("nas", "shop/6", &full).unwrap();
+        assert_eq!(chain_break(&store), None);
+    }
+
+    #[test]
+    fn a_diff_on_an_unknown_full_is_a_chain_break_until_the_next_full() {
+        use BackupKind::{Diff, Full};
+        let store = store_with(&[
+            mssql_backup(Full, 0, (100, 110), None),
+            mssql_backup(Diff, 1, (300, 310), Some("guid-of-another-program")),
+        ]);
+        assert_eq!(chain_break(&store), Some(ChainBreak::DiffWithoutBase));
+        let full = mssql_backup(Full, 2, (400, 410), None);
+        store.record_backup("nas", "shop/2", &full).unwrap();
+        assert_eq!(chain_break(&store), None);
+    }
+
+    #[test]
+    fn a_diff_is_the_log_anchor_only_with_its_full() {
+        use BackupKind::{Diff, Full, Log};
+        let anchor = |backups: &[BackupManifest]| {
+            store_with(backups)
+                .latest_published_mssql_anchor_guid("shop", None, Log)
+                .unwrap()
+        };
+        let full = mssql_backup(Full, 0, (100, 110), None);
+        let log = mssql_backup(Log, 1, (90, 200), None);
+        let good = mssql_backup(Diff, 2, (300, 310), Some("GUID-0"));
+        let orphan = mssql_backup(Diff, 3, (400, 410), Some("unknown"));
+        let all = [full.clone(), log.clone(), good, orphan.clone()];
+        assert_eq!(anchor(&all).as_deref(), Some("guid-2"));
+        assert_eq!(anchor(&[full, log, orphan]).as_deref(), Some("guid-1"));
+    }
+
+    #[test]
+    fn a_damaged_catalog_is_moved_aside_but_other_errors_are_not_hidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        std::fs::write(&path, b"this is no database".repeat(100)).unwrap();
+        std::fs::write(dir.path().join("catalog.db-wal"), b"old journal").unwrap();
+        let (store, moved) = CatalogStore::open_or_replace_damaged(&path).unwrap();
+        assert!(store.database_summaries().unwrap().is_empty());
+        let moved = moved.unwrap();
+        assert!(std::fs::read(&moved).unwrap().starts_with(b"this is no"));
+        store
+            .record_backup("nas", "a", &mssql_backup(BackupKind::Full, 0, (1, 2), None))
+            .unwrap();
+        drop(store);
+        let (store, moved) = CatalogStore::open_or_replace_damaged(&path).unwrap();
+        assert_eq!(moved, None);
+        assert_eq!(store.database_summaries().unwrap().len(), 1);
+
+        // A folder in place of the file is no damaged database.
+        let folder = dir.path().join("folder.db");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(CatalogStore::open_or_replace_damaged(&folder).is_err());
+        assert!(folder.is_dir());
+    }
+
+    #[test]
+    fn a_damaged_page_inside_the_catalog_is_recognized() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        drop(CatalogStore::open(&path).unwrap());
+        // Keep the header, destroy the schema on the first page.
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[100..4000].fill(0xEE);
+        std::fs::write(&path, bytes).unwrap();
+        assert!(
+            CatalogStore::open_or_replace_damaged(&path)
+                .unwrap()
+                .1
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn a_summary_without_the_chain_field_still_loads() {
+        let store = store_with(&[mssql_backup(BackupKind::Full, 0, (1, 2), None)]);
+        let summary = store.database_summaries().unwrap().remove(0);
+        let json = serde_json::to_string(&summary).unwrap();
+        assert!(!json.contains("chain_break"));
+        assert_eq!(
+            serde_json::from_str::<DatabaseSummary>(&json).unwrap(),
+            summary
+        );
     }
 }

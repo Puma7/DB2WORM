@@ -11,7 +11,8 @@ use db2worm_core::{
 };
 use db2worm_db_mssql::{MsSqlAuth, MsSqlClient, MsSqlConfig, evaluate_database_readiness};
 use db2worm_db_postgres::{
-    DEFAULT_POSTGRES_PORT, PgConfig, PgError, check_pg_tool_version, discover_postgres_databases,
+    DEFAULT_POSTGRES_PORT, PgArchiverState, PgConfig, PgError, check_pg_tool_version,
+    discover_postgres_databases, query_postgres_archiver_state,
 };
 use db2worm_storage::{join_rel, normalize_rel_path};
 use serde::Serialize;
@@ -20,6 +21,7 @@ use crate::benchmark::CompressionBenchmarkStore;
 use crate::config::{
     DaemonConfig, DatabaseTargetConfig, OperatingMode, RemoteVerifyMode, SmbTransportEncryption,
 };
+use crate::coverage::{KnownDatabases, server_key, unsaved_databases, watched_connections};
 use crate::executor::{
     RestoreTestTargetKind, describe_restore_test_target, format_restore_test_target_label,
 };
@@ -1346,7 +1348,7 @@ pub async fn run_doctor_with_options(
                 detail: block_reason.clone(),
             });
         } else {
-            checks.push(check_database_target(db, cfg.mode, &secrets).await);
+            checks.push(check_database_target(db, cfg.mode, locale, &secrets).await);
         }
     }
     let mut conn_status: HashMap<String, CheckStatus> = HashMap::new();
@@ -1397,9 +1399,10 @@ pub async fn run_doctor_with_options(
                     let mut db_chk = check_database_target_with_opts(
                         &target,
                         cfg.mode,
+                        locale,
                         &secrets,
                         conn.encrypt_connection,
-                        job_requires_log,
+                        job_requires_log && !db2worm_core::is_system_database(conn.engine, db_name),
                         job.options.verify_after_backup,
                     )
                     .await;
@@ -1421,6 +1424,7 @@ pub async fn run_doctor_with_options(
             }
         }
     }
+    checks.extend(check_backup_coverage(cfg).await);
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
         let cid = task.target_connection_id.trim().to_ascii_lowercase();
         let target_conn = cfg
@@ -1608,17 +1612,104 @@ fn build_mssql_doctor_config(
     Ok(ms_cfg)
 }
 
+/// Physical backups need the WAL that `archive_command` sends. When it fails, point-in-time
+/// recovery ends there and PostgreSQL keeps all WAL until the disk is full.
+fn pg_archiver_problem(state: &PgArchiverState, locale: Locale) -> Option<(CheckStatus, String)> {
+    match (state, locale) {
+        (PgArchiverState::Working, _) => None,
+        (PgArchiverState::Off, Locale::De) => Some((
+            CheckStatus::Warn,
+            "PostgreSQL archiviert keine WAL-Dateien (archive_mode = off), deshalb sind nur die Zeitpunkte der Vollsicherungen wiederherstellbar. Die nötigen Zeilen für postgresql.conf zeigt der Backup-Job.".to_string(),
+        )),
+        (PgArchiverState::Off, Locale::En) => Some((
+            CheckStatus::Warn,
+            "PostgreSQL archives no WAL files (archive_mode = off), so only the times of the full backups can be restored. The backup job shows the lines for postgresql.conf.".to_string(),
+        )),
+        (PgArchiverState::Failing { wal_file, failed_count }, Locale::De) => Some((
+            CheckStatus::Fail,
+            format!(
+                "Die WAL-Archivierung schlägt fehl: '{wal_file}', {failed_count} Fehlversuche. Neuere Zeitpunkte sind nicht wiederherstellbar, und pg_wal wächst, bis die Festplatte voll ist. Den Grund nennt das PostgreSQL-Protokoll. Unter Linux läuft archive_command als Benutzer postgres, der die Dateien von DB2WORM nicht lesen darf: Rufe auf dem PostgreSQL-Server `sudo db2worm wal-setup` auf und übernimm die angezeigte Zeile."
+            ),
+        )),
+        (PgArchiverState::Failing { wal_file, failed_count }, Locale::En) => Some((
+            CheckStatus::Fail,
+            format!(
+                "WAL archiving fails: '{wal_file}', {failed_count} failed attempts. Later points in time cannot be restored, and pg_wal grows until the disk is full. The PostgreSQL log names the reason. On Linux, archive_command runs as the user postgres, who may not read the files of DB2WORM: run `sudo db2worm wal-setup` on the PostgreSQL server and use the line it prints."
+            ),
+        )),
+    }
+}
+
+/// Names databases without a backup job. `None` while the service has not listed any yet.
+async fn check_backup_coverage(cfg: &DaemonConfig) -> Option<DoctorCheck> {
+    let data_dir = cfg.data_dir.clone();
+    let (known, standby) = tokio::task::spawn_blocking(move || {
+        (
+            KnownDatabases::load(&data_dir),
+            crate::standby::StandbyStateStore::load(&data_dir),
+        )
+    })
+    .await
+    .ok()?;
+    let servers = watched_connections(cfg)
+        .into_iter()
+        .filter(|c| known.servers.contains_key(&server_key(c)))
+        .count();
+    if servers == 0 {
+        return None;
+    }
+    let unsaved = unsaved_databases(cfg, &known, &standby);
+    let (ignored, open): (Vec<_>, Vec<_>) = unsaved.iter().partition(|d| d.is_ignored);
+    let ignored_note = if ignored.is_empty() {
+        String::new()
+    } else {
+        format!(" ({} deliberately left out)", ignored.len())
+    };
+    let (status, detail) = if open.is_empty() {
+        (
+            CheckStatus::Ok,
+            format!(
+                "Every database on {servers} server(s) belongs to an enabled backup job{ignored_note}"
+            ),
+        )
+    } else {
+        let names: Vec<String> = open
+            .iter()
+            .map(|d| format!("'{}' on '{}'", d.name, d.server_name))
+            .collect();
+        let system_note = if open.iter().any(|d| d.is_system) {
+            " SQL Server keeps logins in 'master' and Agent jobs in 'msdb'."
+        } else {
+            ""
+        };
+        (
+            CheckStatus::Warn,
+            format!(
+                "No enabled job backs up {}{ignored_note}.{system_note} Next step: select them in a backup job, or mark them under Settings -> Databases without backup",
+                names.join(", ")
+            ),
+        )
+    };
+    Some(DoctorCheck {
+        name: "backup_coverage".to_string(),
+        status,
+        detail,
+    })
+}
+
 async fn check_database_target(
     db: &DatabaseTargetConfig,
     mode: OperatingMode,
+    locale: Locale,
     secrets: &EffectiveSecrets,
 ) -> DoctorCheck {
     check_database_target_with_opts(
         db,
         mode,
+        locale,
         secrets,
         true,
-        mode == OperatingMode::Production,
+        mode == OperatingMode::Production && !db2worm_core::is_system_database(db.engine, &db.name),
         false,
     )
     .await
@@ -1627,6 +1718,7 @@ async fn check_database_target(
 async fn check_database_target_with_opts(
     db: &DatabaseTargetConfig,
     _mode: OperatingMode,
+    locale: Locale,
     secrets: &EffectiveSecrets,
     encrypt_connection: bool,
     requires_log: bool,
@@ -1833,6 +1925,15 @@ async fn check_database_target_with_opts(
             match discover_postgres_databases(&pg_cfg).await {
                 Ok(dbs) => {
                     if is_physical {
+                        if let Ok(state) = query_postgres_archiver_state(&pg_cfg).await
+                            && let Some((status, detail)) = pg_archiver_problem(&state, locale)
+                        {
+                            return DoctorCheck {
+                                name: check_name,
+                                status,
+                                detail,
+                            };
+                        }
                         DoctorCheck {
                             name: check_name,
                             status: CheckStatus::Ok,

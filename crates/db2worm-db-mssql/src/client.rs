@@ -24,6 +24,16 @@ use crate::sql::{
     is_checkdb_corruption_row, quote_ident, quote_literal,
 };
 
+/// How sure it is that SQL Server finished a `BACKUP` when the commit hook runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackupCommit {
+    /// It finished, or the connection was lost and nobody can say that it did not.
+    Assumed,
+    /// SQL Server reported an error, but the state of the file could not be read. SQL Server removes
+    /// the file of a failed backup, so an existing file means that the backup is complete.
+    IfFileExists,
+}
+
 pub struct MsSqlClient {
     inner: Client<Compat<TcpStream>>,
     metadata_timeout: Duration,
@@ -534,20 +544,29 @@ impl MsSqlClient {
         target_file_path: &str,
         opts: MsSqlBackupOptions,
     ) -> Result<BackupHeaderInfo, MsSqlError> {
-        self.backup_with_options_and_commit_hook(database_name, kind, target_file_path, opts, || {})
-            .await
+        self.backup_with_options_and_commit_hook(
+            database_name,
+            kind,
+            target_file_path,
+            opts,
+            |_| {},
+        )
+        .await
     }
 
     /// Executes native SQL Server `BACKUP` and invokes `on_backup_committed` as soon as the `BACKUP`
     /// statement itself finishes (or times out on a regular `LOG` backup where SQL Server may have
     /// already marked the range reusable), strictly before `RESTORE VERIFYONLY` and header/filelist reads (#13).
+    ///
+    /// SQL Server also reports an error when only the `msdb` history entry failed (error 3009). The
+    /// file is complete then, so the hook runs in that case, too.
     pub async fn backup_with_options_and_commit_hook(
         &mut self,
         database_name: &str,
         kind: BackupKind,
         target_file_path: &str,
         opts: MsSqlBackupOptions,
-        on_backup_committed: impl FnOnce(),
+        on_backup_committed: impl FnOnce(BackupCommit),
     ) -> Result<BackupHeaderInfo, MsSqlError> {
         let quoted_db = quote_ident(database_name)?;
         let quoted_path = quote_literal(target_file_path)?;
@@ -602,14 +621,20 @@ impl MsSqlClient {
         })
         .await;
         match backup_res {
-            Ok(Ok(_)) => on_backup_committed(),
-            // SQL Server itself reports that the backup failed.
-            Ok(Err(err @ tiberius::error::Error::Server(_))) => return Err(err.into()),
+            Ok(Ok(_)) => on_backup_committed(BackupCommit::Assumed),
+            Ok(Err(err @ tiberius::error::Error::Server(_))) => {
+                if backup_may_have_committed_without_reply(kind, opts.copy_only)
+                    && let Some(commit) = self.commit_despite_error(target_file_path).await
+                {
+                    on_backup_committed(commit);
+                }
+                return Err(err.into());
+            }
             Ok(Err(err)) => {
                 // The connection broke. The backup may have finished before that, and SQL Server
                 // then already truncated the log or moved the differential base.
                 if backup_may_have_committed_without_reply(kind, opts.copy_only) {
-                    on_backup_committed();
+                    on_backup_committed(BackupCommit::Assumed);
                 }
                 return Err(err.into());
             }
@@ -619,7 +644,7 @@ impl MsSqlClient {
                     // SQL Server may have completed/truncated the log or advanced the differential
                     // base right before the client timeout fired (#13); disarm staging cleanup so
                     // the `.trn`/`.bak` stays recoverable on disk.
-                    on_backup_committed();
+                    on_backup_committed(BackupCommit::Assumed);
                 }
                 return Err(MsSqlError::Timeout {
                     operation: format!("BACKUP {database_name}"),
@@ -633,42 +658,102 @@ impl MsSqlClient {
         let post_offset_mins = self.server_utc_offset_minutes().await?;
 
         if opts.verify_after_backup {
-            let verify_sql = if opts.checksum {
-                format!("RESTORE VERIFYONLY FROM DISK = {quoted_path} WITH CHECKSUM;")
-            } else {
-                format!("RESTORE VERIFYONLY FROM DISK = {quoted_path};")
-            };
-            info!(target = target_file_path, "Running RESTORE VERIFYONLY");
-            let verify_res = tokio::time::timeout(self.backup_timeout, async {
-                self.inner
-                    .simple_query(&verify_sql)
-                    .await?
-                    .into_results()
-                    .await
-            })
-            .await;
-            match verify_res {
-                Ok(inner_res) => inner_res?,
-                Err(_) => {
-                    self.cancel_timed_out_query().await;
-                    return Err(MsSqlError::Timeout {
-                        operation: format!("RESTORE VERIFYONLY {database_name}"),
-                        timeout_secs: b_timeout_secs,
-                    });
-                }
-            };
+            self.verify_backup_file(target_file_path, opts.checksum)
+                .await?;
         }
+        self.read_backup_metadata(
+            database_name,
+            target_file_path,
+            pre_offset_mins,
+            post_offset_mins,
+        )
+        .await
+    }
 
-        // Primary least-privilege path: read LSN header & logical filelist directly from `msdb`
-        // (requires only read-only `SELECT` on `msdb`, zero `CREATE DATABASE` in `master`).
-        // Fall back to `RESTORE HEADERONLY` + `RESTORE FILELISTONLY` for legacy logins that have
-        // `CREATE DATABASE` without `msdb` `SELECT`.
+    /// Reads back a backup that SQL Server finished although the run that started it failed. Fails
+    /// unless the file holds exactly one complete backup set.
+    pub async fn read_finished_backup(
+        &mut self,
+        database_name: &str,
+        file_path: &str,
+        opts: MsSqlBackupOptions,
+    ) -> Result<BackupHeaderInfo, MsSqlError> {
+        let offset_mins = self.server_utc_offset_minutes().await?;
+        let header = self
+            .read_backup_metadata(database_name, file_path, offset_mins, offset_mins)
+            .await?;
+        if opts.verify_after_backup {
+            self.verify_backup_file(file_path, opts.checksum).await?;
+        }
+        Ok(header)
+    }
+
+    /// Looks at the file after SQL Server reported a failed `BACKUP`. `None` means that there is
+    /// certainly no usable backup.
+    async fn commit_despite_error(&mut self, file_path: &str) -> Option<BackupCommit> {
+        match self.read_backup_header_with_offsets(file_path, 0, 0).await {
+            Ok(_) => Some(BackupCommit::Assumed),
+            Err(MsSqlError::IncompleteBackup(_)) => None,
+            Err(err) => {
+                tracing::debug!(error = %err, "Could not read the header after a failed BACKUP");
+                Some(BackupCommit::IfFileExists)
+            }
+        }
+    }
+
+    async fn verify_backup_file(
+        &mut self,
+        file_path: &str,
+        with_checksum: bool,
+    ) -> Result<(), MsSqlError> {
+        self.ensure_not_poisoned("RESTORE VERIFYONLY")?;
+        let quoted_path = quote_literal(file_path)?;
+        let verify_sql = if with_checksum {
+            format!("RESTORE VERIFYONLY FROM DISK = {quoted_path} WITH CHECKSUM;")
+        } else {
+            format!("RESTORE VERIFYONLY FROM DISK = {quoted_path};")
+        };
+        info!(target = file_path, "Running RESTORE VERIFYONLY");
+        let verify_res = tokio::time::timeout(self.backup_timeout, async {
+            self.inner
+                .simple_query(&verify_sql)
+                .await?
+                .into_results()
+                .await
+        })
+        .await;
+        match verify_res {
+            Ok(inner_res) => {
+                inner_res?;
+                Ok(())
+            }
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                Err(MsSqlError::Timeout {
+                    operation: format!("RESTORE VERIFYONLY {file_path}"),
+                    timeout_secs: self.backup_timeout.as_secs(),
+                })
+            }
+        }
+    }
+
+    /// Primary least-privilege path: reads the LSN header and logical file list directly from `msdb`
+    /// (requires only read-only `SELECT` on `msdb`, zero `CREATE DATABASE` in `master`).
+    /// Falls back to `RESTORE HEADERONLY` + `RESTORE FILELISTONLY` for legacy logins that have
+    /// `CREATE DATABASE` without `msdb` `SELECT`, and for backups that `msdb` could not record.
+    async fn read_backup_metadata(
+        &mut self,
+        database_name: &str,
+        target_file_path: &str,
+        start_utc_offset_minutes: i32,
+        finish_utc_offset_minutes: i32,
+    ) -> Result<BackupHeaderInfo, MsSqlError> {
         match self
             .read_backup_header_and_filelist_from_msdb(
                 database_name,
                 target_file_path,
-                pre_offset_mins,
-                post_offset_mins,
+                start_utc_offset_minutes,
+                finish_utc_offset_minutes,
             )
             .await
         {
@@ -683,8 +768,8 @@ impl MsSqlClient {
                 let mut header = self
                     .read_backup_header_with_offsets(
                         target_file_path,
-                        pre_offset_mins,
-                        post_offset_mins,
+                        start_utc_offset_minutes,
+                        finish_utc_offset_minutes,
                     )
                     .await?;
                 // Capture logical filelist for FULL, DIFF, and LOG so newly added `.ndf`/`.ldf` files
@@ -1422,6 +1507,12 @@ fn parse_header_row(
     start_utc_offset_minutes: i32,
     finish_utc_offset_minutes: i32,
 ) -> Result<BackupHeaderInfo, MsSqlError> {
+    // SQL Server lists an unfinished backup set as "*** INCOMPLETE ***" with NULL in all columns.
+    if matches!(row.try_get::<u8, _>("BackupType"), Ok(None))
+        || matches!(row.try_get::<i16, _>("BackupType"), Ok(None))
+    {
+        return Err(MsSqlError::IncompleteBackup(file_path.to_string()));
+    }
     // `BackupType` is documented as `smallint` (`i16`); decode fallibly without ever panicking (#5).
     let raw_type = if let Ok(Some(v)) = row.try_get::<i16, _>("BackupType") {
         v

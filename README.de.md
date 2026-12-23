@@ -73,6 +73,8 @@ Wähle die Aufgabe des Servers und teste Zugangsdaten, WORM-Speicher und Push-Al
 
 Die Ampel ganz oben beantwortet eine Frage: *Ist alles gesichert, und bis wann?* Grün nennt den Zeitpunkt, bis zu dem sich jede Datenbank wiederherstellen lässt, und die nächste Sicherung. Gelb und Rot nennen das wichtigste Problem und bieten eine Schaltfläche, die zur Lösung führt. Darunter stehen die Datenbanken, laufende Jobs, die Speicherprognose und der geprüfte WORM-Status. Die Seite passt sich an `server.role` an (`backup`, `hotspare` oder `combined`).
 
+Einmal am Tag listet DB2WORM außerdem die Datenbanken auf deinen Servern auf und zeigt, welche kein aktiver Job sichert, auch `master` und `msdb`, in denen der SQL Server Anmeldungen und Agent-Jobs speichert. Nimm sie in einen Job auf, oder hake unter *Einstellungen → Datenbanken ohne Sicherung* an, was bewusst ohne Sicherung bleibt (`ignored_databases`).
+
 <p align="center">
   <img src="docs/assets/ui-dashboard-overview.png" alt="DB2WORM Übersichts-Dashboard mit geschützten Datenbanken und verifizierten WORM-Badges" width="100%" />
 </p>
@@ -190,6 +192,8 @@ Die Release-Dateien brauchen glibc 2.31 oder neuer (Debian 11+, Ubuntu 20.04+, R
 
 - **Verzeichnisse außerhalb des Datenverzeichnisses:** Die systemd-Unit darf nur in das Daten- und das Konfigurationsverzeichnis schreiben sowie in die Verzeichnisse aus deiner Konfiguration (lokaler Speicherpfad, `temp_staging_dir`, `local_backup_copy_dir`). Führe `install.sh` erneut aus, nachdem du ein solches Verzeichnis eingetragen hast, oder ergänze es mit `systemctl edit db2worm` unter `ReadWritePaths`.
 - **Große Datenbanken:** Ein einzelner Backup-, Restore-, `CHECKDB`- oder 7-Zip-Befehl darf 4 Stunden laufen. Mit `DB2WORM_LONG_COMMAND_TIMEOUT_HOURS` (1–168) in `/etc/db2worm/db2worm.env` hebst du die Grenze an. Unter Windows setzt du sie als Systemumgebungsvariable. Starte danach den Dienst neu.
+- **Datei mit Geheimnissen:** Für `/etc/db2worm/db2worm.env` gelten die Regeln von systemd: Setze einen Wert mit Leerzeichen, Anführungszeichen oder Backslash in einfache Anführungszeichen, zum Beispiel `DB2WORM_7Z_PASSWORD='a\b "c"'`.
+- **PostgreSQL-WAL-Archivierung auf demselben Server:** PostgreSQL führt `archive_command` als Benutzer `postgres` aus, der die Dateien von DB2WORM nicht lesen darf. Rufe einmal `sudo db2worm wal-setup` auf. Damit darf `postgres` WAL-Dateien übergeben und sonst nichts, und du bekommst die Zeilen für die `postgresql.conf`. `sudo db2worm check` meldet, wenn die Archivierung fehlschlägt.
 
 ```bash
 sudo db2worm              # Menü für alles Folgende
@@ -232,6 +236,18 @@ sudo db2worm config rollback
 </details>
 
 > **`db2wormd` nicht direkt als `root` ausführen:** `root` legt Tresordateien an, die der Dienst nicht lesen kann, und der Dienst startet dann nicht mehr. `sudo db2worm …` wechselt selbst zum Dienstbenutzer.
+
+**Deinstallieren:** Speichere zuerst das Notfallblatt (`sudo db2worm sheet`) und prüfe, ob du das Archivpasswort hast. Ohne dieses Passwort kann niemand die vorhandenen Sicherungen öffnen. Entferne danach den Dienst und die Programme:
+
+```bash
+sudo systemctl disable --now db2worm
+sudo rm -rf /etc/systemd/system/db2worm.service /etc/systemd/system/db2worm.service.d
+sudo systemctl daemon-reload
+sudo rm -f /usr/bin/db2worm /usr/local/bin/{db2worm,db2wormd,db2worm-restore,db2worm-watch,7zz}
+sudo rm -rf /usr/local/lib/db2worm /etc/sudoers.d/db2worm-wal
+```
+
+Konfiguration, gespeicherte Passwörter und Backup-Katalog bleiben erhalten, eine neue Installation macht also dort weiter. Lösche sie nur, wenn du sie nicht mehr brauchst: `sudo rm -rf /etc/db2worm /var/lib/db2worm && sudo userdel db2worm`. Die Sicherungen auf deinem NAS oder S3-Speicher bleiben in jedem Fall. Archiviert PostgreSQL seine WAL-Dateien über DB2WORM, entferne vorher `archive_command` aus der `postgresql.conf`, sonst sammeln sich die WAL-Dateien in `pg_wal`.
 
 **Drei sichere Wege zur Linux-Web-UI aus der Ferne:**
 
@@ -296,6 +312,7 @@ GRANT pg_read_all_stats TO db2worm_backup;
 - **LOG-Sicherungen neben langen Jobs:** Große Jobs (`FULL`, `DIFF`, Restore-Tests) laufen nacheinander. `LOG`-Sicherungen und Notfall-Wiederherstellungen haben eigene Spuren und warten nicht mehr darauf. Nur das `LOG` der Datenbank, deren `FULL` gerade läuft, wartet und folgt direkt danach.
 - **Verankerung mehrwöchiger Zeitpläne (`full_interval_hours > 168`):** Wenn `days_of_month` leer und `first_full_start_utc` nicht gesetzt ist, verankert DB2WORM mehrwöchige Vielfache von 7 Tagen (z. B. `336h` alle 2 Wochen) mit eingeschränkten `run_weekdays` (z. B. `[Di]`) automatisch am **ersten erlaubten Wochentag** der Epochenwoche `1970-01-05` (Montag = Tag 4, Dienstag = Tag 5 usw.) statt pauschal am Montag — so läuft `336h` + `[Di]` zuverlässig jeden zweiten Dienstag. Setze **`first_full_start_utc`** explizit, um eine bestimmte Startwoche bzw. Gerade/Ungerade-Wochenphase festzulegen.
 - **WORM-Sperre vs. Aufbewahrung vs. Kontingent (mit 7-Tage-Testordner starten!):** Dein **NAS (Synology WriteOnce) bzw. S3 Object Lock** setzt die Unveränderlichkeit physisch durch (`worm_lock_days` spiegelt diese Frist). `retention_days` (`>= worm_lock_days`) bereinigt **entsperrte, abgelaufene** Ketten erst nach einer neueren intakten Kette. `quota_gb` steuert Resttage-Prognose und Kapazitätswarnungen. Da jedes hochgeladene Archiv bis zum Ablauf der WORM-Sperre unlöschbar bleibt (z. B. `60 GiB` komprimiert × `30` Tage = `~1,8 TiB`), **starte den Ersttest unbedingt in einem separaten Test-Ordner mit kurzer Sperrfrist (z. B. 7 Tage)**, bevor du auf den finalen 30-Tage-Ordner wechselst. DB2WORM berechnet den voraussichtlich gesperrten WORM-Speicher bereits vor dem Speichern von Backup-Jobs, beim Verschärfen von Sperrfrist/Kontingent und beim Moduswechsel (sowie im Dashboard und in `db2wormd doctor`) und verlangt ab `>= 50 %` des freien Kontingents eine ausdrückliche Bestätigung.
+- **S3: Abgebrochene Uploads entfernen:** Große Archive werden in Teilen hochgeladen. Fällt während eines Uploads der Strom aus, bleiben die Teile im Bucket: in der Dateiliste unsichtbar, aber kostenpflichtig. Lege für den Bucket eine Lifecycle-Regel an, die unvollständige Multipart-Uploads nach 7 Tagen abbricht (AWS S3: `AbortIncompleteMultipartUpload` mit `DaysAfterInitiation: 7`; Backblaze B2: `daysFromStartingToCancelingUnfinishedLargeFiles`). Fertige Sicherungen und ihre Sperre berührt eine solche Regel nicht.
 - **Opt-in-Restore-Tests schützen Produktivserver, Plattenplatz & Fremd-DBs:** Wöchentliche Restore-Tests sind standardmäßig **deaktiviert (`restore_test_enabled = false`)**, damit Neuinstallationen niemals unangekündigt `RESTORE` + `DBCC CHECKDB`-Last auf dem Produktivserver auslösen. Ohne dedizierten Standby-Server unter *Ersatzserver* (und ohne ausdrückliches Opt-in über `allow_restore_test_on_source_server = true` unter *Backup-Jobs* / *Einstellungen*) erfolgt ausschließlich eine **Archiv-/SHA-256- und Entschlüsselungsprüfung** — es gibt keinen stillen Fallback auf den Produktivserver. Vor jedem Download und vor `RESTORE` prüft DB2WORM sowohl den benötigten lokalen Staging-Platz als auch die freien SQL-Server-Daten-/Log-Volumes (`RESTORE FILELISTONLY` `Size` + `sys.dm_os_volume_stats` + konfigurierte Reserve), spielt isoliert als **`<db>_RestoreTest`** (bzw. **`*_DB2WORM_Check`** auf dem Warm-Standby) ein, löscht bestehende `<db>_RestoreTest`-DBs nur bei nachgewiesener DB2WORM-Eigentümerschaft (`owned_restore_test_dbs.json` + `DB2WORM_MANAGED_RESTORE_TEST`-Marker) und räumt die temporäre Test-DB direkt danach wieder auf.
 - **Optionale Verschlüsselung & Push-Alarme:** `encrypt_archives = true` als Standard (optional abwählbar; 7-Zip AES-256 `-mhe=on` oder ZIP AES-256). **Dein `DB2WORM_7Z_PASSWORD` selbst ist dein Wiederherstellungsschlüssel** — unbedingt außerhalb des Servers sichern. Unterstützt natives **Telegram-Bot-Push** (`[notify.telegram]` + `DB2WORM_TELEGRAM_BOT_TOKEN` im Tresor), **Webhooks**, **Dead-Man's-Switch (`PING_URL`)** und optionales **SMTP** inkl. Live-Test-Buttons. Wenn du das Passwort änderst, bleibt das bisherige als `<KEY>_PREVIOUS_<n>` für vorhandene Backups im Tresor; bewahre beide auch außerhalb des Servers auf.
 - **Wiederherstellung erhaltener LOG-Staging-Ordner (`ATTENTION_REQUIRED_LOG_COMMITTED.txt`):** Schlägt `RESTORE VERIFYONLY`, das Lesen von Header/Dateiliste oder `fs::metadata` **nach** einem regulären MS-SQL-`BACKUP LOG` (oder einem Timeout nach Versand) fehl, hat SQL Server den Protokollbereich bereits zur Wiederverwendung freigegeben. DB2WORM bewahrt `<data_dir>/staging/<op>_<db>_<id>/` samt `ATTENTION_REQUIRED_LOG_COMMITTED.txt` und Audit-Ereignis `backup.log_preserved_after_post_backup_failure` bewusst auf und reiht ihn **nicht** automatisch in `pending_uploads` ein (Prüf- oder LSN-Metadaten fehlen). **Vorgehen:** (1) `ATTENTION_REQUIRED_LOG_COMMITTED.txt` und Audit-Log auf Pfad und Fehlerursache prüfen, (2) die `.trn`-Datei manuell mit `RESTORE HEADERONLY` / `RESTORE VERIFYONLY` testen — ist sie intakt, extern sichern oder behalten, bis ein neues `FULL`-Backup erfolgreich ist (Löschen erzeugt sonst eine LSN-Lücke), (3) den Staging-Ordner erst löschen, wenn die `.trn`-Datei extern gesichert oder durch ein verifiziertes `FULL`-Backup abgelöst wurde.
@@ -361,7 +378,10 @@ cargo test --workspace
 
 # 2. Portables Zero-SQLite-Notfall-Restore
 db2worm-restore --local-dir /mnt/worm-nas scan
-db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --output-dir ./restore-kit
+db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --output-dir /srv/restore-kit
+# Archiv-Passwort irgendwann geändert? Das aktuelle und das frühere übergeben, jedes in einer eigenen Datei
+db2worm-restore --local-dir /mnt/worm-nas prepare --database eazybusiness --output-dir /srv/restore-kit \
+  --archive-password-file aktuell.txt --archive-password-file frueher.txt
 
 # 3. Multi-System-Docker-Integrationsstack (MS SQL 2022 + PostgreSQL 17 + Samba SMB3 + db2worm-watch)
 # Siehe docker/README.md und docker/docker-compose.test.yml

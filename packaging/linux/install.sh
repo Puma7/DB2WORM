@@ -23,6 +23,7 @@ done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="/usr/local/bin"
+SUDO_LINK="/usr/bin/db2worm"
 # Bundled LZLab; not in ${BIN_DIR}, so an lzlab you installed there yourself stays untouched.
 LZLAB_DIR="/usr/local/lib/db2worm"
 ETC_DIR="/etc/db2worm"
@@ -220,6 +221,7 @@ install -d -m 0755 "${DROPIN_DIR}"
 if [[ ! -f "${ETC_DIR}/db2worm.env" ]]; then
   cat > "${ETC_DIR}/db2worm.env" <<'EOF'
 # DB2WORM secrets environment file (mode 0600, owned by db2worm).
+# Put a value that contains spaces, quotes or a backslash in single quotes: NAME='va"l\ue'
 # Uncomment and set required secrets before switching to Production mode:
 # DB2WORM_7Z_PASSWORD=
 # DB2WORM_SMB_PASSWORD=
@@ -304,6 +306,11 @@ elif [[ "${FORCE_RESTART}" -ne 1 ]]; then
   echo "ERROR: curl is required to verify live /health version after start/restart (install curl or pass --force)." >&2
   rollback_upgrade
   exit 1
+fi
+
+# On RHEL, sudo does not search ${BIN_DIR} (secure_path). An existing file stays untouched.
+if [[ ! -e "${SUDO_LINK}" && ! -L "${SUDO_LINK}" ]]; then
+  ln -s "${BIN_DIR}/db2worm" "${SUDO_LINK}" || true
 fi
 
 UPGRADE_IN_PROGRESS=0

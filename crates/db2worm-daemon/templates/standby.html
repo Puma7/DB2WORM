@@ -142,6 +142,29 @@
                 <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Entfernen{% else %}Delete{% endif %}</button>
               </form>
             </div>
+            {% if !t.promoted_databases.is_empty() %}
+            <details style="margin-top:8px;">
+              <summary class="small" style="cursor:pointer; font-weight:600;">
+                {% if is_de %}Hauptserver läuft wieder: erneut spiegeln{% else %}Main server is back: mirror again{% endif %}
+              </summary>
+              <form method="post" action="/restore/tasks/mirror-again" style="margin-top:6px; padding:8px; border:1px solid var(--border); border-radius:6px;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ t.id }}" />
+                <div class="field" style="margin-bottom:6px;">
+                  <label class="field-label small" for="mirror_again_db_{{ t.id }}">{% if is_de %}Übernommene Datenbank{% else %}Promoted database{% endif %}</label>
+                  <select id="mirror_again_db_{{ t.id }}" name="target_db">
+                    {% if t.promoted_databases.len() > 1 %}<option value="">{% if is_de %}Alle{% else %}All{% endif %}</option>{% endif %}
+                    {% for db in t.promoted_databases %}<option value="{{ db }}">{{ db }}</option>{% endfor %}
+                  </select>
+                </div>
+                <label class="check-row small" style="margin-bottom:6px; white-space:normal;">
+                  <input type="checkbox" name="confirm_mirror_again" value="true" required />
+                  <span>{% if is_de %}Ja, auf diesem Server arbeitet niemand mehr mit der Datenbank, und die Spiegelung soll wieder laufen. DB2WORM überschreibt die Datenbank nicht: Du löschst sie selbst auf dem Zielserver, danach entsteht eine neue Kopie.{% else %}Yes, nobody works with the database on this server any more, and the mirror should run again. DB2WORM does not overwrite the database: you drop it on the target server yourself, then a new copy is built.{% endif %}</span>
+                </label>
+                <button type="submit" class="btn btn-secondary btn-sm">{% if is_de %}Erneut spiegeln{% else %}Mirror Again{% endif %}</button>
+              </form>
+            </details>
+            {% endif %}
             {% if t.can_promote %}
             <details style="margin-top:8px;">
               <summary class="small" style="cursor:pointer; color:var(--err); font-weight:600;">
