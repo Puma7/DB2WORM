@@ -277,14 +277,16 @@ pub(super) async fn check_copy_folder_handler(
     req.local_copy.apply_to(&mut job.options);
 
     let st = Arc::clone(&state);
-    let check = tokio::task::spawn_blocking(move || copy_folder_notes(&st, &cfg, &job, locale));
+    let op_id = OperationId::new();
+    let check =
+        tokio::task::spawn_blocking(move || copy_folder_notes(&st, &cfg, &job, locale, op_id));
     let notes = match tokio::time::timeout(COPY_FOLDER_CHECK_TIMEOUT, check).await {
         Ok(Ok(notes)) => notes,
         _ => vec![ServerSpaceNote {
             text: say!(
                 locale,
-                "Der Ordner antwortet nicht. Bitte Laufwerk oder Netzwerkverbindung prüfen.",
-                "The folder does not answer. Check the drive or the network connection."
+                "Der Ordner antwortet nicht. Bitte Laufwerk oder Netzwerkverbindung prüfen (op={op_id}).",
+                "The folder does not answer. Check the drive or the network connection (op={op_id})."
             ),
             is_warning: true,
         }],
@@ -299,13 +301,14 @@ fn copy_folder_notes(
     cfg: &DaemonConfig,
     job: &BackupJobConfig,
     locale: Locale,
+    op_id: OperationId,
 ) -> Vec<ServerSpaceNote> {
     let note = |text: String, is_warning: bool| ServerSpaceNote { text, is_warning };
     let Some(target) = job.options.local_copy_target() else {
         let text = say!(
             locale,
-            "Bitte zuerst einen Ordner eintragen.",
-            "Enter a folder first."
+            "Bitte zuerst einen Ordner eintragen (op={op_id}).",
+            "Enter a folder first (op={op_id})."
         );
         return vec![note(text, true)];
     };
@@ -313,8 +316,8 @@ fn copy_folder_notes(
     if !target.root.is_absolute() {
         let text = say!(
             locale,
-            "Bitte den vollständigen Pfad eintragen, zum Beispiel D:\\Backup.",
-            "Enter the full path, for example D:\\Backup."
+            "Bitte den vollständigen Pfad eintragen, zum Beispiel D:\\Backup (op={op_id}).",
+            "Enter the full path, for example D:\\Backup (op={op_id})."
         );
         return vec![note(text, true)];
     }
@@ -323,12 +326,11 @@ fn copy_folder_notes(
     {
         let text = say!(
             locale,
-            "Dieser Ordner geht nicht: Er liegt im Backup-Speicher selbst oder im temporären Arbeitsordner. Bitte einen Ordner auf einem anderen Laufwerk wählen.",
-            "This folder cannot be used: {reason}."
+            "Dieser Ordner geht nicht: Er liegt im Backup-Speicher selbst oder im temporären Arbeitsordner. Bitte einen Ordner auf einem anderen Laufwerk wählen (op={op_id}).",
+            "This folder cannot be used: {reason} (op={op_id})."
         );
         return vec![note(text, true)];
     }
-    let op_id = OperationId::new();
     if let Err(err) = check_copy_folder_writable(&target.root, op_id) {
         let text = say!(
             locale,
@@ -345,15 +347,12 @@ fn copy_folder_notes(
         ),
         false,
     )];
-    let (databases, stored) = {
+    let databases = copied_databases(cfg, job);
+    let stored = if target.only_on_failure {
         let catalog = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
-        let databases = copied_databases(cfg, job, &catalog);
-        let stored = if target.only_on_failure {
-            stored_backups(cfg, &catalog, &databases)
-        } else {
-            Vec::new()
-        };
-        (databases, stored)
+        stored_backups(cfg, &catalog, &databases)
+    } else {
+        Vec::new()
     };
     let plan = preview_copy_cleanup(&target, &databases, &stored);
     let size = |bytes: u64| format!("{:.1} GB", bytes as f64 / GIB as f64);
@@ -400,8 +399,8 @@ fn copy_folder_notes(
         let kept_size = size(plan.kept_bytes);
         let text = say!(
             locale,
-            "Das Größenlimit reicht nicht: Mindestens {kept_size} müssen bleiben, damit sich die Datenbanken wiederherstellen lassen.",
-            "The size limit is too small: at least {kept_size} must stay so that the databases can be restored."
+            "Das Größenlimit reicht nicht: Mindestens {kept_size} müssen bleiben, damit sich die Datenbanken wiederherstellen lassen (op={op_id}).",
+            "The size limit is too small: at least {kept_size} must stay so that the databases can be restored (op={op_id})."
         );
         notes.push(note(text, true));
     }

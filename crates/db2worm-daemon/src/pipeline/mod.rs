@@ -729,7 +729,7 @@ pub use self::benchmark::{
 use self::local_copy::write_local_copy;
 pub(crate) use self::local_copy::{
     CopyDatabase, OfflineStorage, check_copy_folder_writable, clean_copy_folder,
-    preview_copy_cleanup,
+    databases_in_copy_folder, preview_copy_cleanup,
 };
 pub use self::local_copy::{
     LocalCopyContent, LocalCopyTarget, cloud_sync_service, local_copy_folder_conflict,

@@ -302,7 +302,7 @@ class HealthyBackupTests(PageChecks, LabTestCase):
                     expect(page.locator("#local_copy_verify")).to_be_checked()
                     result = page.locator("#copy-folder-check .alert")
                     page.locator("#btn-check-copy-folder").click()
-                    expect(result).to_have_text("Bitte zuerst einen Ordner eintragen.")
+                    expect(result).to_contain_text("Bitte zuerst einen Ordner eintragen")
                     page.locator("#local_backup_copy_dir").fill(folder)
                     page.locator("#btn-check-copy-folder").click()
                     expect(result.first).to_have_text(f"DB2WORM kann in {folder} schreiben.")

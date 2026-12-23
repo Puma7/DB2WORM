@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
@@ -27,9 +27,9 @@ use crate::pipeline::{
     CopyDatabase, LiveRestoreVerifier, LocalCopyTarget, NETWORK_PATH_INTERVAL, OfflineStorage,
     PendingReplayKindFilter, PipelineError, PipelineExecutionOptions, check_network_gate,
     clean_copy_folder, execute_automated_restore_test_with_timelines_and_progress,
-    execute_backup_pipeline_with_options, list_pending_uploads_for_source, observe_network_path,
-    open_configured_storage_with_s3_override, replay_pending_uploads_filtered,
-    replay_pending_uploads_with_options, with_live_network_path,
+    execute_backup_pipeline_with_options, list_pending_uploads_for_source,
+    local_copy_folder_conflict, observe_network_path, open_configured_storage_with_s3_override,
+    replay_pending_uploads_filtered, replay_pending_uploads_with_options, with_live_network_path,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -1495,7 +1495,8 @@ pub async fn execute_scheduled_action_with_job_options(
             Some(BackupKind::Full | BackupKind::Diff)
         )
     {
-        enforce_copy_folder_limits(cfg, catalog, target, op_id).await;
+        let staging = job_opts.staging_root_override.as_deref();
+        enforce_copy_folder_limits(cfg, catalog, target, staging, op_id).await;
     }
 
     if !cancelled_by_operator
@@ -4337,9 +4338,15 @@ async fn enforce_copy_folder_limits(
     cfg: &DaemonConfig,
     catalog: &Mutex<CatalogStore>,
     target: &LocalCopyTarget,
+    staging_override: Option<&Path>,
     op_id: OperationId,
 ) {
     if target.max_gb.is_none() && !target.only_on_failure {
+        return;
+    }
+    // A folder set by hand in the TOML may lie in the backup storage, where the originals are.
+    if let Some(conflict) = local_copy_folder_conflict(cfg, staging_override, &target.root) {
+        warn!(operation_id = %op_id, folder = %target.root.display(), "Copy folder not cleaned: {conflict}");
         return;
     }
     let databases: Vec<CopyDatabase> = cfg
@@ -4975,15 +4982,20 @@ mod tests {
         for age in [9, 0] {
             add(&manifest(age));
         }
-        super::enforce_copy_folder_limits(&cfg, &catalog, &target, op_id).await;
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
         assert_eq!(files(), 4, "no limit");
         target.max_gb = Some(3);
-        super::enforce_copy_folder_limits(&cfg, &catalog, &target, op_id).await;
+        let mut same_folder = cfg.clone();
+        same_folder.storage.local_path = Some(folder.clone());
+        same_folder.storage.subdir = String::new();
+        super::enforce_copy_folder_limits(&same_folder, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 4, "the folder is the backup storage itself");
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
         assert_eq!(files(), 2);
         let events = || catalog.lock().unwrap().list_audit_events(None, 9).unwrap();
         assert!(events().is_empty());
         target.max_gb = Some(1);
-        super::enforce_copy_folder_limits(&cfg, &catalog, &target, op_id).await;
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
         assert_eq!(files(), 2);
         assert_eq!(events()[0].action, "copy_folder.over_limit");
 
@@ -4993,14 +5005,14 @@ mod tests {
         target.max_gb = None;
         target.retention_days = Some(5);
         target.only_on_failure = true;
-        super::enforce_copy_folder_limits(&cfg, &catalog, &target, op_id).await;
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
         assert_eq!(files(), 2, "the storage has nothing newer");
         catalog
             .lock()
             .unwrap()
             .record_backup(&cfg.storage.target_id, "shop/FULL/x.7z", &manifest(0))
             .unwrap();
-        super::enforce_copy_folder_limits(&cfg, &catalog, &target, op_id).await;
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
         assert_eq!(files(), 0);
     }
 

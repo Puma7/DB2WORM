@@ -428,7 +428,32 @@ type Copy = (PathBuf, BackupManifest);
 
 /// All complete copies of `database`, with their folders.
 fn list_copies(target: &LocalCopyTarget, database: &CopyDatabase) -> Vec<Copy> {
-    let database_dir = target.database_dir(&database.name);
+    let mut copies = read_copies(&target.database_dir(&database.name));
+    copies.retain(|(_, manifest)| database.owns(manifest));
+    copies
+}
+
+/// The databases that have copies in the folder.
+pub(crate) fn databases_in_copy_folder(target: &LocalCopyTarget) -> Vec<CopyDatabase> {
+    let dirs: Vec<PathBuf> = if target.subfolder_per_database {
+        std::fs::read_dir(&target.root)
+            .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+            .unwrap_or_default()
+    } else {
+        vec![target.root.clone()]
+    };
+    let mut databases = Vec::new();
+    for (_, manifest) in dirs.iter().flat_map(|dir| read_copies(dir)) {
+        let database = CopyDatabase::of(&manifest);
+        if !databases.contains(&database) {
+            databases.push(database);
+        }
+    }
+    databases
+}
+
+/// Complete copies below the folder that holds `FULL`, `DIFF` and `LOG`.
+fn read_copies(database_dir: &Path) -> Vec<Copy> {
     let mut copies = Vec::new();
     for kind in [BackupKind::Full, BackupKind::Diff, BackupKind::Log] {
         let dir = database_dir.join(kind.as_str());
@@ -453,10 +478,7 @@ fn list_copies(target: &LocalCopyTarget, database: &CopyDatabase) -> Vec<Copy> {
             else {
                 continue;
             };
-            if manifest.manifest_file_name() == name
-                && manifest.backup_kind == kind
-                && database.owns(&manifest)
-            {
+            if manifest.manifest_file_name() == name && manifest.backup_kind == kind {
                 // Copies written by older versions carry the lock of the file on the NAS.
                 manifest.worm_lock_until_utc = None;
                 copies.push((dir.clone(), manifest));
@@ -538,6 +560,26 @@ fn plan_cleanup(
             m
         }));
     }
+    let expire = |limits| {
+        let mut expired = expired_copies(&manifests, limits, now);
+        if target.only_on_failure {
+            // Another emergency copy is no replacement: the newer FULL must be in the storage.
+            let is_superseded = |copy: &BackupManifest| {
+                let database = CopyDatabase::of(copy);
+                stored.iter().any(|m| {
+                    m.backup_kind == BackupKind::Full
+                        && m.created_at_utc > copy.created_at_utc
+                        && database.owns(m)
+                })
+            };
+            for (_, copy) in copies {
+                if expired.contains(&copy.backup_id) && !is_superseded(copy) {
+                    expired.remove(&copy.backup_id);
+                }
+            }
+        }
+        expired
+    };
     let kept_bytes = |expired: &HashSet<BackupId>| -> u64 {
         copies
             .iter()
@@ -546,7 +588,7 @@ fn plan_cleanup(
             .sum()
     };
     let (full_days, diff_log_days) = target.limits();
-    let mut expired = expired_copies(&manifests, (full_days, diff_log_days), now);
+    let mut expired = expire((full_days, diff_log_days));
     let max_bytes = target
         .max_gb
         .filter(|gb| *gb > 0)
@@ -565,7 +607,7 @@ fn plan_cleanup(
         for days in (1..=start).rev() {
             let shorter = |limit: Option<u32>| Some(limit.map_or(days, |limit| limit.min(days)));
             let limits = (shorter(full_days), shorter(diff_log_days));
-            let candidate = expired_copies(&manifests, limits, now);
+            let candidate = expire(limits);
             if kept_bytes(&candidate) < kept_bytes(&expired) {
                 expired = candidate;
             }
@@ -1029,6 +1071,13 @@ mod tests {
         };
         let backups = [(Full, 9), (Log, 8), (Log, 2)];
         assert_eq!(kept_after(&target, &backups, 1, &[]).0, backups);
+        // A newer emergency copy does not count, only a FULL in the storage.
+        let outage = [(Full, 9), (Full, 0)];
+        assert_eq!(kept_after(&target, &outage, 1, &[]).0, outage);
+        assert_eq!(
+            kept_after(&target, &outage, 1, &[manifest(Full, 10)]).0,
+            outage
+        );
         let stored = [manifest(Full, 3), manifest(Full, 0)];
         let kept = kept_after(&target, &backups, 1, &stored).0;
         assert_eq!(kept, [(Log, 2)]);
@@ -1062,6 +1111,24 @@ mod tests {
         let expected = manifest(BackupKind::Full, 0).archive_sha256;
         let err = check_written(&mut file, &expected).unwrap_err();
         assert!(err.contains("damaged while writing"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn databases_are_found_by_their_copies() {
+        for is_split in [true, false] {
+            let mut folder = Folder::new(None);
+            folder.target.subfolder_per_database = is_split;
+            assert_eq!(databases_in_copy_folder(&folder.target), []);
+            let full = manifest(BackupKind::Full, 0);
+            let mut other = manifest(BackupKind::Full, 0);
+            other.database_name = "erp".to_string();
+            for m in [&full, &manifest(BackupKind::Log, 0), &other] {
+                folder.copy(m).await.unwrap();
+            }
+            let found = databases_in_copy_folder(&folder.target);
+            assert_eq!(found.len(), 2);
+            assert!(found.contains(&CopyDatabase::of(&full)));
+        }
     }
 
     #[test]

@@ -13,7 +13,7 @@ use crate::jobs::{
     ArchiveFormat, BackupJobConfig, DatabaseSelectionMode, DbmsConnectionConfig,
     estimate_daemon_worm_locked_space,
 };
-use crate::pipeline::{CopyDatabase, cloud_sync_service};
+use crate::pipeline::{CopyDatabase, cloud_sync_service, databases_in_copy_folder};
 use crate::producers::build_source_id;
 
 /// Working space as a percentage of the database size: the native backup plus its archive.
@@ -251,11 +251,7 @@ pub fn copy_folder_need(
 
 /// The databases of a job, as their copies name them.
 #[must_use]
-pub(crate) fn copied_databases(
-    cfg: &DaemonConfig,
-    job: &BackupJobConfig,
-    catalog: &CatalogStore,
-) -> Vec<CopyDatabase> {
+pub(crate) fn copied_databases(cfg: &DaemonConfig, job: &BackupJobConfig) -> Vec<CopyDatabase> {
     let Some(conn) = cfg
         .connections
         .iter()
@@ -265,7 +261,21 @@ pub(crate) fn copied_databases(
     };
     let names = match job.selection_mode {
         DatabaseSelectionMode::Selected => job.selected_databases.clone(),
-        DatabaseSelectionMode::AllNonSystem => databases_of_server(job, conn, catalog),
+        // The catalog does not know databases whose backups never reached the storage.
+        DatabaseSelectionMode::AllNonSystem => {
+            let Some(target) = job.options.local_copy_target() else {
+                return Vec::new();
+            };
+            let server = conn.to_database_target("", &job.options);
+            let mut found = databases_in_copy_folder(&target);
+            found.retain(|db| {
+                db.engine == server.engine
+                    && db.source_id.as_deref().is_some_and(|source| {
+                        source.eq_ignore_ascii_case(&build_source_id(&server, &db.name))
+                    })
+            });
+            return found;
+        }
     };
     names
         .into_iter()
@@ -407,6 +417,58 @@ mod tests {
         }
         cfg.jobs[0].enabled = false;
         assert!(staging_shortages(&cfg, Some(&catalog)).is_empty());
+    }
+
+    #[test]
+    fn a_job_for_all_databases_finds_copies_that_the_catalog_does_not_know() {
+        let (dir, mut cfg) = setup(&["shop"]);
+        let root = dir.path().join("copies");
+        cfg.jobs[0].options.local_backup_copy_dir = Some(root.clone());
+        let target = cfg.connections[0].to_database_target("shop", &cfg.jobs[0].options);
+        let add = |name: &str, source_id: String| {
+            let created = chrono::Utc::now();
+            let backup_id = db2worm_core::BackupId::new();
+            let base = db2worm_core::BackupManifest::build_base_name(
+                name,
+                BackupKind::Full,
+                created,
+                backup_id,
+            );
+            let manifest: db2worm_core::BackupManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema_version": db2worm_core::MANIFEST_SCHEMA_VERSION,
+                    "backup_id": backup_id,
+                    "engine": "mssql",
+                    "database_name": name,
+                    "backup_kind": BackupKind::Full,
+                    "is_copy_only": true,
+                    "created_at_utc": created,
+                    "created_at_epoch": created.timestamp(),
+                    "archive_file_name": format!("{base}.7z"),
+                    "archive_size_bytes": 1,
+                    "archive_sha256": "0".repeat(64),
+                    "original_file_name": "x.bak",
+                    "original_size_bytes": 1,
+                    "encrypted": false,
+                    "header_encrypted": false,
+                    "compression_level": 1,
+                    "server_free_bytes": 1,
+                    "worm_level_at_upload": db2worm_core::WormProtectionLevel::Standard,
+                    "tool_version": "1.0.0",
+                    "source_id": source_id,
+                }))
+                .unwrap();
+            let folder = root.join(name).join("FULL");
+            std::fs::create_dir_all(&folder).unwrap();
+            let json = manifest.to_pretty_json().unwrap();
+            std::fs::write(folder.join(manifest.manifest_file_name()), json).unwrap();
+        };
+        add("shop", build_source_id(&target, "shop"));
+        add("erp", "mssql:other:default:-:erp".to_string());
+        let selected = copied_databases(&cfg, &cfg.jobs[0]);
+        assert_eq!(selected.len(), 1);
+        cfg.jobs[0].selection_mode = DatabaseSelectionMode::AllNonSystem;
+        assert_eq!(copied_databases(&cfg, &cfg.jobs[0]), selected);
     }
 
     #[test]

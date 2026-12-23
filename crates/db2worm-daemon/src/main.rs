@@ -3444,6 +3444,7 @@ mod tests {
             let (ok, notes) = check(folder).await;
             assert_eq!(ok, is_ok, "{notes}");
             assert!(notes.contains(text), "{notes}");
+            assert!(is_ok || notes.contains("(op="), "{notes}");
         }
         assert!(!copy_folder.exists());
         assert!(copies.schedule.restore_tested_elsewhere);
