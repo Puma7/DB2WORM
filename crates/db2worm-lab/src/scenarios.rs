@@ -12,8 +12,8 @@ use db2worm_core::{
     WormProtectionLevel, sanitize_identifier, sha256_file,
 };
 use db2worm_daemon::{
-    ActionRunSummary, AppState, ArchiveFormat, BackupJobConfig, BenchmarkSampleSource,
-    BrokenChainBehavior, ChosenBenchmarkSetting, CompressionBenchmarkRecord,
+    ActionRunSummary, AppState, ArchiveFormat, BackupJobConfig, BenchmarkProfileSpec,
+    BenchmarkSampleSource, BrokenChainBehavior, ChosenBenchmarkSetting, CompressionBenchmarkRecord,
     CompressionBenchmarkStore, CompressionOptions, CompressionPriority, DaemonConfig,
     DatabaseSelectionMode, DatabaseTargetConfig, DbmsConnectionConfig, DetectedEngineKind,
     JobOptionsConfig, JobScheduleConfig, OperatingMode, PendingUploadRecord, PostgreSqlBackupMode,
@@ -21,8 +21,8 @@ use db2worm_daemon::{
     StandbyStateStore, Theme, UploadAbBenchmarkReport, UploadBenchmarkRunResult,
     UploadBenchmarkStore, UploadSpeedEstimate, UploadSpeedSource, WatcherStatusSnapshot,
     add_time_estimates, build_router, capture_config_snapshot, compute_profile_metrics,
-    diagnose_upload_bottleneck, make_detected, save_admin_token_in_vault, save_observed_worm_level,
-    save_secret, select_recommendation,
+    diagnose_upload_bottleneck, format_spec_label, make_detected, save_admin_token_in_vault,
+    save_observed_worm_level, save_secret, select_recommendation,
 };
 use db2worm_storage::{NasVendorProfile, Smb3NegotiatedInfo, TransferDirection};
 use serde::{Deserialize, Serialize};
@@ -913,6 +913,7 @@ impl LabSandbox {
                     lzlab_version: None,
                     lzlab_sha256_prefix: None,
                     lzlab_simd_path: None,
+                    matrix: None,
                 };
                 let mut new_results = vec![
                     compute_profile_metrics(
@@ -1023,8 +1024,10 @@ impl LabSandbox {
                     lzlab_version: None,
                     lzlab_sha256_prefix: None,
                     lzlab_simd_path: None,
+                    matrix: None,
                 };
-                CompressionBenchmarkStore::save(&data_dir, &[new_rec, old_rec])
+                let matrix_rec = sample_matrix_record(&old_rec, now - Duration::days(20));
+                CompressionBenchmarkStore::save(&data_dir, &[new_rec, matrix_rec, old_rec])
                     .map_err(|e| format!("seed lab compression benchmarks: {e}"))?;
                 seed_sample_upload_benchmark(&data_dir, now - Duration::hours(4))?;
             }
@@ -1796,6 +1799,151 @@ impl LabSandbox {
     #[must_use]
     pub fn count_worm_files(&self) -> (usize, usize) {
         count_files_recursive(&self.worm_dir)
+    }
+}
+
+/// A full benchmark with plausible numbers: slower and smaller from level to level.
+fn sample_matrix_record(
+    base: &CompressionBenchmarkRecord,
+    created_at_utc: DateTime<Utc>,
+) -> CompressionBenchmarkRecord {
+    use db2worm_core::{LzLabCodec, LzLabProfile};
+    use db2worm_daemon::benchmark_matrix::{
+        BenchmarkMatrix, PackFamily, ThreadTest, find_sweet_spot, seven_zip_specs,
+    };
+    const SAMPLE: u64 = 256 * 1024 * 1024;
+    // Profile, size in percent and speed in MiB/s for LZ4, Fast 1 and Zstd 1 to 5.
+    let lzlab: [(LzLabProfile, [(f64, f64); 7]); 3] = [
+        (
+            LzLabProfile::Compact,
+            [
+                (46.0, 610.0),
+                (37.5, 560.0),
+                (35.1, 505.0),
+                (34.4, 470.0),
+                (33.9, 405.0),
+                (33.7, 340.0),
+                (33.2, 260.0),
+            ],
+        ),
+        (
+            LzLabProfile::Lean,
+            [
+                (46.0, 600.0),
+                (37.6, 555.0),
+                (35.2, 500.0),
+                (34.5, 468.0),
+                (34.0, 400.0),
+                (33.8, 335.0),
+                (33.3, 255.0),
+            ],
+        ),
+        (
+            LzLabProfile::Utf16,
+            [
+                (0.0, 0.0),
+                (34.6, 500.0),
+                (31.0, 455.0),
+                (30.2, 430.0),
+                (29.9, 350.0),
+                (29.8, 290.0),
+                (29.1, 215.0),
+            ],
+        ),
+    ];
+    let seven_zip = [
+        (100.1, 900.0),
+        (31.2, 72.0),
+        (30.1, 55.0),
+        (28.0, 27.0),
+        (27.4, 21.0),
+        (25.9, 12.0),
+        (36.9, 78.0),
+        (35.8, 74.0),
+        (34.7, 31.0),
+    ];
+    let row = |spec: BenchmarkProfileSpec, (size, speed): (f64, f64), threads| {
+        let mut row = compute_profile_metrics(
+            spec.format,
+            spec.level,
+            SAMPLE,
+            (SAMPLE as f64 * size / 100.0) as u64,
+            (256_000.0 / speed) as u64,
+            147,
+        );
+        row.label = format_spec_label(&spec);
+        row.lzlab_profile = spec.lzlab_profile;
+        row.lzlab_codec = spec.lzlab_codec;
+        row.parity_k = spec.parity_k;
+        row.can_encrypt = true;
+        row.threads = Some(threads);
+        row.cpu_percent = Some((f64::from(threads) * 11.5 + 4.0).min(98.0));
+        row
+    };
+    let mut results = Vec::new();
+    for (profile, values) in lzlab {
+        for (index, value) in values.into_iter().enumerate().filter(|(_, v)| v.1 > 0.0) {
+            let (codec, level) = match index {
+                0 => (LzLabCodec::Lz4, 2),
+                1 => (LzLabCodec::ZstdFast1, 2),
+                n => (LzLabCodec::Zstd, n as u8 - 1),
+            };
+            let spec = BenchmarkProfileSpec {
+                format: ArchiveFormat::LzLab,
+                level,
+                lzlab_profile: Some(profile),
+                lzlab_codec: Some(codec),
+                parity_k: Some(32),
+            };
+            results.push(row(spec, value, 4));
+        }
+    }
+    results.extend(
+        seven_zip_specs()
+            .into_iter()
+            .zip(seven_zip)
+            .map(|(spec, value)| row(spec, value, 8)),
+    );
+    let upload_speed = UploadSpeedEstimate {
+        mb_per_sec: 37.5,
+        source: UploadSpeedSource::Manual,
+        measured_at_utc: created_at_utc,
+    };
+    let sweet_spot = find_sweet_spot(&results, 147, Some(&upload_speed), true);
+    let tests = |family, speeds: [f64; 5], best: u8| {
+        [1u8, 2, 4, 6, 8]
+            .into_iter()
+            .zip(speeds)
+            .map(move |(threads, mib_per_sec)| ThreadTest {
+                family,
+                threads,
+                mib_per_sec,
+                cpu_percent: Some((f64::from(threads) * 11.5 + 4.0).min(98.0)),
+                chosen: threads == best,
+            })
+    };
+    CompressionBenchmarkRecord {
+        id: OperationId::new(),
+        created_at_utc,
+        sample_size_bytes: SAMPLE,
+        projected_db_gb: 147,
+        threads: 4,
+        recommendation: select_recommendation(&results, 147),
+        results,
+        upload_speed: Some(upload_speed),
+        lzlab_version: Some("0.9.0".to_string()),
+        matrix: Some(BenchmarkMatrix {
+            thread_tests: tests(PackFamily::LzLab, [160.0, 300.0, 470.0, 495.0, 505.0], 4)
+                .chain(tests(
+                    PackFamily::SevenZip,
+                    [12.0, 23.0, 42.0, 59.0, 72.0],
+                    8,
+                ))
+                .collect(),
+            skipped: Vec::new(),
+            sweet_spot,
+        }),
+        ..base.clone()
     }
 }
 

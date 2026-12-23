@@ -1,5 +1,5 @@
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -10,11 +10,15 @@ use db2worm_archiver::{
 };
 use db2worm_core::{
     LZLAB_DEFAULT_PARITY_K, LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_ZSTD_LEVEL, Locale, LzLabCodec,
-    LzLabProfile, OperationId, SecretString, atomic_replace_file, is_valid_lzlab_parity_k,
+    LzLabProfile, OperationId, SecretString, atomic_replace_file, available_space_bytes,
+    is_valid_lzlab_parity_k,
 };
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
+use crate::benchmark_matrix::{
+    BenchmarkMatrix, PackFamily, find_sweet_spot, run_matrix, sweet_spot_text,
+};
 use crate::config::DaemonConfig;
 use crate::config::ensure_lzlab_self_tested;
 use crate::jobs::{ArchiveFormat, CompressionPriority};
@@ -27,10 +31,12 @@ pub const MAX_BENCHMARK_HISTORY_ENTRIES: usize = 50;
 /// Default synthetic sample size in MiB for CLI & UI benchmark runs.
 pub const DEFAULT_SAMPLE_MIB: u64 = 32;
 pub const MIN_SAMPLE_MIB: u64 = 1;
-/// Maximum sample size allowed from the CLI (`--sample-mib`).
-pub const MAX_SAMPLE_MIB: u64 = 128;
-/// Maximum sample size allowed from the Web UI API.
-pub const MAX_WEB_SAMPLE_MIB: u64 = 64;
+/// Default sample size of the full benchmark. Smaller samples keep only a few threads busy.
+pub const DEFAULT_FULL_SAMPLE_MIB: u64 = 256;
+/// Maximum sample size allowed from the CLI (`--sample-mib`) and the Web UI.
+pub const MAX_SAMPLE_MIB: u64 = 1024;
+/// Fastest upload that can be entered by hand, in Mbit/s.
+pub const MAX_UPLOAD_MBIT_S: f64 = 100_000.0;
 /// Default target database size (GiB) used to project archive size and wall-clock duration.
 pub const DEFAULT_PROJECTED_DB_GB: u64 = 120;
 pub const MIN_PROJECTED_DB_GB: u64 = 1;
@@ -40,13 +46,19 @@ pub const TIMEOUT_WARNING_MINUTES: f64 = 210.0;
 /// Maximum projected full compression duration (minutes) eligible for automatic recommendation.
 pub const RECOMMENDATION_MAX_MINUTES: f64 = 90.0;
 /// Per-profile safety timeout so a single slow level never hangs a benchmark indefinitely.
+/// Samples above [`TIMEOUT_SAMPLE_MIB`] get proportionally more.
 pub const MAX_BENCHMARK_PROFILE_TIMEOUT_SECS: u64 = 180;
 /// Maximum thread count permitted from the Web UI benchmark endpoint.
 pub const MAX_WEB_BENCHMARK_THREADS: u8 = 8;
 
+/// Largest sample that has to be packed within [`MAX_BENCHMARK_PROFILE_TIMEOUT_SECS`].
+const TIMEOUT_SAMPLE_MIB: u64 = 128;
+
 const MIB: u64 = 1024 * 1024;
 const SAMPLE_PAGE_BYTES: usize = 8 * 1024;
 const IO_SLICE_BYTES: usize = 64 * 1024;
+/// Block size in which a sample is taken from an existing file; also the block size of LZLab.
+const SAMPLE_BLOCK_BYTES: u64 = 4 * MIB;
 const EPHEMERAL_BENCHMARK_KEY_PREFIX: &str = "DB2WORM-BENCH-";
 
 static STORE_LOCK: Mutex<()> = Mutex::new(());
@@ -254,6 +266,12 @@ pub struct BenchmarkProfileResult {
     pub sidecar_size_bytes: u64,
     #[serde(default)]
     pub audit_ms: u64,
+    /// Threads of this row, if they differ from the rest of the run (full benchmark).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threads: Option<u8>,
+    /// Average CPU load of the whole server while packing (full benchmark).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f64>,
 }
 
 /// Automatic recommendation derived from benchmark metrics.
@@ -332,6 +350,36 @@ pub struct CompressionBenchmarkRecord {
     pub lzlab_sha256_prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lzlab_simd_path: Option<String>,
+    /// Set by the full benchmark.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matrix: Option<BenchmarkMatrix>,
+}
+
+impl CompressionBenchmarkRecord {
+    /// The row that this run suggests first: the sweet spot of a full benchmark, otherwise the
+    /// recommendation.
+    #[must_use]
+    pub fn suggested_row(&self) -> Option<&BenchmarkProfileResult> {
+        match self.matrix.as_ref().and_then(|m| m.sweet_spot.as_ref()) {
+            Some(spec) => self.results.iter().find(|r| r.matches_spec(spec)),
+            None => self.results.iter().find(|r| {
+                !r.is_beta
+                    && r.format == self.recommendation.format
+                    && r.level == self.recommendation.level
+            }),
+        }
+    }
+
+    #[must_use]
+    pub fn suggested_label(&self) -> String {
+        match &self.matrix {
+            Some(_) => self.suggested_row().map(|r| r.label.clone()),
+            None => None,
+        }
+        .unwrap_or_else(|| {
+            format_profile_label(self.recommendation.format, self.recommendation.level)
+        })
+    }
 }
 
 /// Input parameters for a compression benchmark run.
@@ -352,6 +400,40 @@ pub struct CompressionBenchmarkRequest {
     pub lzlab: Option<LzLabArchiver>,
     /// When `true` and `lzlab` is `Some`, appends the standard LZLab comparison matrix (Zstd 2 / Fast 1 / LZ4).
     pub include_lzlab: bool,
+    /// Measures the matrix of methods and levels instead of `profiles`.
+    pub full: bool,
+    /// Finds the thread count itself instead of using `threads` (full benchmark only).
+    pub auto_threads: bool,
+    /// Upload speed entered by hand in Mbit/s; replaces a measured one.
+    pub upload_mbit_s: Option<f64>,
+}
+
+/// Progress reports and cancellation of a benchmark run.
+#[derive(Default)]
+pub struct BenchmarkControl<'a> {
+    pub cancel: Option<&'a crate::JobCancelHandle>,
+    pub on_progress: Option<&'a (dyn Fn(String) + Send + Sync)>,
+}
+
+impl BenchmarkControl<'_> {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancel
+            .is_some_and(crate::JobCancelHandle::is_cancelled)
+    }
+
+    pub(crate) fn report(&self, detail: String) {
+        if let Some(report) = self.on_progress {
+            report(detail);
+        }
+    }
+
+    fn hooks(&self) -> ArchiveProgressHooks<'static> {
+        ArchiveProgressHooks {
+            cancel_flag: self.cancel.map(crate::JobCancelHandle::cancel_flag),
+            cancel_notify: self.cancel.map(crate::JobCancelHandle::cancel_notify),
+            ..ArchiveProgressHooks::default()
+        }
+    }
 }
 
 impl Default for CompressionBenchmarkRequest {
@@ -369,6 +451,9 @@ impl Default for CompressionBenchmarkRequest {
             profiles: default_benchmark_profiles(),
             lzlab: None,
             include_lzlab: false,
+            full: false,
+            auto_threads: false,
+            upload_mbit_s: None,
         }
     }
 }
@@ -396,7 +481,10 @@ pub fn validate_benchmark_request(
             req.threads
         ));
     }
-    if req.profiles.is_empty() {
+    if let Some(mbit) = req.upload_mbit_s {
+        manual_upload_speed(mbit)?;
+    }
+    if req.profiles.is_empty() && !req.full {
         return Err("at least one compression profile is required".to_string());
     }
     for p in &req.profiles {
@@ -449,6 +537,225 @@ pub fn validate_benchmark_request(
         }
     }
     Ok(())
+}
+
+const FIRST_NAMES: [&str; 16] = [
+    "Anna",
+    "Bernd",
+    "Claudia",
+    "Dieter",
+    "Elif",
+    "Frank",
+    "Greta",
+    "Hannes",
+    "Ines",
+    "Jürgen",
+    "Katharina",
+    "Lukas",
+    "Mehmet",
+    "Nora",
+    "Oliver",
+    "Petra",
+];
+const LAST_NAMES: [&str; 16] = [
+    "Schmidt",
+    "Müller",
+    "Yılmaz",
+    "Hoffmann",
+    "Wagner",
+    "Kowalski",
+    "Becker",
+    "Schulz",
+    "Krüger",
+    "Hartmann",
+    "Lange",
+    "Vogel",
+    "Friedrich",
+    "Keller",
+    "Günther",
+    "Weiß",
+];
+const PRODUCT_WORDS: [&str; 24] = [
+    "Kabel",
+    "Adapter",
+    "schwarz",
+    "Edelstahl",
+    "Schraube",
+    "Set",
+    "Halter",
+    "klein",
+    "groß",
+    "Lampe",
+    "LED",
+    "Filter",
+    "Ersatzteil",
+    "Original",
+    "Dichtung",
+    "weiß",
+    "Motor",
+    "Pumpe",
+    "Rohr",
+    "flexibel",
+    "Gehäuse",
+    "Aluminium",
+    "Sensor",
+    "Batterie",
+];
+
+/// Small xorshift generator: the sample must be the same on every server.
+struct SampleRng(u64);
+
+impl SampleRng {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    fn below(&mut self, limit: u64) -> u64 {
+        (self.next() >> 16) % limit
+    }
+
+    fn pick(&mut self, words: &[&'static str]) -> &'static str {
+        words[self.below(words.len() as u64) as usize]
+    }
+}
+
+fn push_utf16(row: &mut Vec<u8>, text: &str) {
+    row.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+}
+
+/// Writes a sample that is laid out like the data files of SQL Server: 8 KiB pages with header, rows
+/// and slot array, filled with order lines, addresses and articles in UTF-16, index keys, GUIDs and
+/// images. Profiles and levels differ on it, unlike on [`generate_realistic_db_sample`], whose
+/// numbers older runs were measured with.
+pub fn generate_sql_sample(path: &Path, size_bytes: u64) -> Result<(), String> {
+    const PAGE_HEADER: usize = 96;
+    let file = File::create(path).map_err(|e| format!("create sample file: {e}"))?;
+    let mut file = std::io::BufWriter::with_capacity(MIB as usize, file);
+    let mut rng = SampleRng(0x5EED_2026_1223_CAFE);
+    let mut page = [0u8; SAMPLE_PAGE_BYTES];
+    let mut row = Vec::with_capacity(512);
+    let mut row_id: u32 = 100_000;
+    let mut clock: u32 = 40_000_000;
+    let mut table = 0u64;
+    let mut written = 0u64;
+    let mut page_no: u32 = 0;
+    while written < size_bytes {
+        // Tables are stored in extents of eight pages.
+        if page_no.is_multiple_of(8) {
+            table = rng.below(20);
+        }
+        page.fill(0);
+        page[0] = 1;
+        page[1] = if table < 16 { 1 } else { 2 };
+        page[24..28].copy_from_slice(&((table as u32 + 1) * 7_919).to_le_bytes());
+        page[32..36].copy_from_slice(&page_no.to_le_bytes());
+        // Checksum of the page.
+        page[60..64].copy_from_slice(&(rng.next() as u32).to_le_bytes());
+        let mut slots: usize = 0;
+        let mut pos = PAGE_HEADER;
+        // Pages are rarely full; a few are empty.
+        let fill = if rng.below(25) == 0 {
+            0
+        } else {
+            70 + rng.below(31) as usize
+        };
+        let limit = PAGE_HEADER + (SAMPLE_PAGE_BYTES - PAGE_HEADER) * fill / 100;
+        loop {
+            row.clear();
+            row_id = row_id.wrapping_add(1);
+            match table {
+                // Order lines: mostly numbers.
+                0..=7 => {
+                    clock = clock.wrapping_add(rng.below(90) as u32);
+                    row.extend([0x10, 0x00, 0x34, 0x00]);
+                    row.extend(row_id.to_le_bytes());
+                    row.extend((row_id / 3).to_le_bytes());
+                    row.extend((rng.below(60_000) as u32).to_le_bytes());
+                    row.extend(clock.to_le_bytes());
+                    row.extend((46_000 + clock / 86_400).to_le_bytes());
+                    row.extend(((rng.below(400) * 50 + 99) as i64 * 100).to_le_bytes());
+                    row.extend((1 + rng.below(6) as u32).to_le_bytes());
+                    row.extend([19, rng.below(4) as u8, 0, 0, 0x09, 0, 0, 0]);
+                }
+                // Customers with addresses.
+                8..=11 => {
+                    row.extend([0x30, 0x00, 0x10, 0x00]);
+                    row.extend(row_id.to_le_bytes());
+                    row.extend((10_000 + rng.below(89_000) as u32).to_le_bytes());
+                    let first = rng.pick(&FIRST_NAMES);
+                    let last = rng.pick(&LAST_NAMES);
+                    push_utf16(&mut row, first);
+                    push_utf16(&mut row, last);
+                    push_utf16(&mut row, &format!("{last}straße {}", 1 + rng.below(180)));
+                    push_utf16(
+                        &mut row,
+                        &format!("{first}.{last}{}@example.com", rng.below(999)),
+                    );
+                    push_utf16(
+                        &mut row,
+                        &format!("+49 {}", 1_500_000_000 + rng.below(199_999_999)),
+                    );
+                }
+                // Articles with descriptions and a GUID.
+                12..=14 => {
+                    row.extend([0x30, 0x00, 0x20, 0x00]);
+                    row.extend(row_id.to_le_bytes());
+                    row.extend(rng.next().to_le_bytes());
+                    row.extend(rng.next().to_le_bytes());
+                    push_utf16(&mut row, &format!("ART-{:06}", rng.below(400_000)));
+                    for _ in 0..6 + rng.below(14) {
+                        push_utf16(&mut row, rng.pick(&PRODUCT_WORDS));
+                        push_utf16(&mut row, " ");
+                    }
+                }
+                // Images and other data that is compressed already.
+                15 => {
+                    while row.len() < 1_000 {
+                        row.extend(rng.next().to_le_bytes());
+                    }
+                }
+                // Index pages: a sorted key and the row it points to.
+                _ => {
+                    row.push(0x16);
+                    row.extend(row_id.to_le_bytes());
+                    row.extend((rng.below(3_000_000) as u32).to_le_bytes());
+                    row.extend([1, 0, (row_id % 200) as u8, 0]);
+                }
+            }
+            slots += 1;
+            let slot_at = SAMPLE_PAGE_BYTES - 2 * slots;
+            if pos + row.len() > limit.min(slot_at) {
+                break;
+            }
+            page[pos..pos + row.len()].copy_from_slice(&row);
+            page[slot_at..slot_at + 2].copy_from_slice(&(pos as u16).to_le_bytes());
+            pos += row.len();
+        }
+        page[22..24].copy_from_slice(&((slots - 1) as u16).to_le_bytes());
+        let to_write = (size_bytes - written).min(SAMPLE_PAGE_BYTES as u64) as usize;
+        file.write_all(&page[..to_write])
+            .map_err(|e| format!("write sample page: {e}"))?;
+        written += to_write as u64;
+        page_no += 1;
+    }
+    file.flush().map_err(|e| format!("flush sample file: {e}"))
+}
+
+/// Upload speed entered by hand.
+pub fn manual_upload_speed(mbit_s: f64) -> Result<UploadSpeedEstimate, String> {
+    if !(1.0..=MAX_UPLOAD_MBIT_S).contains(&mbit_s) {
+        return Err(format!(
+            "upload_mbit_s ({mbit_s}) must be between 1 and {MAX_UPLOAD_MBIT_S:.0}"
+        ));
+    }
+    Ok(UploadSpeedEstimate {
+        mb_per_sec: mbit_s / 8.0,
+        source: UploadSpeedSource::Manual,
+        measured_at_utc: Utc::now(),
+    })
 }
 
 /// Streams a deterministic realistic database page sample (8 KiB pages: 50% relational text/numeric,
@@ -522,6 +829,7 @@ pub fn generate_realistic_db_sample(path: &Path, size_bytes: u64) -> Result<(), 
 }
 
 /// Streams at most `max_bytes` from an existing regular non-empty file read-only into `dst`.
+/// Takes blocks spread evenly over the file: the start of a backup says little about the rest.
 /// Returns `(copied_bytes, basename)`.
 pub fn copy_sample_slice(src: &Path, dst: &Path, max_bytes: u64) -> Result<(u64, String), String> {
     let meta = fs::metadata(src).map_err(|e| format!("stat sample file: {e}"))?;
@@ -541,9 +849,20 @@ pub fn copy_sample_slice(src: &Path, dst: &Path, max_bytes: u64) -> Result<(u64,
     let mut writer = File::create(dst).map_err(|e| format!("create sample slice: {e}"))?;
     let mut buf = vec![0u8; IO_SLICE_BYTES];
     let limit = meta.len().min(max_bytes);
+    let last_block = limit.div_ceil(SAMPLE_BLOCK_BYTES).saturating_sub(1);
+    let skipped = meta.len() - limit;
     let mut copied: u64 = 0;
 
     while copied < limit {
+        if copied.is_multiple_of(SAMPLE_BLOCK_BYTES) && last_block > 0 {
+            let block = copied / SAMPLE_BLOCK_BYTES;
+            let gap = (u128::from(skipped) * u128::from(block) / u128::from(last_block)) as u64;
+            // Whole pages, so that the sample looks like a backup to the block filters.
+            let gap = gap - gap % SAMPLE_PAGE_BYTES as u64;
+            reader
+                .seek(SeekFrom::Start(copied + gap))
+                .map_err(|e| format!("seek in sample file: {e}"))?;
+        }
         let want = (limit - copied).min(buf.len() as u64) as usize;
         let n = reader
             .read(&mut buf[..want])
@@ -639,6 +958,8 @@ pub fn compute_profile_metrics(
         parity_k: None,
         sidecar_size_bytes: 0,
         audit_ms: 0,
+        threads: None,
+        cpu_percent: None,
     }
 }
 
@@ -783,11 +1104,34 @@ impl BenchmarkProfileResult {
     /// `true` when this row was measured with exactly the settings in `spec`.
     #[must_use]
     pub fn matches_spec(&self, spec: &BenchmarkProfileSpec) -> bool {
-        self.format == spec.format
-            && self.level == spec.level
-            && self.lzlab_profile == spec.lzlab_profile
-            && self.lzlab_codec == spec.lzlab_codec
-            && self.parity_k == spec.parity_k
+        self.spec() == *spec
+    }
+
+    /// The settings this row was measured with.
+    #[must_use]
+    pub fn spec(&self) -> BenchmarkProfileSpec {
+        BenchmarkProfileSpec {
+            format: self.format,
+            level: self.level,
+            lzlab_profile: self.lzlab_profile,
+            lzlab_codec: self.lzlab_codec,
+            parity_k: self.parity_k,
+        }
+    }
+
+    fn set_duration(&mut self, duration_ms: u64, sample_bytes: u64, projected_db_gb: u64) {
+        let timed = compute_profile_metrics(
+            self.format,
+            self.level,
+            sample_bytes,
+            self.archive_size_bytes,
+            duration_ms,
+            projected_db_gb,
+        );
+        self.duration_ms = duration_ms;
+        self.throughput_mib_per_sec = timed.throughput_mib_per_sec;
+        self.projected_duration_minutes = timed.projected_duration_minutes;
+        self.exceeds_timeout_budget = timed.exceeds_timeout_budget;
     }
 
     /// Projected minutes for packing plus upload. Without a known speed only packing counts.
@@ -817,10 +1161,10 @@ impl BenchmarkProfileResult {
 /// Totals this close to the best one count as equally fast. A repeated run differs by as much.
 const EQUALLY_FAST_FACTOR: f64 = 1.05;
 /// Archives this close to the smallest one count as equally small.
-const EQUALLY_SMALL_FACTOR: f64 = 1.01;
+pub(crate) const EQUALLY_SMALL_FACTOR: f64 = 1.01;
 /// Without a known upload speed, larger archives than this are no candidates for the fastest
 /// profile: their upload would eat up the time saved while packing.
-const MAX_SIZE_FACTOR_WITHOUT_SPEED: f64 = 1.25;
+pub(crate) const MAX_SIZE_FACTOR_WITHOUT_SPEED: f64 = 1.25;
 
 /// Adds the upload time to `recommendation` and names the profile with the shortest total time.
 ///
@@ -856,6 +1200,7 @@ pub fn add_time_estimates(
             let (from_en, from_de) = match s.source {
                 UploadSpeedSource::Backup => ("the last large backup", "letztes großes Backup"),
                 UploadSpeedSource::Benchmark => ("the upload benchmark", "Upload-Benchmark"),
+                UploadSpeedSource::Manual => ("your entry", "deine Angabe"),
             };
             (
                 format!("Upload at {:.0} MB/s ({from_en}).", s.mb_per_sec),
@@ -904,13 +1249,7 @@ pub fn add_time_estimates(
         )
     };
     Some(FastestBenchmarkProfile {
-        spec: BenchmarkProfileSpec {
-            format: fastest.format,
-            level: fastest.level,
-            lzlab_profile: fastest.lzlab_profile,
-            lzlab_codec: fastest.lzlab_codec,
-            parity_k: fastest.parity_k,
-        },
+        spec: fastest.spec(),
         label: fastest.label.clone(),
         can_encrypt,
         reason_en: format!(
@@ -1122,12 +1461,251 @@ impl Drop for TempDirGuard {
     }
 }
 
+/// At least a fifth of the measured time stays: on a tiny sample both numbers are mostly chance.
+fn without_startup(duration_ms: u64, startup_ms: u64) -> u64 {
+    duration_ms
+        .saturating_sub(startup_ms)
+        .max(duration_ms / 5)
+        .max(1)
+}
+
+/// The sample and the programs that pack it.
+pub(crate) struct PackBench {
+    work_dir: PathBuf,
+    sample_path: PathBuf,
+    sample_size_bytes: u64,
+    projected_db_gb: u64,
+    low_priority: bool,
+    timeout: Duration,
+    password: Option<SecretString>,
+    lzlab: Option<LzLabArchiver>,
+    lzlab_can_encrypt: bool,
+    seven_zip: Option<SevenZipConfig>,
+    /// Time in ms that a program needs whatever the size: process start, self-check, key derivation.
+    startup_ms: Vec<(PackFamily, u64)>,
+}
+
+impl PackBench {
+    /// Measures how long the programs behind `specs` need for next to no data. Projected from a
+    /// sample to a whole database, a start of 0.3 s would otherwise count thousands of times.
+    async fn measure_startup(
+        &mut self,
+        specs: &[BenchmarkProfileSpec],
+        threads: u8,
+        control: &BenchmarkControl<'_>,
+    ) -> Result<(), String> {
+        let tiny_path = self.work_dir.join("startup_sample.bak");
+        fs::write(&tiny_path, [0u8; SAMPLE_PAGE_BYTES])
+            .map_err(|e| format!("create startup sample: {e}"))?;
+        let sample_path = std::mem::replace(&mut self.sample_path, tiny_path);
+        for family in PackFamily::ALL {
+            if !specs.iter().any(|s| PackFamily::of(s.format) == family) {
+                continue;
+            }
+            let mut fastest = u64::MAX;
+            for _ in 0..2 {
+                // A program that fails here fails again below, where the error is reported.
+                if let Ok(run) = self.pack_once(&family.test_spec(), threads, control).await {
+                    fastest = fastest.min(run.duration_ms);
+                }
+            }
+            if fastest != u64::MAX {
+                self.startup_ms.push((family, fastest));
+            }
+        }
+        self.sample_path = sample_path;
+        Ok(())
+    }
+
+    /// Packs the sample once with `spec`. The start of the program does not count.
+    pub(crate) async fn measure(
+        &self,
+        spec: &BenchmarkProfileSpec,
+        threads: u8,
+        control: &BenchmarkControl<'_>,
+    ) -> Result<BenchmarkProfileResult, String> {
+        let mut result = self.pack_once(spec, threads, control).await?;
+        let startup_ms = self
+            .startup_ms
+            .iter()
+            .find(|(family, _)| *family == PackFamily::of(spec.format))
+            .map_or(0, |(_, ms)| *ms);
+        result.set_duration(
+            without_startup(result.duration_ms, startup_ms),
+            self.sample_size_bytes,
+            self.projected_db_gb,
+        );
+        Ok(result)
+    }
+
+    /// Packs the sample once with `spec` and deletes the archive again.
+    async fn pack_once(
+        &self,
+        spec: &BenchmarkProfileSpec,
+        threads: u8,
+        control: &BenchmarkControl<'_>,
+    ) -> Result<BenchmarkProfileResult, String> {
+        let hooks = control.hooks();
+        if spec.format == ArchiveFormat::LzLab {
+            let lz = self.lzlab.as_ref().ok_or_else(|| {
+                "LZLab archiver unavailable for LZLab benchmark profile".to_string()
+            })?;
+            let mut lzlab_cfg = lz.config().clone();
+            lzlab_cfg.max_threads = Some(threads);
+            lzlab_cfg.command_timeout = self.timeout;
+            let lz =
+                LzLabArchiver::new(lzlab_cfg).map_err(|e| format!("init LZLab archiver: {e}"))?;
+            let profile = spec.lzlab_profile.unwrap_or(LzLabProfile::Compact);
+            let codec = spec.lzlab_codec.unwrap_or(LzLabCodec::Zstd);
+            let k = spec.parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
+            let out_lzl = self
+                .work_dir
+                .join(format!("out_{}_l{}.lzl", codec.as_str(), spec.level));
+            let out_lzr = self
+                .work_dir
+                .join(format!("out_{}_l{}.lzr", codec.as_str(), spec.level));
+            let started = Instant::now();
+            let packed = lz
+                .pack_verified_with_codec(
+                    &self.sample_path,
+                    &out_lzl,
+                    &out_lzr,
+                    profile,
+                    codec,
+                    spec.level,
+                    k,
+                    self.password.as_ref().filter(|_| self.lzlab_can_encrypt),
+                    &hooks,
+                )
+                .await
+                .map_err(|e| {
+                    let _ = fs::remove_file(&out_lzl);
+                    let _ = fs::remove_file(&out_lzr);
+                    format!("benchmark profile {} failed: {e}", format_spec_label(spec))
+                })?;
+            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            let _ = fs::remove_file(&out_lzl);
+            let _ = fs::remove_file(&out_lzr);
+
+            let total_bytes = packed
+                .archive_size_bytes
+                .saturating_add(packed.sidecar_size_bytes);
+            let mut m = compute_profile_metrics(
+                ArchiveFormat::LzLab,
+                spec.level,
+                self.sample_size_bytes,
+                total_bytes,
+                duration_ms,
+                self.projected_db_gb,
+            );
+            m.label = format_spec_label(spec);
+            m.is_beta = true;
+            m.can_encrypt = self.lzlab_can_encrypt;
+            m.lzlab_profile = Some(profile);
+            m.lzlab_codec = Some(codec);
+            m.parity_k = Some(k);
+            m.sidecar_size_bytes = packed.sidecar_size_bytes;
+            m.audit_ms = packed.audit_duration_ms;
+            return Ok(m);
+        }
+
+        let base_cfg = self
+            .seven_zip
+            .as_ref()
+            .ok_or_else(|| "7-Zip config missing for 7z/zip benchmark profile".to_string())?;
+        let mut cfg = base_cfg.clone();
+        cfg.format = match spec.format {
+            ArchiveFormat::Zip => ArchiveFormatKind::Zip,
+            ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => {
+                ArchiveFormatKind::SevenZip
+            }
+        };
+        cfg.compression_level = spec.level;
+        cfg.max_threads = Some(threads);
+        cfg.low_priority = self.low_priority;
+        cfg.encrypt_headers = spec.format == ArchiveFormat::SevenZip;
+        cfg.command_timeout = self.timeout;
+        let archiver = SevenZipArchiver::new(cfg)
+            .map_err(|e| format!("init archiver for {:?} L{}: {e}", spec.format, spec.level))?;
+
+        let ext = match spec.format {
+            ArchiveFormat::Zip => "zip",
+            ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => "7z",
+        };
+        let out_archive = self.work_dir.join(format!("out_l{}.{ext}", spec.level));
+        let started = Instant::now();
+        let packed = archiver
+            .compress_files_with_hooks(
+                &self.sample_path,
+                &[],
+                &out_archive,
+                self.password.as_ref(),
+                &hooks,
+            )
+            .await
+            .map_err(|e| {
+                let _ = fs::remove_file(&out_archive);
+                format!("benchmark profile {} failed: {e}", format_spec_label(spec))
+            })?;
+
+        let mut total_bytes = packed.archive_size_bytes;
+        let mut sidecar_bytes = 0u64;
+        let mut audit_ms = 0u64;
+        if let Some(k) = spec.parity_k {
+            let lz = self.lzlab.as_ref().ok_or_else(|| {
+                let _ = fs::remove_file(&out_archive);
+                "LZLab archiver unavailable for .lzf benchmark profile".to_string()
+            })?;
+            let out_lzf = self.work_dir.join(format!("out_l{}.{ext}.lzf", spec.level));
+            let sc = lz
+                .protect_file(&out_archive, &out_lzf, k, &packed.archive_sha256, &hooks)
+                .await
+                .map_err(|e| {
+                    let _ = fs::remove_file(&out_archive);
+                    let _ = fs::remove_file(&out_lzf);
+                    format!("benchmark profile {} failed: {e}", format_spec_label(spec))
+                })?;
+            let _ = fs::remove_file(&out_lzf);
+            sidecar_bytes = sc.sidecar_size_bytes;
+            audit_ms = sc.audit_duration_ms;
+            total_bytes = total_bytes.saturating_add(sidecar_bytes);
+        }
+        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+        let _ = fs::remove_file(&out_archive);
+
+        let mut m = compute_profile_metrics(
+            spec.format,
+            spec.level,
+            self.sample_size_bytes,
+            total_bytes,
+            duration_ms,
+            self.projected_db_gb,
+        );
+        m.label = format_spec_label(spec);
+        m.is_beta = spec.parity_k.is_some();
+        m.parity_k = spec.parity_k;
+        m.sidecar_size_bytes = sidecar_bytes;
+        m.audit_ms = audit_ms;
+        Ok(m)
+    }
+}
+
 /// Runs all requested compression profiles sequentially, deletes temporary archives immediately,
 /// and appends the complete record (including 7-Zip version & hash prefix) to persistent history.
-/// Only an upload speed that fits the storage and connection settings in `cfg` is used.
+/// Without an entered upload speed only one that fits the storage and connection settings in `cfg`
+/// is used.
 pub async fn run_compression_benchmark(
     cfg: &DaemonConfig,
     req: &CompressionBenchmarkRequest,
+) -> Result<CompressionBenchmarkRecord, String> {
+    run_compression_benchmark_with_control(cfg, req, &BenchmarkControl::default()).await
+}
+
+/// Like [`run_compression_benchmark`], with progress reports and cancellation.
+pub async fn run_compression_benchmark_with_control(
+    cfg: &DaemonConfig,
+    req: &CompressionBenchmarkRequest,
+    control: &BenchmarkControl<'_>,
 ) -> Result<CompressionBenchmarkRecord, String> {
     let data_dir = cfg.data_dir.as_path();
     validate_benchmark_request(req, MAX_SAMPLE_MIB)?;
@@ -1135,8 +1713,22 @@ pub async fn run_compression_benchmark(
     let work_dir = data_dir.join("benchmark_tmp").join(op_id.to_string());
     fs::create_dir_all(&work_dir).map_err(|e| format!("create benchmark work dir: {e}"))?;
     let _cleanup = TempDirGuard(work_dir.clone());
+    // The sample, its archive, and room for a second archive while a result is checked.
+    let needed_bytes = req.sample_mib.saturating_mul(3 * MIB);
+    let free_bytes = available_space_bytes(&work_dir).map_err(|e| e.to_string())?;
+    if free_bytes < needed_bytes {
+        return Err(format!(
+            "The benchmark needs {} MiB of free space in the data directory, but only {} MiB are free. Choose a smaller sample or free up space.",
+            needed_bytes / MIB,
+            free_bytes / MIB
+        ));
+    }
 
-    let mut effective_profiles = req.profiles.clone();
+    let mut effective_profiles = if req.full {
+        crate::benchmark_matrix::seven_zip_specs()
+    } else {
+        req.profiles.clone()
+    };
     let wants_lzlab_profiles = (req.include_lzlab && req.lzlab.is_some())
         || effective_profiles
             .iter()
@@ -1155,11 +1747,14 @@ pub async fn run_compression_benchmark(
                 req.priority,
                 CompressionPriority::Low | CompressionPriority::BelowNormal
             );
-            lcfg.command_timeout = Duration::from_secs(MAX_BENCHMARK_PROFILE_TIMEOUT_SECS);
             let lz = LzLabArchiver::new(lcfg).map_err(|e| format!("init LZLab archiver: {e}"))?;
             let st = ensure_lzlab_self_tested(data_dir, &lz).await?;
             lzlab_can_encrypt = st.capabilities.supports_encryption();
-            if req.include_lzlab {
+            if req.full {
+                let mut specs = crate::benchmark_matrix::lzlab_specs(&st.capabilities);
+                specs.append(&mut effective_profiles);
+                effective_profiles = specs;
+            } else if req.include_lzlab {
                 for lzlab_spec in lzlab_profiles_for_caps(&st.capabilities) {
                     if !effective_profiles.contains(&lzlab_spec) {
                         effective_profiles.push(lzlab_spec);
@@ -1201,6 +1796,8 @@ pub async fn run_compression_benchmark(
         (None, "n/a".to_string(), String::new())
     };
 
+    control.report("sample".to_string());
+    let full = req.full;
     let sample_path = work_dir.join("benchmark_sample.bak");
     let max_bytes = req.sample_mib.saturating_mul(MIB);
     let (sample_size_bytes, sample_source) = match req.sample_file.clone() {
@@ -1217,9 +1814,15 @@ pub async fn run_compression_benchmark(
         }
         None => {
             let dst = sample_path.clone();
-            tokio::task::spawn_blocking(move || generate_realistic_db_sample(&dst, max_bytes))
-                .await
-                .map_err(|e| format!("sample generation task failed: {e}"))??;
+            tokio::task::spawn_blocking(move || {
+                if full {
+                    generate_sql_sample(&dst, max_bytes)
+                } else {
+                    generate_realistic_db_sample(&dst, max_bytes)
+                }
+            })
+            .await
+            .map_err(|e| format!("sample generation task failed: {e}"))??;
             (max_bytes, BenchmarkSampleSource::SyntheticDbPages)
         }
     };
@@ -1227,154 +1830,68 @@ pub async fn run_compression_benchmark(
     let ephemeral_pw = req
         .encrypted
         .then(|| SecretString::new(format!("{EPHEMERAL_BENCHMARK_KEY_PREFIX}{op_id}")));
-    let mut results = Vec::with_capacity(effective_profiles.len());
-
-    for (idx, spec) in effective_profiles.iter().enumerate() {
-        if spec.format == ArchiveFormat::LzLab {
-            let lz = lzlab_runner.as_ref().ok_or_else(|| {
-                "LZLab archiver unavailable for LZLab benchmark profile".to_string()
-            })?;
-            let profile = spec.lzlab_profile.unwrap_or(LzLabProfile::Compact);
-            let codec = spec.lzlab_codec.unwrap_or(LzLabCodec::Zstd);
-            let k = spec.parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
-            let out_lzl =
-                work_dir.join(format!("out_{idx}_{}_l{}.lzl", codec.as_str(), spec.level));
-            let out_lzr =
-                work_dir.join(format!("out_{idx}_{}_l{}.lzr", codec.as_str(), spec.level));
-            let started = Instant::now();
-            let packed = lz
-                .pack_verified_with_codec(
-                    &sample_path,
-                    &out_lzl,
-                    &out_lzr,
-                    profile,
-                    codec,
-                    spec.level,
-                    k,
-                    ephemeral_pw.as_ref().filter(|_| lzlab_can_encrypt),
-                    &ArchiveProgressHooks::default(),
-                )
-                .await
-                .map_err(|e| {
-                    let _ = fs::remove_file(&out_lzl);
-                    let _ = fs::remove_file(&out_lzr);
-                    format!("benchmark profile {} failed: {e}", format_spec_label(spec))
-                })?;
-            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-            let _ = fs::remove_file(&out_lzl);
-            let _ = fs::remove_file(&out_lzr);
-
-            let total_bytes = packed
-                .archive_size_bytes
-                .saturating_add(packed.sidecar_size_bytes);
-            let mut m = compute_profile_metrics(
-                ArchiveFormat::LzLab,
-                spec.level,
-                sample_size_bytes,
-                total_bytes,
-                duration_ms,
-                req.projected_db_gb,
-            );
-            m.label = format_spec_label(spec);
-            m.is_beta = true;
-            m.can_encrypt = lzlab_can_encrypt;
-            m.lzlab_profile = Some(profile);
-            m.lzlab_codec = Some(codec);
-            m.parity_k = Some(k);
-            m.sidecar_size_bytes = packed.sidecar_size_bytes;
-            m.audit_ms = packed.audit_duration_ms;
-            results.push(m);
-            continue;
-        }
-
-        let base_cfg = base_cfg_opt
-            .as_ref()
-            .ok_or_else(|| "7-Zip config missing for 7z/zip benchmark profile".to_string())?;
-        let mut cfg = base_cfg.clone();
-        cfg.format = match spec.format {
-            ArchiveFormat::Zip => ArchiveFormatKind::Zip,
-            ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => {
-                ArchiveFormatKind::SevenZip
-            }
-        };
-        cfg.compression_level = spec.level;
-        cfg.max_threads = Some(req.threads);
-        cfg.low_priority = matches!(
+    let mut tools = PackBench {
+        work_dir: work_dir.clone(),
+        sample_path,
+        sample_size_bytes,
+        projected_db_gb: req.projected_db_gb,
+        low_priority: matches!(
             req.priority,
             CompressionPriority::Low | CompressionPriority::BelowNormal
-        );
-        cfg.encrypt_headers = spec.format == ArchiveFormat::SevenZip;
-        cfg.command_timeout = Duration::from_secs(MAX_BENCHMARK_PROFILE_TIMEOUT_SECS);
-        let archiver = SevenZipArchiver::new(cfg)
-            .map_err(|e| format!("init archiver for {:?} L{}: {e}", spec.format, spec.level))?;
-
-        let ext = match spec.format {
-            ArchiveFormat::Zip => "zip",
-            ArchiveFormat::SevenZip | ArchiveFormat::None | ArchiveFormat::LzLab => "7z",
-        };
-        let out_archive = work_dir.join(format!("out_{idx}_l{}.{ext}", spec.level));
-        let started = Instant::now();
-        let packed = archiver
-            .compress_files(&sample_path, &[], &out_archive, ephemeral_pw.as_ref())
-            .await
-            .map_err(|e| {
-                let _ = fs::remove_file(&out_archive);
-                format!("benchmark profile {} failed: {e}", format_spec_label(spec))
-            })?;
-
-        let mut total_bytes = packed.archive_size_bytes;
-        let mut sidecar_bytes = 0u64;
-        let mut audit_ms = 0u64;
-        if let Some(k) = spec.parity_k {
-            let lz = lzlab_runner.as_ref().ok_or_else(|| {
-                let _ = fs::remove_file(&out_archive);
-                "LZLab archiver unavailable for .lzf benchmark profile".to_string()
-            })?;
-            let out_lzf = work_dir.join(format!("out_{idx}_l{}.{ext}.lzf", spec.level));
-            let sc = lz
-                .protect_file(
-                    &out_archive,
-                    &out_lzf,
-                    k,
-                    &packed.archive_sha256,
-                    &ArchiveProgressHooks::default(),
-                )
-                .await
-                .map_err(|e| {
-                    let _ = fs::remove_file(&out_archive);
-                    let _ = fs::remove_file(&out_lzf);
-                    format!("benchmark profile {} failed: {e}", format_spec_label(spec))
-                })?;
-            let _ = fs::remove_file(&out_lzf);
-            sidecar_bytes = sc.sidecar_size_bytes;
-            audit_ms = sc.audit_duration_ms;
-            total_bytes = total_bytes.saturating_add(sidecar_bytes);
+        ),
+        timeout: Duration::from_secs(
+            MAX_BENCHMARK_PROFILE_TIMEOUT_SECS * req.sample_mib.div_ceil(TIMEOUT_SAMPLE_MIB),
+        ),
+        password: ephemeral_pw,
+        lzlab: lzlab_runner,
+        lzlab_can_encrypt,
+        seven_zip: base_cfg_opt,
+        startup_ms: Vec::new(),
+    };
+    tools
+        .measure_startup(&effective_profiles, req.threads, control)
+        .await?;
+    let mut threads = req.threads;
+    let mut matrix = None;
+    let results = if req.full {
+        let fixed_threads = (!req.auto_threads).then_some(req.threads);
+        let run = run_matrix(&tools, &effective_profiles, fixed_threads, control).await?;
+        threads = run.threads;
+        matrix = Some(run.matrix);
+        run.results
+    } else {
+        let mut results = Vec::with_capacity(effective_profiles.len());
+        for (idx, spec) in effective_profiles.iter().enumerate() {
+            control.report(format!(
+                "{}/{} · {}",
+                idx + 1,
+                effective_profiles.len(),
+                format_spec_label(spec)
+            ));
+            results.push(tools.measure(spec, threads, control).await?);
         }
-        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let _ = fs::remove_file(&out_archive);
-
-        let mut m = compute_profile_metrics(
-            spec.format,
-            spec.level,
-            sample_size_bytes,
-            total_bytes,
-            duration_ms,
-            req.projected_db_gb,
-        );
-        m.label = format_spec_label(spec);
-        m.is_beta = spec.parity_k.is_some();
-        m.parity_k = spec.parity_k;
-        m.sidecar_size_bytes = sidecar_bytes;
-        m.audit_ms = audit_ms;
-        results.push(m);
-    }
+        results
+    };
 
     let mut recommendation = select_recommendation(&results, req.projected_db_gb);
-    let speed_cfg = cfg.clone();
-    let upload_speed = tokio::task::spawn_blocking(move || latest_upload_speed(&speed_cfg))
-        .await
-        .map_err(|e| format!("load upload speed task failed: {e}"))?;
+    let upload_speed = match req.upload_mbit_s {
+        Some(mbit) => Some(manual_upload_speed(mbit)?),
+        None => {
+            let speed_cfg = cfg.clone();
+            tokio::task::spawn_blocking(move || latest_upload_speed(&speed_cfg))
+                .await
+                .map_err(|e| format!("load upload speed task failed: {e}"))?
+        }
+    };
     let fastest = add_time_estimates(&results, &mut recommendation, upload_speed.as_ref());
+    if let Some(matrix) = matrix.as_mut() {
+        matrix.sweet_spot = find_sweet_spot(
+            &results,
+            req.projected_db_gb,
+            upload_speed.as_ref(),
+            req.encrypted,
+        );
+    }
     let cpu_count = std::thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -1391,7 +1908,7 @@ pub async fn run_compression_benchmark(
         sample_source,
         sample_size_bytes,
         projected_db_gb: req.projected_db_gb,
-        threads: req.threads,
+        threads,
         priority: req.priority,
         encrypted: req.encrypted,
         results,
@@ -1402,6 +1919,7 @@ pub async fn run_compression_benchmark(
         lzlab_version,
         lzlab_sha256_prefix,
         lzlab_simd_path,
+        matrix,
     };
 
     let dd = data_dir.to_path_buf();
@@ -1414,7 +1932,7 @@ pub async fn run_compression_benchmark(
         operation_id = %op_id,
         seven_zip = %record.seven_zip_version,
         profiles = record.results.len(),
-        recommended = %format_profile_label(record.recommendation.format, record.recommendation.level),
+        recommended = %record.suggested_label(),
         "Compression benchmark completed and saved to history"
     );
     Ok(record)
@@ -1498,16 +2016,20 @@ pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale
     out.push_str("---------+--------+-----------+-------------+-----------------+---------------+---------\n");
     for r in &record.results {
         let mut note = String::new();
-        if !r.is_beta
+        // A full run names its picks below the matrix instead.
+        let is_quick = record.matrix.is_none();
+        if is_quick
+            && !r.is_beta
             && r.format == record.recommendation.format
             && r.level == record.recommendation.level
         {
             note.push_str(if is_de { "EMPFOHLEN" } else { "RECOMMENDED" });
         }
-        if record
-            .fastest
-            .as_ref()
-            .is_some_and(|f| r.matches_spec(&f.spec))
+        if is_quick
+            && record
+                .fastest
+                .as_ref()
+                .is_some_and(|f| r.matches_spec(&f.spec))
         {
             note.push_str(if is_de { "AM SCHNELLSTEN" } else { "FASTEST" });
         }
@@ -1528,6 +2050,10 @@ pub fn render_benchmark_text(record: &CompressionBenchmarkRecord, locale: Locale
         ));
     }
     out.push('\n');
+    if let Some(text) = sweet_spot_text(record, locale) {
+        out.push_str(&text);
+        return out;
+    }
     if is_de {
         out.push_str(&format!(
             "Empfehlung: {}\n",
@@ -1558,6 +2084,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn program_start_is_not_projected_to_the_whole_database() {
+        assert_eq!(without_startup(940, 300), 640);
+        assert_eq!(without_startup(310, 300), 62);
+        assert_eq!(without_startup(0, 300), 1);
+        let mut row =
+            compute_profile_metrics(ArchiveFormat::LzLab, 2, 256 * MIB, 90 * MIB, 940, 100);
+        row.set_duration(640, 256 * MIB, 100);
+        assert!((row.throughput_mib_per_sec - 400.0).abs() < 0.1);
+        assert!((row.projected_duration_minutes - 4.27).abs() < 0.01);
+    }
+
+    #[test]
+    fn sample_from_a_file_covers_the_whole_file() {
+        let tmp = TempDir::new().unwrap();
+        let (src, dst) = (tmp.path().join("big.bak"), tmp.path().join("sample"));
+        let blocks: Vec<u8> = (0..10u8)
+            .flat_map(|n| vec![n; SAMPLE_BLOCK_BYTES as usize])
+            .collect();
+        fs::write(&src, blocks).unwrap();
+        let (copied, _) = copy_sample_slice(&src, &dst, 3 * SAMPLE_BLOCK_BYTES).unwrap();
+        assert_eq!(copied, 3 * SAMPLE_BLOCK_BYTES);
+        let sample = fs::read(&dst).unwrap();
+        assert_eq!(sample.first(), Some(&0));
+        assert_eq!(sample.last(), Some(&9));
+    }
+
+    #[test]
+    fn sql_sample_is_repeatable_and_differs_from_noise() {
+        let tmp = TempDir::new().unwrap();
+        let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+        generate_sql_sample(&a, MIB + 100).unwrap();
+        generate_sql_sample(&b, MIB + 100).unwrap();
+        let a = fs::read(a).unwrap();
+        assert_eq!(a.len() as u64, MIB + 100);
+        assert_eq!(a, fs::read(b).unwrap());
+        let zeros = a.iter().filter(|v| **v == 0).count();
+        assert!((a.len() / 5..a.len() * 4 / 5).contains(&zeros), "{zeros}");
+    }
+
+    #[test]
     fn validate_benchmark_request_enforces_bounds_and_profiles() {
         let ok = CompressionBenchmarkRequest::default();
         assert!(validate_benchmark_request(&ok, MAX_SAMPLE_MIB).is_ok());
@@ -1565,8 +2131,8 @@ mod tests {
         let mut bad_sample = ok.clone();
         bad_sample.sample_mib = 0;
         assert!(validate_benchmark_request(&bad_sample, MAX_SAMPLE_MIB).is_err());
-        bad_sample.sample_mib = MAX_WEB_SAMPLE_MIB + 1;
-        assert!(validate_benchmark_request(&bad_sample, MAX_WEB_SAMPLE_MIB).is_err());
+        bad_sample.sample_mib = MAX_SAMPLE_MIB + 1;
+        assert!(validate_benchmark_request(&bad_sample, MAX_SAMPLE_MIB).is_err());
 
         let mut bad_db = ok.clone();
         bad_db.projected_db_gb = 0;
@@ -1834,6 +2400,7 @@ mod tests {
             lzlab_version: None,
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
+            matrix: None,
         };
         let en = render_benchmark_text(&record, Locale::En);
         let de = render_benchmark_text(&record, Locale::De);
@@ -2012,6 +2579,7 @@ mod tests {
                 lzlab_version: None,
                 lzlab_sha256_prefix: None,
                 lzlab_simd_path: None,
+                matrix: None,
             };
             CompressionBenchmarkStore::append_record(tmp.path(), rec).unwrap();
         }
@@ -2209,6 +2777,9 @@ mod tests {
             ],
             lzlab: None,
             include_lzlab: false,
+            full: false,
+            auto_threads: false,
+            upload_mbit_s: None,
         };
         let rec = run_compression_benchmark(&cfg_in(tmp.path()), &req)
             .await
@@ -2249,6 +2820,76 @@ mod tests {
             CompressionBenchmarkStore::load(tmp.path()).unwrap().len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn full_benchmark_measures_the_matrix_and_can_be_cancelled() {
+        use db2worm_archiver::{LzLabArchiver, LzLabConfig, lzlab::mock_lzlab};
+        if SevenZipConfig::discover().is_err() {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let bin = mock_lzlab::build_mock_lzlab_binary();
+        let req = CompressionBenchmarkRequest {
+            sample_mib: 1,
+            projected_db_gb: 100,
+            encrypted: false,
+            lzlab: Some(LzLabArchiver::new(LzLabConfig::new(bin)).unwrap()),
+            include_lzlab: true,
+            full: true,
+            threads: 2,
+            upload_mbit_s: Some(300.0),
+            ..CompressionBenchmarkRequest::default()
+        };
+        let steps = Mutex::new(Vec::new());
+        let report = |detail| steps.lock().unwrap().push(detail);
+        let control = BenchmarkControl {
+            on_progress: Some(&report),
+            ..BenchmarkControl::default()
+        };
+        let cfg = cfg_in(tmp.path());
+        let rec = run_compression_benchmark_with_control(&cfg, &req, &control)
+            .await
+            .unwrap();
+        let matrix = rec.matrix.as_ref().unwrap();
+        assert!(matrix.skipped.is_empty(), "{:?}", matrix.skipped);
+        // Given threads are used as they are.
+        assert!(matrix.thread_tests.is_empty());
+        assert!(rec.results.iter().all(|r| r.threads == Some(2)));
+        // 7z 0 to 5, ZIP 1/3/5, and at least compact, lean and ratio of LZLab.
+        assert!(rec.results.len() >= 9 + 19, "{}", rec.results.len());
+        assert!(rec.suggested_row().is_some());
+        assert_eq!(rec.upload_speed.as_ref().unwrap().mb_per_sec, 37.5);
+        assert!(
+            render_benchmark_text(&rec, Locale::De).contains("Upload mit 300 Mbit/s"),
+            "the terminal shows the matrix"
+        );
+        assert!(steps.lock().unwrap().iter().any(|s| s.contains("7z L5")));
+        // Read back from the history, as the web UI does.
+        let stored = CompressionBenchmarkStore::load(tmp.path()).unwrap();
+        assert_eq!(stored[0].matrix, rec.matrix);
+
+        let cancel = crate::JobCancelHandle::new();
+        cancel.request_cancel();
+        let cancelled = BenchmarkControl {
+            cancel: Some(&cancel),
+            ..BenchmarkControl::default()
+        };
+        assert!(
+            run_compression_benchmark_with_control(&cfg, &req, &cancelled)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            CompressionBenchmarkStore::load(tmp.path()).unwrap().len(),
+            1
+        );
+
+        let too_slow = CompressionBenchmarkRequest {
+            upload_mbit_s: Some(0.0),
+            ..req
+        };
+        assert!(validate_benchmark_request(&too_slow, MAX_SAMPLE_MIB).is_err());
     }
 
     #[tokio::test]
@@ -2293,6 +2934,9 @@ mod tests {
             ],
             lzlab: Some(lzlab),
             include_lzlab: false,
+            full: false,
+            auto_threads: false,
+            upload_mbit_s: None,
         };
         let rec = run_compression_benchmark(&cfg_in(tmp.path()), &req)
             .await
@@ -2332,6 +2976,9 @@ mod tests {
                 profiles: vec![BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 1)],
                 encrypted: true,
                 include_lzlab: true,
+                full: false,
+                auto_threads: false,
+                upload_mbit_s: None,
                 ..req
             };
             let mixed = run_compression_benchmark(&cfg_in(tmp.path()), &mixed_req)
@@ -2417,6 +3064,9 @@ mod tests {
             ],
             lzlab: Some(lzlab),
             include_lzlab: false,
+            full: false,
+            auto_threads: false,
+            upload_mbit_s: None,
         };
         let rec = run_compression_benchmark(&cfg_in(tmp.path()), &req)
             .await

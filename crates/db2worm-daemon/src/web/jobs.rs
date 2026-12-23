@@ -1003,6 +1003,9 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         archive_pw_set,
         benchmark_history: build_benchmark_record_views(&clock, &bench_records, locale),
         default_projected_db_gb,
+        measured_upload_mbit: crate::pipeline::latest_upload_speed(cfg)
+            .map(|s| format!("{:.0}", s.mb_per_sec * 8.0))
+            .unwrap_or_default(),
         auto_threads: db2worm_archiver::recommended_auto_threads(),
         cfg_mode: match cfg.mode {
             OperatingMode::Test => "test",

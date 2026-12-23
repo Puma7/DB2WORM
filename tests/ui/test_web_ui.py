@@ -381,6 +381,45 @@ class BenchmarkTests(LabTestCase):
             expect(boxes.nth(1)).not_to_contain_text(warning)
             self.assert_clean(page)
 
+    def open_matrix(self, lang="en", viewport=DESKTOP, theme="light"):
+        page = self.open("/backup-jobs", lang, viewport, theme)
+        page.locator("#compression-benchmark-card > summary").click()
+        page.get_by_role("button", name="Matrix").first.click()
+        expect(page.locator(".bench-pick")).to_have_count(3)
+        return page
+
+    def test_matrix_recalculates_for_another_upload_speed(self):
+        page = self.open_matrix("de")
+        sweet = page.locator(".bench-pick.is-sweet")
+        expect(sweet).to_contain_text("LZLab utf16")
+        slow = sweet.locator(".bench-pick-value").inner_text()
+        page.locator("#matrix_upload").fill("10000")
+        expect(sweet.locator(".bench-pick-value")).not_to_have_text(slow)
+        page.locator("#matrix_upload").fill("0")
+        expect(page.locator(".bench-inputs")).to_contain_text("upload_mbit_s")
+        self.assert_clean(page)
+
+    def test_matrix_cell_shows_details_and_fits_the_phone(self):
+        page = self.open_matrix("de", PHONE, "dark")
+        overflow = page.evaluate(
+            "document.documentElement.scrollWidth - document.documentElement.clientWidth"
+        )
+        self.assertLessEqual(overflow, 0, "the page scrolls sideways")
+        page.get_by_role("button", name="CPU-Last").click()
+        page.get_by_role("row", name="7-Zip").locator(".bench-cell").last.click()
+        expect(page.locator(".bench-detail")).to_contain_text("7z L5")
+        self.assert_clean(page)
+
+    def test_benchmark_form_offers_a_full_and_a_quick_run(self):
+        page = self.open("/backup-jobs", "en")
+        page.locator("#compression-benchmark-card > summary").click()
+        expect(page.locator("#bench_sample_mib")).to_have_value("256")
+        expect(page.locator("#bench_threads")).to_have_value("")
+        page.locator("#bench_mode").select_option("quick")
+        expect(page.locator("#bench_sample_mib")).to_have_value("32")
+        expect(page.locator("#bench_threads")).to_have_value("2")
+        self.assert_clean(page)
+
     def test_job_form_warns_only_about_unencrypted_lzlab_archives(self):
         page = self.open("/backup-jobs?new=1", "en")
         for archive_format, encrypt, hidden in [

@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Full Compression Benchmark (`db2worm-daemon`):** The compression benchmark has a second mode that measures 7-Zip, ZIP and every LZLab profile at their levels, up to level 5, with a sample of 256 MiB (up to 1024). It first finds out how many CPU threads pay off on this server and records the CPU load of each run. The result is a matrix of method and level with total time (packing, check and upload), savings and CPU load for the size of your database. It names the sweet spot, the smallest archive that takes at most 10% longer than the fastest method, plus the fastest and the smallest one. Database size and upload speed can be changed afterwards without measuring again. The run can be cancelled. On the command line: `db2wormd benchmark-compression --full --upload-mbit 300`, with `--sample-file` for a real backup.
+
+### Changed
+- **Program Start No Longer Projected (`db2worm-daemon`):** The compression benchmark multiplied the start-up time of 7-Zip and LZLab by the size of the database, which made LZLab look much slower than it is, most of all with small samples. The start is now measured on its own and counted once. Results from earlier versions are not comparable.
+- **Benchmark Samples From the Whole File (`db2worm-daemon`):** With `--sample-file`, the sample is taken from blocks spread over the whole backup.
+
 ## [1.0.0-rc.30] - 2026-12-23
 
 ### Added

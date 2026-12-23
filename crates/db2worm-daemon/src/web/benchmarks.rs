@@ -1,4 +1,12 @@
 use super::*;
+use crate::benchmark::{
+    BenchmarkControl, MAX_PROJECTED_DB_GB, MIN_PROJECTED_DB_GB, manual_upload_speed,
+    run_compression_benchmark_with_control,
+};
+use crate::benchmark_matrix::build_matrix_view;
+
+/// Deduplication key: only one compression benchmark runs at a time.
+const BENCHMARK_TASK: &str = "benchmark:compression";
 
 pub(super) fn archive_format_slug(fmt: ArchiveFormat) -> &'static str {
     match fmt {
@@ -79,9 +87,8 @@ pub(super) fn build_benchmark_record_views(
                         throughput: format!("{:.1} MiB/s", r.throughput_mib_per_sec),
                         projected_archive_gb: format!("{:.1} GiB", r.projected_archive_gb),
                         projected_minutes: format!("{:.1} min", r.projected_duration_minutes),
-                        is_recommended: !r.is_beta
-                            && r.format == rec.recommendation.format
-                            && r.level == rec.recommendation.level,
+                        is_recommended: rec.suggested_row() == Some(r),
+                        threads: r.threads.unwrap_or(rec.threads),
                         is_fastest: rec
                             .fastest
                             .as_ref()
@@ -105,11 +112,11 @@ pub(super) fn build_benchmark_record_views(
                 projected_db_gb: rec.projected_db_gb,
                 threads: rec.threads,
                 encrypted: rec.encrypted,
-                recommended_label: crate::benchmark::format_profile_label(
-                    rec.recommendation.format,
-                    rec.recommendation.level,
-                ),
-                recommended_reason: if is_de {
+                is_matrix: rec.matrix.is_some(),
+                recommended_label: rec.suggested_label(),
+                recommended_reason: if rec.matrix.is_some() {
+                    String::new()
+                } else if is_de {
                     rec.recommendation.reason_de.clone()
                 } else {
                     rec.recommendation.reason_en.clone()
@@ -117,6 +124,7 @@ pub(super) fn build_benchmark_record_views(
                 fastest_label: rec
                     .fastest
                     .as_ref()
+                    .filter(|_| rec.matrix.is_none())
                     .map(|f| f.label.clone())
                     .unwrap_or_default(),
                 fastest_can_encrypt: rec.fastest.as_ref().is_some_and(|f| f.can_encrypt),
@@ -142,6 +150,9 @@ pub(super) struct BenchmarkRunRequest {
     pub(super) priority: Option<String>,
     pub(super) encrypted: Option<bool>,
     pub(super) include_lzlab: Option<bool>,
+    /// Measures every method and level and finds the thread count itself unless `threads` is set.
+    pub(super) full: Option<bool>,
+    pub(super) upload_mbit_s: Option<f64>,
     pub(super) job_id: Option<String>,
 }
 
@@ -181,9 +192,12 @@ pub(super) async fn benchmark_run_handler(
         return err.into_response();
     }
     let cfg = state.config_snapshot();
-    let sample_mib = req
-        .sample_mib
-        .unwrap_or(crate::benchmark::DEFAULT_SAMPLE_MIB);
+    let full = req.full.unwrap_or(false);
+    let sample_mib = req.sample_mib.unwrap_or(if full {
+        crate::benchmark::DEFAULT_FULL_SAMPLE_MIB
+    } else {
+        crate::benchmark::DEFAULT_SAMPLE_MIB
+    });
     let projected_db_gb = req.projected_db_gb.unwrap_or(DEFAULT_PROJECTED_DB_GB);
     let threads = req.threads.unwrap_or(2);
     if threads > MAX_WEB_BENCHMARK_THREADS {
@@ -218,7 +232,7 @@ pub(super) async fn benchmark_run_handler(
         .as_deref()
         .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)))
         .map(|j| j.name.clone());
-    let want_lzlab = req.include_lzlab.unwrap_or(false);
+    let want_lzlab = req.include_lzlab.unwrap_or(full);
     let lzlab_archiver = if want_lzlab {
         match resolve_lzlab_archiver(
             &cfg,
@@ -256,24 +270,36 @@ pub(super) async fn benchmark_run_handler(
         profiles: default_benchmark_profiles(),
         lzlab: lzlab_archiver,
         include_lzlab: want_lzlab,
+        full,
+        auto_threads: req.threads.is_none(),
+        upload_mbit_s: req.upload_mbit_s,
     };
-    if let Err(err) = validate_benchmark_request(&bench_req, MAX_WEB_SAMPLE_MIB) {
+    if let Err(err) = validate_benchmark_request(&bench_req, crate::benchmark::MAX_SAMPLE_MIB) {
         return Json(serde_json::json!({ "ok": false, "error": err })).into_response();
     }
     let bench_cfg = cfg.clone();
-    let job_op_id = state.coordinator.spawn_serialized_task(
+    let job_op_id = state.coordinator.spawn_progress_task(
         Arc::clone(&state),
         ScheduledAction::RestoreTest,
-        "benchmark:compression".to_string(),
-        move |st, op_id| async move {
-            match run_compression_benchmark(&bench_cfg, &bench_req).await {
+        BENCHMARK_TASK.to_string(),
+        "Compression benchmark".to_string(),
+        true,
+        move |st, op_id, progress| async move {
+            progress.set_phase("benchmark", None);
+            let report = |detail| progress.set_phase("benchmark", Some(detail));
+            let control = BenchmarkControl {
+                cancel: Some(progress.cancel_handle()),
+                on_progress: Some(&report),
+            };
+            let run =
+                run_compression_benchmark_with_control(&bench_cfg, &bench_req, &control).await;
+            match run {
                 Ok(rec) => {
                     let msg = format!(
-                        "Compression benchmark completed (7-Zip v{}, {} profiles, rec={} L{})",
+                        "Compression benchmark completed (7-Zip v{}, {} profiles, suggested: {})",
                         rec.seven_zip_version,
                         rec.results.len(),
-                        archive_format_slug(rec.recommendation.format),
-                        rec.recommendation.level
+                        rec.suggested_label()
                     );
                     if let Ok(cat) = st.catalog.lock() {
                         let _ = cat.record_audit_event(&AuditEvent::success(
@@ -285,13 +311,22 @@ pub(super) async fn benchmark_run_handler(
                     ActionRunSummary {
                         operation_id: op_id,
                         action: ScheduledAction::RestoreTest,
-                        succeeded_dbs: vec!["benchmark:compression".to_string()],
+                        succeeded_dbs: vec![BENCHMARK_TASK.to_string()],
                         failed_dbs: Vec::new(),
                         preflight_warnings: Vec::new(),
                         alert_decision: "none".to_string(),
                         dead_man_pinged: false,
                     }
                 }
+                Err(_) if progress.is_cancelled() => ActionRunSummary {
+                    operation_id: op_id,
+                    action: ScheduledAction::RestoreTest,
+                    succeeded_dbs: Vec::new(),
+                    failed_dbs: Vec::new(),
+                    preflight_warnings: Vec::new(),
+                    alert_decision: "cancelled".to_string(),
+                    dead_man_pinged: false,
+                },
                 Err(err) => {
                     if let Ok(cat) = st.catalog.lock() {
                         let _ = cat.record_audit_event(&AuditEvent::failure(
@@ -305,7 +340,7 @@ pub(super) async fn benchmark_run_handler(
                         operation_id: op_id,
                         action: ScheduledAction::RestoreTest,
                         succeeded_dbs: Vec::new(),
-                        failed_dbs: vec![("benchmark:compression".to_string(), err)],
+                        failed_dbs: vec![(BENCHMARK_TASK.to_string(), err)],
                         preflight_warnings: Vec::new(),
                         alert_decision: "none".to_string(),
                         dead_man_pinged: false,
@@ -321,6 +356,46 @@ pub(super) async fn benchmark_run_handler(
         "summary": format!("Compression benchmark started in background (job {job_op_id}).")
     }))
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct BenchmarkMatrixParams {
+    pub(super) id: String,
+    pub(super) db_gb: Option<u64>,
+    pub(super) upload_mbit_s: Option<f64>,
+}
+
+/// Projects a stored run to another database size or upload speed
+/// (`GET /api/benchmark/compression/matrix`).
+pub(super) async fn benchmark_matrix_handler(
+    State(state): State<Arc<AppState>>,
+    Query(params): Query<BenchmarkMatrixParams>,
+) -> Response {
+    let data_dir = state.config_snapshot().data_dir.clone();
+    let view = tokio::task::spawn_blocking(move || {
+        let records = CompressionBenchmarkStore::load(&data_dir)?;
+        let record = records
+            .iter()
+            .find(|r| r.id.to_string() == params.id)
+            .ok_or("This benchmark is no longer in the history.")?;
+        let db_gb = params.db_gb.unwrap_or(record.projected_db_gb);
+        if !(MIN_PROJECTED_DB_GB..=MAX_PROJECTED_DB_GB).contains(&db_gb) {
+            return Err(format!(
+                "db_gb ({db_gb}) must be between {MIN_PROJECTED_DB_GB} and {MAX_PROJECTED_DB_GB}"
+            ));
+        }
+        let speed = match params.upload_mbit_s {
+            Some(mbit) => Some(manual_upload_speed(mbit)?),
+            None => record.upload_speed.clone(),
+        };
+        Ok(build_matrix_view(record, db_gb, speed.as_ref()))
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("matrix task failed: {err}")));
+    match view {
+        Ok(view) => Json(serde_json::json!({ "ok": true, "view": view })).into_response(),
+        Err(err) => Json(serde_json::json!({ "ok": false, "error": err })).into_response(),
+    }
 }
 
 pub(super) async fn benchmark_choose_handler(
