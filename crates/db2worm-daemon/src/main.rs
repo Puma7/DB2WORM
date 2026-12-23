@@ -3359,6 +3359,11 @@ mod tests {
                     ("selected_databases_csv", "shop"),
                     ("local_backup_copy_dir", folder.to_str().unwrap()),
                     ("local_copy_retention_days", "14"),
+                    ("local_copy_diff_log_retention_days", "5"),
+                    ("local_copy_max_gb", "0"),
+                    ("local_copy_content", "full_and_log"),
+                    ("local_copy_only_on_failure", "true"),
+                    ("local_copy_verify", "true"),
                     ("restore_tested_elsewhere", "true"),
                 ])
                 .send()
@@ -3379,6 +3384,83 @@ mod tests {
             .find(|j| j.name == "Copies")
             .unwrap();
         assert_eq!(copies.options.local_copy_retention_days, Some(14));
+        assert_eq!(
+            copies.options.local_copy_content,
+            db2worm_daemon::pipeline::LocalCopyContent::FullAndLog
+        );
+        assert_eq!(copies.options.local_copy_diff_log_retention_days, Some(5));
+        assert_eq!(copies.options.local_copy_max_gb, None);
+        assert!(copies.options.local_copy_only_on_failure && copies.options.local_copy_verify);
+
+        let check = |folder: String| {
+            let body = serde_json::json!({
+                "csrf_token": csrf,
+                "lang": "en",
+                "connection_id": "local-sql-wawi",
+                "selected_databases": ["shop"],
+                "subfolder_per_database": true,
+                "local_backup_copy_dir": folder,
+                "local_copy_retention_days": 14
+            });
+            let request = client
+                .post(format!("{base}/api/copy-folder/check"))
+                .header("x-db2worm-csrf", &csrf)
+                .json(&body);
+            async move {
+                let reply: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+                let texts: Vec<String> = reply["notes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| n["text"].as_str().unwrap().to_string())
+                    .collect();
+                (reply["ok"].as_bool().unwrap(), texts.join(" "))
+            }
+        };
+        let op_id = db2worm_core::OperationId::new().to_string();
+        let with_id = |csrf: &str| {
+            client
+                .post(format!("{base}/api/copy-folder/check"))
+                .header("x-db2worm-csrf", csrf)
+                .json(&serde_json::json!({ "operation_id": op_id, "local_backup_copy_dir": "" }))
+                .send()
+        };
+        for (token, status) in [("wrong", 403), (csrf.as_str(), 200)] {
+            let reply = with_id(token).await.unwrap();
+            assert_eq!(reply.status(), status);
+            assert!(reply.text().await.unwrap().contains(&op_id));
+        }
+        let copy_folder = dir.path().join("copies");
+        std::fs::write(dir.path().join("a-file"), b"").unwrap();
+        for (folder, is_ok, text) in [
+            (String::new(), false, "Enter a folder first"),
+            ("relative".to_string(), false, "Enter the full path"),
+            (
+                reloaded_job
+                    .data_dir
+                    .join("staging/x")
+                    .display()
+                    .to_string(),
+                false,
+                "temporary working folder",
+            ),
+            (
+                dir.path().join("a-file/x").display().to_string(),
+                false,
+                "DB2WORM cannot write to",
+            ),
+            (
+                copy_folder.display().to_string(),
+                true,
+                "It holds no copies of the databases of this job yet",
+            ),
+        ] {
+            let (ok, notes) = check(folder).await;
+            assert_eq!(ok, is_ok, "{notes}");
+            assert!(notes.contains(text), "{notes}");
+            assert!(is_ok || notes.contains("(op="), "{notes}");
+        }
+        assert!(!copy_folder.exists());
         assert!(copies.schedule.restore_tested_elsewhere);
         reqwest::Client::new()
             .post(format!("{base}/backup-jobs/delete"))

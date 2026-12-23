@@ -2556,6 +2556,7 @@ async fn lzlab_pipeline_lzf_and_lzl_upload_bitflip_autorepair_and_retention() {
                 root: mirror_dir.clone(),
                 subfolder_per_database: true,
                 retention_days: None,
+                ..Default::default()
             }),
             preflight_already_verified: true,
             ..Default::default()
@@ -4301,6 +4302,7 @@ impl CopyFixture {
                 root: dir.path().join("copies"),
                 subfolder_per_database: true,
                 retention_days: None,
+                ..Default::default()
             }),
             ..Default::default()
         };
@@ -4595,4 +4597,28 @@ async fn job_with_several_databases_measures_the_largest_one() {
     assert_eq!(sample.backup.database, "large");
     let left = std::fs::read_dir(dir.path().join("benchmark_tmp")).unwrap();
     assert_eq!(left.count(), 1);
+}
+
+#[tokio::test]
+async fn emergency_folder_is_only_used_when_the_upload_fails() {
+    let mut fx = CopyFixture::new();
+    fx.options.local_copy.as_mut().unwrap().only_on_failure = true;
+    fx.run(&fx.nas(), false).await.unwrap();
+    assert_eq!(fx.copied_archives(), 0);
+
+    let offline = OfflineStorage::new("NAS is off");
+    let err = fx.run(&offline, false).await.unwrap_err();
+    assert!(matches!(err, PipelineError::OnlyLocalCopy { .. }), "{err}");
+    assert_eq!(fx.copied_archives(), 1);
+
+    // A copy that failed during the outage is not needed any more once the upload worked.
+    std::fs::remove_dir_all(fx.dir.path().join("copies")).unwrap();
+    assert_eq!(fx.replay().await.0.unwrap(), 1);
+    fx.block_copy_folder();
+    fx.run(&offline, false).await.unwrap_err();
+    std::fs::remove_file(fx.dir.path().join("copies")).unwrap();
+    let (replayed, copy_errors) = fx.replay().await;
+    assert_eq!(replayed.unwrap(), 1);
+    assert!(copy_errors.is_empty());
+    assert_eq!(fx.copied_archives(), 0);
 }
