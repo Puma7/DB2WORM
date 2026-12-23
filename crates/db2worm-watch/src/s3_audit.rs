@@ -918,6 +918,7 @@ pub async fn run_remote_audit_planned_with_cancel(
     } else {
         let ages = check_ages.summarize(
             cfg,
+            op_id,
             now_epoch,
             &checkable_files,
             &seen_manifest_keys,

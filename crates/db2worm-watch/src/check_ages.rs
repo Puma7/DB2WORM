@@ -3,6 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
+use db2worm_core::OperationId;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
@@ -47,6 +48,7 @@ impl CheckAges {
     pub(crate) fn summarize(
         &mut self,
         cfg: &WatchConfig,
+        op_id: OperationId,
         now_epoch: i64,
         files: &[CheckableFile],
         seen: &HashSet<String>,
@@ -90,7 +92,7 @@ impl CheckAges {
             )
         });
         if let Some((_, file_name)) = oldest.filter(|_| overdue > 0) {
-            warn!(overdue, oldest = %file_name, limit_hours, "Checksum checks are overdue");
+            warn!(operation_id = %op_id, overdue, oldest = %file_name, limit_hours, "Checksum checks are overdue");
         }
         CheckAgeSummary {
             oldest_check_at_utc: oldest.and_then(|(at, _)| DateTime::from_timestamp(at, 0)),
@@ -126,7 +128,7 @@ mod tests {
             file_name: format!("{name}.lzl"),
         });
         let seen = files.iter().map(|f| f.key.clone()).collect();
-        let summary = ages.summarize(&cfg, now_epoch, &files, &seen, |key| {
+        let summary = ages.summarize(&cfg, OperationId::new(), now_epoch, &files, &seen, |key| {
             checked.iter().find(|(k, _)| *k == key).map(|(_, at)| *at)
         });
         assert_eq!(summary.problem.is_some(), summary.overdue > 0);

@@ -1064,6 +1064,7 @@ pub fn run_nas_audit_planned_with_cancel(
     let mut check_ages = cache.check_ages.clone();
     let ages = check_ages.summarize(
         cfg,
+        op_id,
         now_epoch,
         &checkable_files,
         &seen_manifest_keys,
