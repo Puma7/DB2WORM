@@ -686,6 +686,22 @@ class BenchmarkTests(LabTestCase):
             expect(page.locator("#bench-waiting")).to_have_class(re.compile("hidden"))
             self.assert_clean(page)
 
+    def test_waiting_benchmark_explains_a_missing_sample(self):
+        waiting = {"id": "op-7", "job_name": "Shop", "problem": "not enough free disk space"}
+
+        def history(route):
+            response = route.fetch()
+            route.fulfill(response=response, json={**response.json(), "waiting": waiting})
+
+        for lang, step in [("en", "Next step"), ("de", "Nächster Schritt")]:
+            page = self.open("/backup-jobs", lang)
+            page.route("**/api/benchmark/compression/history", history)
+            page.locator("#compression-benchmark-card > summary").click()
+            box = page.locator("#bench-waiting")
+            for text in [waiting["problem"], step, "operation_id=op-7"]:
+                expect(box).to_contain_text(text)
+            self.assert_clean(page)
+
     def test_waiting_benchmark_is_followed_once_it_starts(self):
         page = self.open("/backup-jobs", "en")
         page.locator("#compression-benchmark-card > summary").click()

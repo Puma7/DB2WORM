@@ -1586,7 +1586,10 @@
     if (waiting.problem) {
       const problem = document.createElement('div');
       problem.className = 'small';
-      problem.textContent = (JOB_IS_DE ? 'Das letzte Backup lieferte keine Probe: ' : 'The last backup provided no sample: ') + waiting.problem;
+      problem.textContent = (JOB_IS_DE ? 'Das letzte Backup lieferte keine Probe: ' : 'The last backup provided no sample: ') + waiting.problem.replace(/\.$/, '')
+        + (JOB_IS_DE
+          ? '. Nächster Schritt: Schaffe Platz auf dem Laufwerk des Datenordners und prüfe, ob DB2WORM dort schreiben darf, oder wähle eine kleinere Stichprobe. Das nächste volle Backup versucht es dann wieder. (operation_id='
+          : '. Next step: Free space on the drive of the data folder and check that DB2WORM can write there, or choose a smaller sample. The next full backup then tries again. (operation_id=') + waiting.id + ')';
       box.appendChild(problem);
     }
     const stop = document.createElement('button');

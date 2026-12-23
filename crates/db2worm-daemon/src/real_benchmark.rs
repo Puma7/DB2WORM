@@ -258,7 +258,7 @@ impl RealSampleSlot {
                 *slot = Some(sample);
             }
             Err(err) => {
-                warn!(db = %database, error = %err, "No benchmark sample from this backup");
+                warn!(operation_id = %self.request.id, db = %database, error = %err, "No benchmark sample from this backup");
                 *self.problem.lock().unwrap_or_else(PoisonError::into_inner) = Some(err);
             }
         }
