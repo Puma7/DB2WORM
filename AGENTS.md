@@ -32,6 +32,7 @@ These standards are binding for all contributors and AI agents working on **DB2W
   * Light mode (default) + Dark mode toggle.
   * Clean, minimal settings and 5-second status readability ("Recoverable up to HH:MM", WORM level, storage forecast, last verified restore test).
   * Search/filter on growing event/backup history tables + JSON/CSV export of reports/config where useful.
+  * Features that are built in but not fully supported yet are marked **Beta**: `{% include "beta_badge.html" %}` next to the heading or label in the UI, an entry under "Beta Features" in both READMEs, and "(Beta)" in the changelog title. Remove all three when the feature leaves beta.
 * **Observability:**
   * Propagate a correlation **`operation_id` (`ULID`)** across logs, errors, and watcher checks.
   * Log timestamp (UTC), `operation_id`, action, outcome, and error cause — **never secrets or customer data**.
