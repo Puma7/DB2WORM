@@ -2050,7 +2050,8 @@
       durEl.textContent = (JOB_IS_DE ? 'Laufzeit: ' : 'Elapsed: ') + formatDurationSecs(elapsedSecs);
       tdProg.appendChild(durEl);
 
-      if (active && j.transfer) {
+      if (active) window.db2wormAppendRunDetails(tdProg, j, false);
+      if (active && j.transfer && !j.db_progress) {
         const tr = j.transfer;
         const tBox = document.createElement('div');
         tBox.className = 'transfer-box';

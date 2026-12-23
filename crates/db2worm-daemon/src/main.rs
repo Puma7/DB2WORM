@@ -3,8 +3,9 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use db2worm_core::{ActionableError, Locale, MessageKey, OperationId, translate};
+use db2worm_daemon::run_profile::RunKind;
 use db2worm_daemon::{
-    BenchmarkControl, CheckStatus, CompressionBenchmarkRequest, CompressionPriority,
+    BenchmarkControl, CheckStatus, CommandRun, CompressionBenchmarkRequest, CompressionPriority,
     DEFAULT_FULL_SAMPLE_MIB, DEFAULT_PROJECTED_DB_GB, DEFAULT_SAMPLE_MIB,
     DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, ExclusiveRunLock, JobExecutionOptions,
     MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat, ScheduledAction,
@@ -12,7 +13,7 @@ use db2worm_daemon::{
     UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir, archive_postgres_wal_segment,
     build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
     default_benchmark_profiles, execute_named_backup_job_with_override,
-    execute_scheduled_action_with_job_options, execute_standby_mirror_task,
+    execute_scheduled_action_with_job_options, execute_standby_mirror_task_with_progress,
     format_vault_access_hint, generate_recovery_sheet, generate_secure_admin_token,
     generate_support_bundle, list_config_snapshots, parse_smb_transport_encryption_strict,
     render_benchmark_text, render_recovery_sheet_html, render_recovery_sheet_markdown,
@@ -25,6 +26,9 @@ use db2worm_daemon::{
 };
 use tokio::sync::watch;
 use tracing::{error, info};
+
+/// Steps and server load of the archiving of a WAL file are kept if it took this long.
+const SLOW_WAL_ARCHIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -953,6 +957,16 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
+            let run = CommandRun::start(
+                op_id,
+                sched_action,
+                if sched_action == ScheduledAction::RestoreTest {
+                    RunKind::RestoreTest
+                } else {
+                    RunKind::Backup
+                },
+                job.clone(),
+            );
             let summary = if let Some(job_id) = job.as_deref().filter(|s| !s.trim().is_empty()) {
                 Box::pin(execute_named_backup_job_with_override(
                     &cfg,
@@ -962,13 +976,14 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                     op_id,
                     false,
                     override_stuck_part_breaker,
-                    None,
+                    Some(run.progress()),
                 ))
                 .await
             } else {
                 let job_opts = JobExecutionOptions {
                     operation_id: Some(op_id),
                     override_stuck_part_breaker,
+                    progress: Some(run.progress()),
                     ..Default::default()
                 };
                 Box::pin(execute_scheduled_action_with_job_options(
@@ -980,6 +995,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 ))
                 .await
             };
+            run.finish(&cat, summary.failed_dbs.is_empty());
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {
                 return Err(format!(
@@ -1017,10 +1033,22 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             )?);
             // An operator started this run, so it does not wait after earlier failures.
             db2worm_daemon::StandbyStateStore::request_seed_retry(&cfg.data_dir, &task);
-            let summary = Box::pin(execute_standby_mirror_task(
-                &cfg, &cat, &task, verify_now, op_id,
+            let run = CommandRun::start(
+                op_id,
+                ScheduledAction::RestoreTest,
+                RunKind::Standby,
+                Some(task.clone()),
+            );
+            let summary = Box::pin(execute_standby_mirror_task_with_progress(
+                &cfg,
+                &cat,
+                &task,
+                verify_now,
+                op_id,
+                Some(run.progress()),
             ))
             .await;
+            run.finish(&cat, summary.failed_dbs.is_empty());
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {
                 return Err(format!(
@@ -1112,10 +1140,20 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
+            let run = CommandRun::start(
+                op_id,
+                ScheduledAction::Log,
+                RunKind::Backup,
+                Some(format!("{db_name} · WAL")),
+            );
+            run.progress().set_phase("archiving_wal", None);
             let outcome = Box::pin(archive_postgres_wal_segment(
                 &cfg, &cat, &wal_path, &wal_file, &db_name, op_id,
             ))
-            .await?;
+            .await;
+            // A busy server archives thousands of WAL files a day, so only slow ones are kept.
+            run.finish_if_slower(&cat, SLOW_WAL_ARCHIVE, outcome.is_ok());
+            let outcome = outcome?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&outcome)?);
             } else if outcome.already_archived {

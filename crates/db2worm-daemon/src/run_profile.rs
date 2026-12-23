@@ -33,8 +33,57 @@ pub const PHASE_SQL_VERIFY: &str = "sql_verify";
 /// Alerts and other work after the last database.
 const PHASE_FINISHING: &str = "finishing";
 const PHASE_PREFLIGHT: &str = "preflight";
+/// SQL Server creates the files of the database before it writes the first page.
+pub const PHASE_RESTORE_FILES: &str = "restore_files";
+pub const PHASE_RESTORE_FULL: &str = "restore_full";
+pub const PHASE_RESTORE_DIFF: &str = "restore_diff";
+pub const PHASE_RESTORE_LOG: &str = "restore_log";
+/// All pages of a full backup are written; SQL Server still completes the restore.
+pub const PHASE_RESTORE_FINISH: &str = "restore_finish";
+/// Restore of a database whose steps are not known, or not known yet.
+pub const PHASE_RESTORING_DB: &str = "restoring_db";
+pub const PHASE_CHECKDB: &str = "checkdb";
 pub const PHASE_UPLOADING: &str = "uploading";
 pub const PHASE_VERIFYING_REMOTE: &str = "verifying_remote";
+
+/// What a run was started for. [`ScheduledAction`] has one value for everything but backups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunKind {
+    Backup,
+    RestoreTest,
+    Restore,
+    Standby,
+    Takeover,
+    Failover,
+    Benchmark,
+    Catalog,
+}
+
+impl RunKind {
+    /// Reads the kind from the key that keeps the coordinator from running the same work twice.
+    pub(crate) fn of(action: ScheduledAction, dedup_key: &str) -> Self {
+        match dedup_key.split(':').next().unwrap_or_default() {
+            "disaster" => Self::Restore,
+            "standby" => Self::Standby,
+            "takeover" => Self::Takeover,
+            "promote" | "catch-up" => Self::Failover,
+            "benchmark" => Self::Benchmark,
+            "catalog" => Self::Catalog,
+            _ if action == ScheduledAction::RestoreTest => Self::RestoreTest,
+            _ => Self::Backup,
+        }
+    }
+}
+
+/// How far the current step is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
+pub struct StepProgress {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remaining_secs: Option<u64>,
+}
 
 /// CPU in percent of the whole server and memory in bytes of a group of processes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -60,6 +109,9 @@ pub struct LoadSample {
     pub pack: ProcessLoad,
     /// DB2WORM itself.
     pub own: ProcessLoad,
+    /// Percent of the current step, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<f64>,
 }
 
 impl LoadSample {
@@ -91,6 +143,8 @@ impl LoadSample {
                 cpu: cpu(|s| s.own.cpu),
                 mem: bytes(|s| s.own.mem),
             },
+            // Not an average: the next step starts again at 0.
+            progress: samples.iter().rev().find_map(|s| s.progress),
         })
     }
 }
@@ -180,6 +234,9 @@ impl RunStep {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunProfile {
     pub action: ScheduledAction,
+    /// Missing in runs that rc.30 stored.
+    #[serde(default)]
+    pub(crate) kind: Option<RunKind>,
     pub job_name: Option<String>,
     pub started_at_utc: DateTime<Utc>,
     /// Length of the run, or its age while it is running.
@@ -193,6 +250,35 @@ pub struct RunProfile {
     /// Stored in a column of its own, so that the list of runs does not read it.
     #[serde(skip)]
     pub samples: Vec<LoadSample>,
+    /// Only while the run is active.
+    #[serde(skip)]
+    pub progress: StepProgress,
+}
+
+impl RunProfile {
+    #[must_use]
+    pub fn kind(&self) -> RunKind {
+        self.kind.unwrap_or_else(|| RunKind::of(self.action, ""))
+    }
+
+    /// Runs that come many times a day and are hidden in the history at first: LOG backups, and
+    /// syncs that found nothing or only LOG backups.
+    #[must_use]
+    pub fn is_minor(&self) -> bool {
+        self.action == ScheduledAction::Log
+            || (self.kind() == RunKind::Standby
+                && self.state == "completed"
+                && !self.steps.iter().any(|step| {
+                    [
+                        PHASE_RESTORE_FILES,
+                        PHASE_RESTORE_FULL,
+                        PHASE_RESTORE_DIFF,
+                        PHASE_CHECKDB,
+                        PHASE_RESTORING_DB,
+                    ]
+                    .contains(&step.phase.as_str())
+                }))
+    }
 }
 
 #[derive(Debug)]
@@ -205,13 +291,21 @@ struct Recording {
     pending: Vec<LoadSample>,
     samples_per_point: usize,
     last_sample_ms: u64,
+    /// Position in the file that is being downloaded.
+    downloaded: u64,
 }
 
 impl Recording {
-    fn new(action: ScheduledAction, job_name: Option<String>, now_utc: DateTime<Utc>) -> Self {
+    fn new(
+        action: ScheduledAction,
+        kind: RunKind,
+        job_name: Option<String>,
+        now_utc: DateTime<Utc>,
+    ) -> Self {
         let mut recording = Self {
             profile: RunProfile {
                 action,
+                kind: Some(kind),
                 job_name,
                 started_at_utc: now_utc,
                 duration_ms: 0,
@@ -221,12 +315,14 @@ impl Recording {
                 load: LoadTotals::default(),
                 steps: Vec::new(),
                 samples: Vec::new(),
+                progress: StepProgress::default(),
             },
             database: None,
             current: 0,
             pending: Vec::new(),
             samples_per_point: 1,
             last_sample_ms: 0,
+            downloaded: 0,
         };
         recording.push_step(PHASE_PREFLIGHT, 0);
         recording
@@ -248,11 +344,47 @@ impl Recording {
             if step.phase == phase && step.database == self.database {
                 return;
             }
+            let is_named_now = step.phase == PHASE_RESTORING_DB
+                && step.database == self.database
+                && [PHASE_RESTORE_FULL, PHASE_RESTORE_DIFF, PHASE_RESTORE_LOG].contains(&phase);
+            if is_named_now {
+                step.phase = phase.to_string();
+                return;
+            }
             // `end_step` may have closed it already.
             step.end_ms.get_or_insert(now_ms);
         }
         self.current = self.profile.steps.len();
+        self.profile.progress = StepProgress::default();
         self.push_step(phase, now_ms);
+    }
+
+    /// Splits the restore of a full backup by what SQL Server reports: it stays at 0 % while it
+    /// creates the files, and at 100 % while it completes the restore.
+    fn enter_full_restore_stage(&mut self, percent: f64, now_ms: u64) {
+        let Some(step) = self.profile.steps.get_mut(self.current) else {
+            return;
+        };
+        if step.phase == PHASE_RESTORE_FULL
+            && percent <= 0.0
+            && self.profile.progress.percent.is_none()
+        {
+            step.phase = PHASE_RESTORE_FILES.to_string();
+        } else if step.phase == PHASE_RESTORE_FILES && percent > 0.0 {
+            let bytes = step.bytes.take();
+            self.enter(PHASE_RESTORE_FULL, now_ms);
+            self.profile.steps[self.current].bytes = bytes;
+        }
+        if percent >= 100.0 && self.profile.steps[self.current].phase == PHASE_RESTORE_FULL {
+            self.enter(PHASE_RESTORE_FINISH, now_ms);
+        }
+    }
+
+    fn current_phase(&self) -> &str {
+        self.profile
+            .steps
+            .get(self.current)
+            .map_or("", |step| step.phase.as_str())
     }
 
     fn set_database(&mut self, database: Option<String>, now_ms: u64) {
@@ -269,11 +401,22 @@ impl Recording {
     }
 
     /// Reading the archive back is part of the upload phase, but it is a step of its own here.
-    fn on_transfer(&mut self, direction: TransferDirection, now_ms: u64) {
+    fn on_transfer(&mut self, direction: TransferDirection, bytes_done: u64, now_ms: u64) {
         let phase = match direction {
             TransferDirection::Upload => PHASE_UPLOADING,
             TransferDirection::VerifyRead => PHASE_VERIFYING_REMOTE,
-            TransferDirection::Download => return,
+            TransferDirection::Download => {
+                // Every file of the backup chain starts again at 0.
+                let new = bytes_done
+                    .checked_sub(self.downloaded)
+                    .unwrap_or(bytes_done);
+                self.downloaded = bytes_done;
+                let step = self.profile.steps.get_mut(self.current);
+                if let Some(step) = step.filter(|step| step.phase == "downloading") {
+                    step.bytes = Some(step.bytes.unwrap_or(0).saturating_add(new));
+                }
+                return;
+            }
         };
         let is_upload = self.profile.steps.get(self.current).is_some_and(|step| {
             [PHASE_UPLOADING, PHASE_VERIFYING_REMOTE].contains(&step.phase.as_str())
@@ -308,7 +451,8 @@ impl Recording {
         }
     }
 
-    fn add_sample(&mut self, sample: LoadSample) {
+    fn add_sample(&mut self, mut sample: LoadSample) {
+        sample.progress = self.profile.progress.percent.map(round1);
         let (from, to) = (self.last_sample_ms, sample.t);
         let interval_ms = to.saturating_sub(from);
         if interval_ms == 0 {
@@ -348,6 +492,7 @@ impl Recording {
             step.end_ms.get_or_insert(now_ms);
         }
         self.profile.state = state.to_string();
+        self.profile.progress = StepProgress::default();
         self.profile.duration_ms = now_ms;
     }
 }
@@ -361,11 +506,15 @@ pub(crate) struct RunRecorder {
 }
 
 impl RunRecorder {
-    pub(crate) fn start(action: ScheduledAction, job_name: Option<String>) -> Arc<Self> {
+    pub(crate) fn start(
+        action: ScheduledAction,
+        kind: RunKind,
+        job_name: Option<String>,
+    ) -> Arc<Self> {
         let recorder = Arc::new(Self {
             started: Instant::now(),
             finished: AtomicBool::new(false),
-            recording: Mutex::new(Recording::new(action, job_name, Utc::now())),
+            recording: Mutex::new(Recording::new(action, kind, job_name, Utc::now())),
         });
         let weak = Arc::downgrade(&recorder);
         let sampling = std::thread::Builder::new()
@@ -415,8 +564,20 @@ impl RunRecorder {
         self.lock().set_database(database, self.now_ms());
     }
 
-    pub(crate) fn on_transfer(&self, direction: TransferDirection) {
-        self.lock().on_transfer(direction, self.now_ms());
+    pub(crate) fn on_transfer(&self, direction: TransferDirection, bytes_done: u64) {
+        self.lock()
+            .on_transfer(direction, bytes_done, self.now_ms());
+    }
+
+    pub(crate) fn set_progress(&self, progress: StepProgress) {
+        self.lock().profile.progress = progress;
+    }
+
+    /// Notes the percentage of a running restore of a full backup. Returns the step it is in now.
+    pub(crate) fn on_full_restore(&self, percent: f64) -> String {
+        let mut recording = self.lock();
+        recording.enter_full_restore_stage(percent, self.now_ms());
+        recording.current_phase().to_string()
     }
 
     /// Starts a step that runs beside the current one.
@@ -618,7 +779,12 @@ mod tests {
     use super::*;
 
     fn recording() -> Recording {
-        Recording::new(ScheduledAction::FullRegular, None, Utc::now())
+        Recording::new(
+            ScheduledAction::FullRegular,
+            RunKind::Backup,
+            None,
+            Utc::now(),
+        )
     }
 
     fn sample(t: u64, cpu: f64) -> LoadSample {
@@ -647,6 +813,95 @@ mod tests {
     }
 
     #[test]
+    fn a_full_restore_is_split_by_what_sql_server_reports() {
+        let mut r = recording();
+        r.enter(PHASE_RESTORE_FULL, 100);
+        r.add_bytes(&[PHASE_RESTORE_FULL], 77);
+        r.enter_full_restore_stage(0.0, 1_000);
+        r.enter_full_restore_stage(0.0, 2_000);
+        r.enter_full_restore_stage(12.0, 3_000);
+        r.profile.progress.percent = Some(12.0);
+        r.add_sample(sample(3_500, 1.0));
+        r.enter_full_restore_stage(100.0, 4_000);
+        assert_eq!(r.profile.progress, StepProgress::default());
+        r.finish("completed", 5_000);
+        assert_eq!(
+            times(&r)[1..],
+            [
+                (PHASE_RESTORE_FILES, None, 100, Some(3_000)),
+                (PHASE_RESTORE_FULL, None, 3_000, Some(4_000)),
+                (PHASE_RESTORE_FINISH, None, 4_000, Some(5_000)),
+            ]
+        );
+        let bytes: Vec<_> = r.profile.steps[1..].iter().map(|s| s.bytes).collect();
+        assert_eq!(bytes, [None, Some(77), None]);
+        assert_eq!(r.profile.samples[0].progress, Some(12.0));
+
+        // Without VIEW SERVER STATE nothing is reported, and the restore stays one step.
+        let mut r = recording();
+        r.enter(PHASE_RESTORE_FULL, 100);
+        r.finish("completed", 200);
+        assert_eq!(r.profile.steps[1].phase, PHASE_RESTORE_FULL);
+    }
+
+    #[test]
+    fn downloaded_bytes_add_up_over_the_files_of_a_chain() {
+        let mut r = recording();
+        r.enter("downloading", 10);
+        for done in [40, 100, 30, 50] {
+            r.on_transfer(TransferDirection::Download, done, 20);
+        }
+        assert_eq!(r.profile.steps[1].bytes, Some(150));
+    }
+
+    #[test]
+    fn kinds_are_known_and_frequent_small_runs_are_minor() {
+        let test = ScheduledAction::RestoreTest;
+        for (key, kind) in [
+            ("disaster:sql:shop", RunKind::Restore),
+            ("standby:t1:false", RunKind::Standby),
+            ("takeover:t1", RunKind::Takeover),
+            ("promote:t1", RunKind::Failover),
+            ("catch-up:t1", RunKind::Failover),
+            ("benchmark:compression", RunKind::Benchmark),
+            ("catalog:reconstruct", RunKind::Catalog),
+            ("legacy:RestoreTest:false", RunKind::RestoreTest),
+        ] {
+            assert_eq!(RunKind::of(test, key), kind, "{key}");
+        }
+        assert_eq!(
+            RunKind::of(ScheduledAction::Diff, "job:erp:Diff:false"),
+            RunKind::Backup
+        );
+
+        let mut sync = Recording::new(test, RunKind::Standby, None, Utc::now());
+        // The restore is announced before its first backup is known.
+        sync.enter(PHASE_RESTORING_DB, 5);
+        sync.enter(PHASE_RESTORE_LOG, 10);
+        sync.finish("completed", 20);
+        assert!(sync.profile.is_minor());
+        sync.profile.state = "failed".to_string();
+        assert!(!sync.profile.is_minor());
+        sync.profile.state = "completed".to_string();
+        sync.enter(PHASE_CHECKDB, 30);
+        assert!(!sync.profile.is_minor());
+
+        // PostgreSQL restores the whole database without reporting steps.
+        let mut dump = Recording::new(test, RunKind::Standby, None, Utc::now());
+        dump.enter(PHASE_RESTORING_DB, 5);
+        dump.finish("completed", 20);
+        assert!(!dump.profile.is_minor());
+    }
+
+    #[test]
+    fn profiles_of_rc30_can_still_be_read() {
+        let mut value = serde_json::to_value(recording().profile).unwrap();
+        value.as_object_mut().unwrap().remove("kind");
+        let old: RunProfile = serde_json::from_value(value).unwrap();
+        assert_eq!(old.kind(), RunKind::Backup);
+    }
+
+    #[test]
     fn steps_follow_phases_databases_and_transfer_direction() {
         let mut r = recording();
         r.set_database(None, 5);
@@ -655,12 +910,12 @@ mod tests {
         // The same phase with another detail text is the same step.
         r.enter("sql_backup", 25);
         // Only an upload has a read-back part.
-        r.on_transfer(TransferDirection::VerifyRead, 30);
+        r.on_transfer(TransferDirection::VerifyRead, 0, 30);
         r.enter("uploading", 40);
         r.push_step(PHASE_LOCAL_COPY, 45);
-        r.on_transfer(TransferDirection::Upload, 50);
-        r.on_transfer(TransferDirection::Download, 55);
-        r.on_transfer(TransferDirection::VerifyRead, 60);
+        r.on_transfer(TransferDirection::Upload, 0, 50);
+        r.on_transfer(TransferDirection::Download, 0, 55);
+        r.on_transfer(TransferDirection::VerifyRead, 0, 60);
         // The read-back ends before the slower local copy.
         r.end_step(PHASE_VERIFYING_REMOTE, 63);
         r.end_step(PHASE_LOCAL_COPY, 65);

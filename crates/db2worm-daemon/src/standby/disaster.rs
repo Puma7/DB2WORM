@@ -713,6 +713,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                         "USE [master]; IF DATABASEPROPERTYEX({q_lit}, 'Status') = 'ONLINE' ALTER DATABASE {q_db} SET SINGLE_USER WITH ROLLBACK IMMEDIATE; {inner}"
                     );
                 }
+                executor.begin_restore_step(&files, idx);
                 if let Err(err) = executor.execute_mssql_sql(&sql).await {
                     if atomic_single_user
                         && let (Ok(q_db), Ok(q_lit)) =

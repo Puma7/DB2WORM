@@ -510,7 +510,7 @@ class StandbyTests(PageChecks, LabTestCase):
         expect(box).to_contain_text("Eine neue Datenbank erscheint erst auf dem Datenbankserver")
         job["phase"] = "restoring_db"
         page.clock.fast_forward("30:00")
-        expect(box).to_contain_text("Datenbank-Restore läuft")
+        expect(box).to_contain_text("Datenbank wird wiederhergestellt")
         expect(box).not_to_contain_text("Eine neue Datenbank erscheint")
         job.update(state="completed", summary={"succeeded_dbs": ["erp"]})
         page.clock.fast_forward("30:00")

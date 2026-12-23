@@ -1652,18 +1652,23 @@ impl CatalogStore {
         Ok(())
     }
 
-    /// `(operation_id, summary_json)` of the latest runs, newest first.
+    /// `(operation_id, summary_json)` of the latest runs, newest first: either backups, or
+    /// everything else (`"action":"restore_test"` in the summary).
     pub fn list_run_profiles(
         &self,
+        backups: bool,
         include_logs: bool,
         limit: usize,
     ) -> Result<Vec<(String, String)>, CatalogError> {
         let mut stmt = self.conn.prepare(
             "SELECT operation_id, summary_json FROM run_profiles
-             WHERE ?1 OR is_log = 0
-             ORDER BY started_at_utc DESC LIMIT ?2",
+             WHERE (?1 OR is_log = 0)
+               AND CASE WHEN json_valid(summary_json)
+                        THEN json_extract(summary_json, '$.action') IS 'restore_test'
+                        ELSE 0 END <> ?2
+             ORDER BY started_at_utc DESC LIMIT ?3",
         )?;
-        let rows = stmt.query_map(params![include_logs, limit as i64], |row| {
+        let rows = stmt.query_map(params![include_logs, backups, limit as i64], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
