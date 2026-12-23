@@ -1851,6 +1851,13 @@
       sub.className = 'small muted';
       sub.textContent = j.action + ' · ' + String(j.operation_id || '').slice(0, 12) + '…';
       tdJob.appendChild(sub);
+      if (j.has_run_profile) {
+        const runLink = document.createElement('a');
+        runLink.className = 'small';
+        runLink.href = '/history/run/' + encodeURIComponent(j.operation_id);
+        runLink.textContent = JOB_IS_DE ? 'Schritte und Serverlast' : 'Steps and server load';
+        tdJob.appendChild(runLink);
+      }
       tr.appendChild(tdJob);
 
       // Col 2: Status & Phase

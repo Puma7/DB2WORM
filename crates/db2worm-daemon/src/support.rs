@@ -3656,6 +3656,8 @@ mod tests {
                     network_path: None,
                     network_relayed: false,
                     transport_detail: None,
+                    has_run_profile: false,
+                    recorder: None,
                 },
                 // Live first-ever backup of a brand-new `AllNonSystem` database (absent from config & catalog)
                 BackgroundJobStatus {
@@ -3689,6 +3691,8 @@ mod tests {
                     network_path: None,
                     network_relayed: false,
                     transport_detail: None,
+                    has_run_profile: false,
+                    recorder: None,
                 },
                 // Live short (3-char) newly discovered database embedded in archive filename
                 BackgroundJobStatus {
@@ -3721,6 +3725,8 @@ mod tests {
                     network_path: None,
                     network_relayed: false,
                     transport_detail: None,
+                    has_run_profile: false,
+                    recorder: None,
                 },
             ],
             running_count: 2,

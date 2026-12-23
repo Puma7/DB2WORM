@@ -1,5 +1,58 @@
 {% extends "base.html" %}
 {% block content %}
+<div class="card" id="runs">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Letzte Läufe{% else %}Latest runs{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Wie lange jeder Schritt gedauert hat und wie stark der Server dabei ausgelastet war. Ein Klick auf den Zeitpunkt zeigt den Ablauf als Grafik.{% else %}How long each step took and how busy the server was. Click the time to see the run as a chart.{% endif %}
+      </div>
+    </div>
+    <div class="toolbar-right">
+      {% if shows_log_runs %}
+      <a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}#runs">{% if is_de %}LOG-Läufe ausblenden{% else %}Hide LOG runs{% endif %}</a>
+      {% else %}
+      <a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}&runs=all#runs">{% if is_de %}LOG-Läufe anzeigen{% else %}Show LOG runs{% endif %}</a>
+      {% endif %}
+    </div>
+  </div>
+  {% if runs.is_empty() %}
+  <p class="muted">{% if is_de %}Noch kein Lauf aufgezeichnet. Der nächste Lauf erscheint hier.{% else %}No run recorded yet. The next run appears here.{% endif %}</p>
+  {% else %}
+  <div class="table-wrap run-table">
+    <table>
+      <thead>
+        <tr>
+          <th>{% if is_de %}Zeitpunkt{% else %}Time{% endif %}</th>
+          <th>Job</th>
+          <th>Status</th>
+          <th>{% if is_de %}Gesamt{% else %}Total{% endif %}</th>
+          <th>{% if is_de %}Datenbank sichern{% else %}Database backup{% endif %}</th>
+          <th>{% if is_de %}Packen &amp; verschlüsseln{% else %}Compress &amp; encrypt{% endif %}</th>
+          <th>{% if is_de %}Hochladen{% else %}Upload{% endif %}</th>
+          <th>{% if is_de %}CPU max.{% else %}CPU max{% endif %}</th>
+          <th>{% if is_de %}RAM max.{% else %}RAM max{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for run in runs %}
+        <tr>
+          <td class="cell-nowrap"><a href="{{ run.url }}">{{ run.time }}</a></td>
+          <td>{{ run.name }}{% if run.kind != "" %} <span class="muted">{{ run.kind }}</span>{% endif %}</td>
+          <td class="cell-nowrap"><span class="badge {{ run.state_class }}">{{ run.state }}</span></td>
+          <td class="cell-nowrap"><strong>{{ run.total }}</strong></td>
+          <td class="cell-nowrap">{{ run.backup }}</td>
+          <td class="cell-nowrap">{{ run.pack }}</td>
+          <td class="cell-nowrap">{{ run.upload }}</td>
+          <td class="cell-nowrap">{{ run.cpu_max }}</td>
+          <td class="cell-nowrap">{{ run.mem_max }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
 <div class="card">
   <div class="card-header">
     <div>
@@ -67,7 +120,7 @@
         {% for ev in events %}
         <tr>
           <td class="cell-nowrap">{{ ev.time_utc }}</td>
-          <td class="cell-mono cell-nowrap">{{ ev.operation_id }}</td>
+          <td class="cell-mono cell-nowrap">{% if ev.has_run_profile %}<a href="/history/run/{{ ev.operation_id }}?lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Schritte und Serverlast dieses Laufs{% else %}Steps and server load of this run{% endif %}">{{ ev.operation_id }}</a>{% else %}{{ ev.operation_id }}{% endif %}</td>
           <td class="cell-nowrap"><code>{{ ev.action }}</code></td>
           <td class="cell-nowrap"><span class="badge {{ ev.outcome_badge_class }}">{{ ev.outcome }}</span></td>
           <td class="cell-detail">{{ ev.detail }}</td>
