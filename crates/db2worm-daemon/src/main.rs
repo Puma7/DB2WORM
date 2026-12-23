@@ -1225,6 +1225,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 full,
                 auto_threads,
                 upload_mbit_s: upload_mbit,
+                ..CompressionBenchmarkRequest::default()
             };
             let report = |detail: String| eprintln!("{detail}");
             let control = BenchmarkControl {

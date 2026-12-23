@@ -223,6 +223,7 @@ These commands accept all options of `db2wormd`; `db2worm` adds `--config` itsel
 sudo db2worm benchmark-compression --projected-db-gb 120
 # Full benchmark: all methods up to level 5, best thread count, total time with a 300 Mbit/s upload
 sudo db2worm benchmark-compression --full --projected-db-gb 120 --upload-mbit 300
+# To measure with your own data, use the web UI: Backup Jobs -> Advanced: measure compression
 
 # Upload benchmark (64 KiB × 1 vs. Adaptive Large-MTU × N streams)
 # It picks the test size itself (up to 2 GiB on SMB3); --mib sets a fixed one

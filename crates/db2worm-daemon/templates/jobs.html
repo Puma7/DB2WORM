@@ -820,15 +820,28 @@
 <!-- COMPRESSION BENCHMARK & PERSISTENT HISTORY -->
 <details class="card-details" id="compression-benchmark-card">
   <summary>{% if is_de %}Erweitert: Kompression messen{% else %}Advanced: measure compression{% endif %}</summary>
-  <p class="small muted">{% if is_de %}Misst auf diesem Server, wie schnell und wie klein ein Backup wird. Der ausführliche Test probiert alle Verfahren in den Stufen 1 bis 5 durch, findet die passende Zahl der CPU-Threads und zeigt, womit das Backup samt Upload am schnellsten fertig ist. Er dauert meist 5 bis 15 Minuten; volle und differenzielle Backups warten so lange.{% else %}Measures on this server how fast and how small a backup gets. The full test tries every method at levels 1 to 5, finds the right number of CPU threads and shows which setting finishes the backup and its upload soonest. It usually takes 5 to 15 minutes; full and differential backups wait until it is done.{% endif %}</p>
+  <p class="small muted">{% if is_de %}Misst auf diesem Server, wie schnell und wie klein ein Backup wird. Der Test findet die passende Zahl der CPU-Threads und zeigt, womit das Backup samt Upload am schnellsten fertig ist. Der Schnelltest misst die üblichen Einstellungen in wenigen Minuten, der ausführliche alle Verfahren in den Stufen 1 bis 5. Volle und differenzielle Backups warten so lange.{% else %}Measures on this server how fast and how small a backup gets. The test finds the right number of CPU threads and shows which setting finishes the backup and its upload soonest. The quick test measures the common settings in a few minutes, the full one every method at levels 1 to 5. Full and differential backups wait until it is done.{% endif %}</p>
 
   <input type="hidden" id="bench_job_id" value="{% if show_editor %}{{ editing.id }}{% endif %}" />
   <div class="field-grid-3">
     <div class="field">
+      <label class="field-label" for="bench_source">{% if is_de %}Gemessen wird{% else %}Data{% endif %}</label>
+      <select id="bench_source" onchange="syncBenchMode()">
+        {% if !jobs.is_empty() %}<option value="real" selected>{% if is_de %}Deine Datenbank (genau){% else %}Your database (accurate){% endif %}</option>{% endif %}
+        <option value="sample">{% if is_de %}Erzeugte Beispieldaten (grobe Schätzung){% else %}Generated sample data (rough estimate){% endif %}</option>
+      </select>
+    </div>
+    <div class="field bench-real-only">
+      <label class="field-label" for="bench_real_job">{% if is_de %}Backup-Job{% else %}Backup job{% endif %}</label>
+      <select id="bench_real_job" onchange="syncBenchMode()">
+        {% for j in jobs %}<option value="{{ j.id }}" data-enabled="{{ j.enabled }}">{{ j.name }}</option>{% endfor %}
+      </select>
+    </div>
+    <div class="field">
       <label class="field-label" for="bench_mode">{% if is_de %}Umfang{% else %}Scope{% endif %}</label>
       <select id="bench_mode" onchange="syncBenchMode()">
-        <option value="full" selected>{% if is_de %}Ausführlich (alle Verfahren und Stufen){% else %}Full (all methods and levels){% endif %}</option>
-        <option value="quick">{% if is_de %}Kurz (einzelne Stufen){% else %}Quick (a few levels){% endif %}</option>
+        <option value="quick" selected>{% if is_de %}Schnelltest (übliche Einstellungen){% else %}Quick (common settings){% endif %}</option>
+        <option value="full">{% if is_de %}Ausführlich (alle Verfahren und Stufen){% else %}Full (all methods and levels){% endif %}</option>
       </select>
     </div>
     <div class="field">
@@ -838,13 +851,13 @@
         <option value="32">32 MiB</option>
         <option value="64">64 MiB</option>
         <option value="128">128 MiB</option>
-        <option value="256" selected>256 MiB</option>
+        <option value="256">256 MiB</option>
         <option value="512">512 MiB</option>
-        <option value="1024">1024 MiB</option>
+        <option value="1024" selected>1024 MiB</option>
       </select>
       <div class="field-hint">{% if is_de %}Größer misst genauer, vor allem auf schnellen Servern.{% else %}Larger is more accurate, above all on fast servers.{% endif %}</div>
     </div>
-    <div class="field">
+    <div class="field bench-sample-only">
       <label class="field-label" for="bench_db_gb">{% if is_de %}Ziel-DB-Größe (GiB){% else %}Target DB Size (GiB){% endif %}</label>
       <input id="bench_db_gb" type="number" min="1" max="100000" value="{{ default_projected_db_gb }}" />
     </div>
@@ -875,7 +888,7 @@
   </div>
 
   <div style="display:flex; gap:16px; align-items:center; flex-wrap:wrap; margin-top:12px;">
-    <label class="check-row" style="margin:0;">
+    <label class="check-row bench-sample-only" style="margin:0;">
       <input type="checkbox" id="bench_encrypted" checked />
       <span>{% if is_de %}Mit AES-256 messen (Einweg-Testschlüssel, Tresor bleibt unberührt){% else %}Include AES-256 overhead (ephemeral key, Vault untouched){% endif %}</span>
     </label>
@@ -885,12 +898,16 @@
 {% if is_de %}LZLab mitmessen{% else %}Include LZLab{% endif %}
       </span>
     </label>
-    <button type="button" class="btn btn-sm" id="btn-run-bench" onclick="runCompressionBenchmark()">
+    <button type="button" class="btn btn-sm bench-sample-only" id="btn-run-bench" onclick="runCompressionBenchmark()">
       {% if is_de %}Benchmark starten{% else %}Run Benchmark{% endif %}
     </button>
+    <button type="button" class="btn btn-sm bench-real-only" id="btn-real-now" onclick="runCompressionBenchmark('now')">{% if is_de %}Jetzt sichern und messen{% else %}Back up now and measure{% endif %}</button>
+    <button type="button" class="btn btn-secondary btn-sm bench-real-only" id="btn-real-next" onclick="runCompressionBenchmark('next')">{% if is_de %}Beim nächsten vollen Backup messen{% else %}Measure with the next full backup{% endif %}</button>
     <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-cancel-bench">{% if is_de %}Abbrechen{% else %}Cancel{% endif %}</button>
   </div>
 
+  <p class="small muted bench-real-only" style="margin:10px 0 0;">{% if is_de %}DB2WORM kopiert aus dem fertigen Backup Stücke von allen Stellen in den Arbeitsordner auf diesem Server und misst damit, sobald das Backup hochgeladen ist. Die Kopie enthält unverschlüsselte Daten deiner Datenbank. Sie verlässt den Server nicht und wird nach der Messung gelöscht.{% else %}DB2WORM copies pieces from all over the finished backup into the working folder on this server and measures with them once the backup is uploaded. The copy holds unencrypted data of your database. It never leaves the server and is deleted after the measurement.{% endif %}</p>
+  <div id="bench-waiting" class="vault-inline-box hidden" role="status" style="margin-top:10px;"></div>
   <div id="bench-status" class="inline-result" role="status" aria-live="polite" style="margin-top:10px;"></div>
   <div id="bench-latest-wrap" class="hidden" style="margin-top:14px;"></div>
 
@@ -1324,7 +1341,8 @@
     wrap.textContent = '';
     wrap.classList.remove('hidden');
     const title = document.createElement('strong');
-    title.textContent = (JOB_IS_DE ? 'Ausführlicher Test vom ' : 'Full test of ') + fmtBenchDate(rec.created_at_utc)
+    title.textContent = (JOB_IS_DE ? 'Test vom ' : 'Test of ') + fmtBenchDate(rec.created_at_utc)
+      + (rec.real_backup ? (JOB_IS_DE ? ' mit echten Daten von ' : ' with real data of ') + rec.real_backup.database : '')
       + ' · ' + rec.server_name + ' · ' + rec.cpu_count + (JOB_IS_DE ? ' CPU-Kerne' : ' CPU cores')
       + ' · ' + Math.round(rec.sample_size_bytes / (1024 * 1024)) + ' MiB';
     const box = document.createElement('div');
@@ -1507,6 +1525,7 @@
       const data = await parseJsonResponse(resp);
       if (data.ok && Array.isArray(data.records)) {
         renderBenchHistory(data.records);
+        showWaitingBenchmark(data.waiting);
       }
     } catch (_) {}
   }
@@ -1582,9 +1601,76 @@
 
   function syncBenchMode() {
     const isFull = document.getElementById('bench_mode').value === 'full';
-    document.getElementById('bench_sample_mib').value = isFull ? '256' : '32';
-    document.getElementById('bench_threads').value = isFull ? '' : '2';
-    document.querySelector('#bench_threads option[value=""]').disabled = !isFull;
+    const isReal = document.getElementById('bench_source').value === 'real';
+    const findsThreads = isFull || isReal;
+    document.getElementById('bench_sample_mib').value = isReal ? '1024' : isFull ? '256' : '32';
+    document.getElementById('bench_threads').value = findsThreads ? '' : '2';
+    document.querySelector('#bench_threads option[value=""]').disabled = !findsThreads;
+    document.querySelectorAll('.bench-real-only').forEach(function (n) { n.classList.toggle('hidden', !isReal); });
+    document.querySelectorAll('.bench-sample-only').forEach(function (n) { n.classList.toggle('hidden', isReal); });
+    // A job that is switched off makes no backup by itself.
+    const job = document.getElementById('bench_real_job').selectedOptions[0];
+    document.getElementById('btn-real-next').disabled = !job || job.dataset.enabled !== 'true';
+  }
+  syncBenchMode();
+
+  // The measurement that waits for the next full backup, if there is one.
+  function showWaitingBenchmark(waiting) {
+    const box = document.getElementById('bench-waiting');
+    box.classList.toggle('hidden', !waiting);
+    box.textContent = '';
+    if (!waiting) return;
+    const text = document.createElement('div');
+    text.textContent = JOB_IS_DE
+      ? 'Die Messung wartet auf das nächste volle Backup von „' + waiting.job_name + '“ und startet danach von selbst.'
+      : 'The measurement waits for the next full backup of "' + waiting.job_name + '" and then starts by itself.';
+    box.appendChild(text);
+    if (waiting.problem) {
+      const problem = document.createElement('div');
+      problem.className = 'small';
+      problem.textContent = (JOB_IS_DE ? 'Das letzte Backup lieferte keine Probe: ' : 'The last backup provided no sample: ') + waiting.problem.replace(/\.$/, '')
+        + (JOB_IS_DE
+          ? '. Nächster Schritt: Schaffe Platz auf dem Laufwerk des Datenordners und prüfe, ob DB2WORM dort schreiben darf, oder wähle eine kleinere Stichprobe. Das nächste volle Backup versucht es dann wieder. (operation_id='
+          : '. Next step: Free space on the drive of the data folder and check that DB2WORM can write there, or choose a smaller sample. The next full backup then tries again. (operation_id=') + waiting.id + ')';
+      box.appendChild(problem);
+    }
+    const stop = document.createElement('button');
+    stop.type = 'button';
+    stop.className = 'btn btn-secondary btn-sm';
+    stop.style.marginTop = '8px';
+    stop.textContent = JOB_IS_DE ? 'Nicht mehr messen' : 'Do not measure';
+    stop.addEventListener('click', async function () {
+      stop.disabled = true;
+      try {
+        const data = await parseJsonResponse(await fetch('/api/benchmark/compression/real/cancel', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
+          body: JSON.stringify({ csrf_token: JOB_CSRF })
+        }));
+        if (!data.ok) throw data.error;
+        showWaitingBenchmark(null);
+      } catch (e) {
+        stop.disabled = false;
+        setBenchStatus('err', String(e));
+      }
+    });
+    box.appendChild(stop);
+  }
+
+  // Same as the "Run Now" button of the job; the page then shows the running backup.
+  function startBackupOf(jobId) {
+    const form = document.createElement('form');
+    form.method = 'post';
+    form.action = '/backup-jobs/run';
+    [['csrf_token', JOB_CSRF], ['id', jobId]].forEach(function (pair) {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = pair[0];
+      input.value = pair[1];
+      form.appendChild(input);
+    });
+    document.body.appendChild(form);
+    form.submit();
   }
 
   function setBenchStatus(kind, text) {
@@ -1597,6 +1683,7 @@
   async function followBenchmark(jobId) {
     const run = document.getElementById('btn-run-bench');
     const cancel = document.getElementById('btn-cancel-bench');
+    FOLLOWED_BENCHMARK = jobId;
     run.disabled = true;
     cancel.classList.remove('hidden');
     cancel.onclick = function () { executeCancelJob({ operation_id: jobId }); };
@@ -1626,16 +1713,30 @@
     } catch (e) {
       setBenchStatus('err', String(e));
     } finally {
+      FOLLOWED_BENCHMARK = null;
       run.disabled = false;
       cancel.classList.add('hidden');
     }
   }
 
-  async function runCompressionBenchmark() {
+  // `real` is 'now' or 'next' for a measurement with the data of a backup.
+  async function runCompressionBenchmark(real) {
     const upload = document.getElementById('bench_upload').value;
     const threads = document.getElementById('bench_threads').value;
+    const realJob = document.getElementById('bench_real_job').value;
+    if (real === 'now') {
+      // A running backup started before the request and would provide no sample.
+      await refreshLiveJobs(true);
+      const isBusy = LIVE_JOBS_CACHE.some(function (j) { return j.job_id === realJob && isActiveState(j) && String(j.action).startsWith('full'); });
+      if (isBusy) {
+        setBenchStatus('warn', JOB_IS_DE
+          ? 'Dieser Job macht gerade ein volles Backup. Klicke noch einmal, sobald es fertig ist.'
+          : 'This job is making a full backup right now. Click again once it is done.');
+        return;
+      }
+    }
     document.getElementById('btn-run-bench').disabled = true;
-    setBenchStatus('info', JOB_IS_DE ? 'Benchmark startet…' : 'Starting the benchmark…');
+    if (!real) setBenchStatus('info', JOB_IS_DE ? 'Benchmark startet…' : 'Starting the benchmark…');
     try {
       const resp = await fetch('/api/benchmark/compression/run', {
         method: 'POST',
@@ -1648,14 +1749,20 @@
           upload_mbit_s: upload ? Number(upload) : null,
           threads: threads ? Number(threads) : null,
           priority: document.getElementById('bench_priority').value,
-          encrypted: Boolean(document.getElementById('bench_encrypted').checked),
+          encrypted: real ? null : Boolean(document.getElementById('bench_encrypted').checked),
           include_lzlab: Boolean(document.getElementById('bench_include_lzlab')?.checked),
-          job_id: document.getElementById('bench_job_id')?.value || null
+          real_data: Boolean(real),
+          job_id: (real ? realJob : document.getElementById('bench_job_id')?.value) || null
         })
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
         setBenchStatus('err', data.error || (JOB_IS_DE ? 'Die Messung wurde nicht gestartet.' : 'Benchmark rejected'));
+        return;
+      }
+      if (real) {
+        showWaitingBenchmark(data.waiting);
+        if (real === 'now') startBackupOf(realJob);
         return;
       }
       await followBenchmark(data.job_id);
@@ -1666,13 +1773,27 @@
     }
   }
 
+  let FOLLOWED_BENCHMARK = null;
+  let SEEN_JOB_STATES = '';
+
+  // Called after each look at the running jobs, once the benchmark card was opened: a waiting
+  // measurement starts by itself when its backup is done.
+  function watchBenchmark() {
+    if (!document.getElementById('compression-benchmark-card').dataset.loaded) return;
+    const running = LIVE_JOBS_CACHE.find(function (j) { return j.job_name === 'Compression benchmark' && isActiveState(j); });
+    if (running && !FOLLOWED_BENCHMARK) followBenchmark(running.operation_id);
+    const states = LIVE_JOBS_CACHE.map(function (j) { return j.operation_id + isActiveState(j); }).join();
+    const isWaiting = !document.getElementById('bench-waiting').classList.contains('hidden');
+    if (isWaiting && states !== SEEN_JOB_STATES) refreshBenchmarkHistory();
+    SEEN_JOB_STATES = states;
+  }
+
   // The last result, and a benchmark that is still running, are there when the card opens.
   document.getElementById('compression-benchmark-card').addEventListener('toggle', async function () {
     if (!this.open || this.dataset.loaded) return;
     this.dataset.loaded = 'true';
     refreshBenchmarkHistory();
-    const running = LIVE_JOBS_CACHE.find(function (j) { return j.job_name === 'Compression benchmark' && isActiveState(j); });
-    if (running) followBenchmark(running.operation_id);
+    watchBenchmark();
   });
 
   let JOB_WORM_EST_TIMER = null;
@@ -2330,6 +2451,7 @@
           const srvNow = Date.parse(data.server_now_utc || '');
           LIVE_JOBS_SERVER_NOW_MS = Number.isFinite(srvNow) ? srvNow : Date.now();
           renderLiveJobsCache();
+          watchBenchmark();
           if ((data.running_count || 0) > 0 || (data.queued_count || 0) > 0) {
             nextDelay = 3000;
           }

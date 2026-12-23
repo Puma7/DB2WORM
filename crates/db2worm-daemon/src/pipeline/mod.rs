@@ -725,6 +725,7 @@ pub use self::backup::{
     archive_postgres_wal_segment_with_backend, execute_backup_pipeline,
     execute_backup_pipeline_with_options,
 };
+pub(crate) use self::benchmark::UPLOAD_BENCHMARK_TMP_PREFIX;
 pub use self::benchmark::{
     MAX_TEST_UPLOAD_BYTES, MAX_UPLOAD_BENCHMARK_HISTORY, StorageTestUploadReport,
     UPLOAD_AB_BENCHMARK_AUTO_MIB, UPLOAD_AB_BENCHMARK_MAX_GENERIC_MIB, UPLOAD_AB_BENCHMARK_MAX_MIB,

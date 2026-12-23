@@ -155,12 +155,30 @@ pub fn seven_zip_specs() -> Vec<BenchmarkProfileSpec> {
         .collect()
 }
 
-/// Thread counts worth testing on a server with `cores` logical cores.
-fn thread_candidates(cores: usize) -> Vec<u8> {
+/// The settings of a short run with real data: fast ones that also save space.
+#[must_use]
+pub fn is_common(spec: &BenchmarkProfileSpec) -> bool {
+    let codec = spec.lzlab_codec.unwrap_or_default();
+    match (spec.format, spec.lzlab_profile) {
+        (ArchiveFormat::SevenZip, _) => matches!(spec.level, 1 | 3),
+        (ArchiveFormat::LzLab, Some(LzLabProfile::Utf16)) => {
+            codec != LzLabCodec::Zstd || spec.level <= 3
+        }
+        (
+            ArchiveFormat::LzLab,
+            Some(LzLabProfile::Compact | LzLabProfile::Plain | LzLabProfile::Adaptive),
+        ) => codec == LzLabCodec::Zstd && spec.level == LZLAB_DEFAULT_ZSTD_LEVEL,
+        _ => false,
+    }
+}
+
+/// Thread counts worth testing on a server with `cores` logical cores. A short run leaves out one
+/// and two threads, which take longest and never win on a server with more cores.
+fn thread_candidates(cores: usize, is_short: bool) -> Vec<u8> {
     let most = cores.clamp(1, usize::from(MAX_THREADS)) as u8;
     let mut counts: Vec<u8> = [1, 2, 4, 6, 8, 12]
         .into_iter()
-        .filter(|n| *n < most)
+        .filter(|n| *n < most && (!is_short || *n >= 4))
         .collect();
     counts.push(most);
     counts
@@ -246,6 +264,7 @@ pub(crate) async fn run_matrix(
     bench: &PackBench,
     specs: &[BenchmarkProfileSpec],
     fixed_threads: Option<u8>,
+    is_short: bool,
     budget: Duration,
     control: &BenchmarkControl<'_>,
 ) -> Result<MatrixRun, String> {
@@ -260,7 +279,7 @@ pub(crate) async fn run_matrix(
     let candidates = if fixed_threads.is_some() {
         Vec::new()
     } else {
-        thread_candidates(cores)
+        thread_candidates(cores, is_short)
     };
     let total = families.len() * candidates.len() + specs.len();
     let mut done = 0;
@@ -696,6 +715,7 @@ mod tests {
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
             matrix: Some(BenchmarkMatrix::default()),
+            real_backup: None,
         }
     }
 
@@ -782,10 +802,12 @@ mod tests {
 
     #[test]
     fn thread_choice_prefers_fewer_threads_when_more_bring_little() {
-        assert_eq!(thread_candidates(1), [1]);
-        assert_eq!(thread_candidates(4), [1, 2, 4]);
-        assert_eq!(thread_candidates(10), [1, 2, 4, 6, 8, 10]);
-        assert_eq!(thread_candidates(64), [1, 2, 4, 6, 8, 12, 16]);
+        assert_eq!(thread_candidates(1, false), [1]);
+        assert_eq!(thread_candidates(4, false), [1, 2, 4]);
+        assert_eq!(thread_candidates(10, false), [1, 2, 4, 6, 8, 10]);
+        assert_eq!(thread_candidates(64, false), [1, 2, 4, 6, 8, 12, 16]);
+        assert_eq!(thread_candidates(32, true), [4, 6, 8, 12, 16]);
+        assert_eq!(thread_candidates(2, true), [2]);
         let mut tests: Vec<ThreadTest> = [(1, 100.0), (2, 190.0), (4, 300.0), (8, 320.0)]
             .map(|(threads, mib_per_sec)| ThreadTest {
                 family: PackFamily::LzLab,
