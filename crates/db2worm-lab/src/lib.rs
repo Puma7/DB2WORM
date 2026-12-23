@@ -1251,6 +1251,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(answer["ok"], is_ok, "{id}{query}: {answer}");
+            if !is_ok {
+                let error = answer["error"].as_str().unwrap();
+                assert!(error.contains("Next step: "), "{error}");
+                assert!(error.contains(answer["operation_id"].as_str().unwrap()));
+            }
             if is_ok {
                 let sweet_spot = &answer["view"]["picks"]["sweet_spot"];
                 total_minutes.extend(

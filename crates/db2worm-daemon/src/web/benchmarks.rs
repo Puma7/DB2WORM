@@ -371,30 +371,61 @@ pub(super) async fn benchmark_matrix_handler(
     State(state): State<Arc<AppState>>,
     Query(params): Query<BenchmarkMatrixParams>,
 ) -> Response {
+    let op_id = OperationId::new();
     let data_dir = state.config_snapshot().data_dir.clone();
     let view = tokio::task::spawn_blocking(move || {
-        let records = CompressionBenchmarkStore::load(&data_dir)?;
+        let records = CompressionBenchmarkStore::load(&data_dir).map_err(|err| {
+            (
+                format!("[E_BENCHMARK_HISTORY] The benchmark history could not be read: {err}"),
+                "Check that DB2WORM can read compression_benchmarks.json in its data folder, then reload the page.",
+            )
+        })?;
         let record = records
             .iter()
             .find(|r| r.id.to_string() == params.id)
-            .ok_or("This benchmark is no longer in the history.")?;
+            .ok_or_else(|| {
+                (
+                    "[E_BENCHMARK_NOT_FOUND] This benchmark is no longer in the history.".to_string(),
+                    "Reload the page and open another result, or run the full benchmark again.",
+                )
+            })?;
         let db_gb = params.db_gb.unwrap_or(record.projected_db_gb);
         if !(MIN_PROJECTED_DB_GB..=MAX_PROJECTED_DB_GB).contains(&db_gb) {
-            return Err(format!(
-                "db_gb ({db_gb}) must be between {MIN_PROJECTED_DB_GB} and {MAX_PROJECTED_DB_GB}"
+            return Err((
+                format!("[E_BENCHMARK_INPUT] The database size ({db_gb} GiB) is out of range."),
+                "Enter a size from 1 to 100000 GiB.",
             ));
         }
         let speed = match params.upload_mbit_s {
-            Some(mbit) => Some(manual_upload_speed(mbit)?),
+            Some(mbit) => Some(manual_upload_speed(mbit).map_err(|err| {
+                (
+                    format!("[E_BENCHMARK_INPUT] {err}."),
+                    "Correct the upload speed, for example 300 for 300 Mbit/s.",
+                )
+            })?),
             None => record.upload_speed.clone(),
         };
         Ok(build_matrix_view(record, db_gb, speed.as_ref()))
     })
     .await
-    .unwrap_or_else(|err| Err(format!("matrix task failed: {err}")));
+    .unwrap_or_else(|err| {
+        Err((
+            format!("[E_BENCHMARK_MATRIX] The calculation stopped: {err}"),
+            "Reload the page. If it happens again, create a support bundle in the settings.",
+        ))
+    });
     match view {
-        Ok(view) => Json(serde_json::json!({ "ok": true, "view": view })).into_response(),
-        Err(err) => Json(serde_json::json!({ "ok": false, "error": err })).into_response(),
+        Ok(view) => Json(serde_json::json!({ "ok": true, "operation_id": op_id, "view": view }))
+            .into_response(),
+        Err((problem, next_step)) => {
+            tracing::warn!(operation_id = %op_id, error = %problem, "Benchmark matrix not shown");
+            Json(serde_json::json!({
+                "ok": false,
+                "operation_id": op_id,
+                "error": format!("{problem} Next step: {next_step} (operation_id={op_id})")
+            }))
+            .into_response()
+        }
     }
 }
 

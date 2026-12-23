@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::benchmark_matrix::{
-    BenchmarkMatrix, PackFamily, find_sweet_spot, run_matrix, sweet_spot_text,
+    BenchmarkMatrix, MATRIX_BUDGET, PackFamily, find_sweet_spot, run_matrix, sweet_spot_text,
 };
 use crate::config::DaemonConfig;
 use crate::config::ensure_lzlab_self_tested;
@@ -1855,7 +1855,14 @@ pub async fn run_compression_benchmark_with_control(
     let mut matrix = None;
     let results = if req.full {
         let fixed_threads = (!req.auto_threads).then_some(req.threads);
-        let run = run_matrix(&tools, &effective_profiles, fixed_threads, control).await?;
+        let run = run_matrix(
+            &tools,
+            &effective_profiles,
+            fixed_threads,
+            MATRIX_BUDGET,
+            control,
+        )
+        .await?;
         threads = run.threads;
         matrix = Some(run.matrix);
         run.results
@@ -2820,6 +2827,59 @@ mod tests {
             CompressionBenchmarkStore::load(tmp.path()).unwrap().len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn failing_thread_tests_and_the_time_limit_keep_the_other_results() {
+        let Ok(seven_zip) = SevenZipConfig::discover() else {
+            return;
+        };
+        let tmp = TempDir::new().unwrap();
+        let sample_path = tmp.path().join("sample.bak");
+        generate_sql_sample(&sample_path, MIB).unwrap();
+        let bench = PackBench {
+            work_dir: tmp.path().to_path_buf(),
+            sample_path,
+            sample_size_bytes: MIB,
+            projected_db_gb: 100,
+            low_priority: false,
+            timeout: Duration::from_secs(60),
+            password: None,
+            // Every LZLab run fails.
+            lzlab: None,
+            lzlab_can_encrypt: false,
+            seven_zip: Some(seven_zip),
+            startup_ms: Vec::new(),
+        };
+        let specs = [
+            PackFamily::LzLab.test_spec(),
+            BenchmarkProfileSpec::simple(ArchiveFormat::SevenZip, 1),
+        ];
+        let steps = Mutex::new(Vec::new());
+        let report = |detail| steps.lock().unwrap().push(detail);
+        let control = BenchmarkControl {
+            on_progress: Some(&report),
+            ..BenchmarkControl::default()
+        };
+
+        let run = run_matrix(&bench, &specs, None, MATRIX_BUDGET, &control)
+            .await
+            .unwrap();
+        assert_eq!(run.results.len(), 1);
+        assert_eq!(run.results[0].format, ArchiveFormat::SevenZip);
+        let tests = &run.matrix.thread_tests;
+        assert!(!tests.is_empty());
+        assert!(tests.iter().all(|t| t.family == PackFamily::SevenZip));
+        // One entry per thread count, and one for the profile itself.
+        assert_eq!(run.matrix.skipped.len(), tests.len() + 1);
+
+        steps.lock().unwrap().clear();
+        let err = run_matrix(&bench, &specs, None, Duration::ZERO, &control)
+            .await
+            .err()
+            .unwrap();
+        assert!(err.contains("time limit"), "{err}");
+        assert!(steps.lock().unwrap().is_empty(), "nothing was started");
     }
 
     #[tokio::test]

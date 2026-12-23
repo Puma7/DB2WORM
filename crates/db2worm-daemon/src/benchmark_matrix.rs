@@ -34,7 +34,7 @@ pub const SWEET_SPOT_TIME_FACTOR: f64 = 1.10;
 /// Shorter measurements are repeated, because chance has a large share in them.
 const REPEAT_BELOW_MS: u64 = 4_000;
 /// No new measurement starts after this time. Backups wait while a benchmark runs.
-const MATRIX_BUDGET: Duration = Duration::from_secs(30 * 60);
+pub(crate) const MATRIX_BUDGET: Duration = Duration::from_secs(30 * 60);
 /// The operating system updates its CPU counters too rarely for anything shorter.
 const MIN_CPU_WINDOW: Duration = Duration::from_millis(500);
 
@@ -246,9 +246,11 @@ pub(crate) async fn run_matrix(
     bench: &PackBench,
     specs: &[BenchmarkProfileSpec],
     fixed_threads: Option<u8>,
+    budget: Duration,
     control: &BenchmarkControl<'_>,
 ) -> Result<MatrixRun, String> {
     let started = Instant::now();
+    let out_of_time = || started.elapsed() >= budget;
     let mut meter = CpuMeter::new();
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let families: Vec<PackFamily> = PackFamily::ALL
@@ -271,22 +273,26 @@ pub(crate) async fn run_matrix(
         let mut tests = Vec::with_capacity(candidates.len());
         for &threads in &candidates {
             done += 1;
-            control.report(format!(
-                "{done}/{total} · {} · {threads} CPU",
-                format_spec_label(&spec)
-            ));
+            if out_of_time() {
+                continue;
+            }
+            let label = format!("{} · {threads} CPU", format_spec_label(&spec));
+            control.report(format!("{done}/{total} · {label}"));
             let result = measure_steadily(bench, &mut meter, &spec, threads, control).await;
             if control.is_cancelled() {
                 return Err("cancelled".to_string());
             }
-            let result = result?;
-            tests.push(ThreadTest {
-                family,
-                threads,
-                mib_per_sec: result.throughput_mib_per_sec,
-                cpu_percent: result.cpu_percent,
-                chosen: false,
-            });
+            match result {
+                Ok(result) => tests.push(ThreadTest {
+                    family,
+                    threads,
+                    mib_per_sec: result.throughput_mib_per_sec,
+                    cpu_percent: result.cpu_percent,
+                    chosen: false,
+                }),
+                // For example more memory than `lzlab.max_memory_mib` allows; fewer threads may fit.
+                Err(reason) => matrix.skipped.push(SkippedProfile { label, reason }),
+            }
         }
         let threads = fixed_threads
             .or_else(|| choose_threads(&mut tests))
@@ -297,13 +303,10 @@ pub(crate) async fn run_matrix(
         for spec in specs.iter().filter(|s| PackFamily::of(s.format) == family) {
             done += 1;
             let label = format_spec_label(spec);
-            if started.elapsed() > MATRIX_BUDGET {
+            if out_of_time() {
                 matrix.skipped.push(SkippedProfile {
                     label,
-                    reason: format!(
-                        "time limit of {} minutes reached",
-                        MATRIX_BUDGET.as_secs() / 60
-                    ),
+                    reason: format!("time limit of {} minutes reached", budget.as_secs() / 60),
                 });
                 continue;
             }
