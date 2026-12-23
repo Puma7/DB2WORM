@@ -21,7 +21,7 @@ from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[2]
 LAB = Path(os.environ.get("DB2WORM_LAB_BIN", ROOT / "target" / "debug" / "db2worm-lab"))
-PAGES = ["/", "/backup-jobs", "/restore", "/standby", "/history", "/settings", "/setup"]
+PAGES = ["/", "/backup-jobs", "/files", "/restore", "/standby", "/history", "/settings", "/setup"]
 LANGUAGES = ["en", "de"]
 DESKTOP = {"width": 1366, "height": 900}
 PHONE = {"width": 320, "height": 640}

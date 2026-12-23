@@ -17,6 +17,10 @@ pub const MANIFEST_FILE_SUFFIX: &str = ".manifest.json";
 pub const INTERNAL_STORAGE_DIRS: &[&str] =
     &["_worm_probes", "_probe", "_staging", "_restore_tests"];
 
+/// Folder below the storage subdir that holds backups of files and folders:
+/// `<subdir>/_files/<job>/FULL|DIFF`. Scans for databases do not look this deep.
+pub const FILE_BACKUP_DIR: &str = "_files";
+
 #[must_use]
 pub fn is_internal_storage_dir(name: &str) -> bool {
     INTERNAL_STORAGE_DIRS
@@ -303,6 +307,16 @@ impl BackupManifest {
         if self.engine == DatabaseEngine::MsSql && self.pg_pitr.is_some() {
             return Err(CoreError::InvalidManifest(
                 "MS SQL manifest must not carry pg_pitr metadata".to_string(),
+            ));
+        }
+        if self.engine == DatabaseEngine::Files
+            && (self.mssql_lsn.is_some()
+                || self.pg_pitr.is_some()
+                || self.backup_kind == BackupKind::Log)
+        {
+            return Err(CoreError::InvalidManifest(
+                "a file backup manifest must be FULL or DIFF and carry no database metadata"
+                    .to_string(),
             ));
         }
         if let Some(pitr) = &self.pg_pitr {

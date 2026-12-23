@@ -131,6 +131,7 @@ use crate::{CancelJobOutcome, JobCoordinator};
 mod auth;
 mod benchmarks;
 mod dashboard;
+mod files;
 mod jobs;
 mod restore;
 mod runs;
@@ -2108,6 +2109,15 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/benchmark/compression/choose",
             post(benchmark_choose_handler),
+        )
+        .route("/files", get(files::files_page_handler))
+        .route("/files/save", post(files::save_file_job_handler))
+        .route("/files/delete", post(files::delete_file_job_handler))
+        .route("/files/run", post(files::run_file_job_handler))
+        .route("/files/restore", post(files::restore_files_handler))
+        .route(
+            "/files/read-storage",
+            post(files::read_file_catalog_handler),
         )
         .route("/restore", get(restore_handler))
         .route("/standby", get(standby_handler))

@@ -302,7 +302,7 @@ pub(crate) async fn list_server_databases(
                 })
                 .collect())
         }
-        DatabaseEngine::PostgreSql => {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             let pg_cfg = PostgresBackupProducer::with_options(target, options)
                 .build_pg_config()
                 .map_err(|e| e.to_string())?;

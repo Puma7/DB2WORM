@@ -338,6 +338,9 @@ pub struct DaemonConfig {
     pub jobs: Vec<BackupJobConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
+    /// Backups of files and folders (Beta).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_jobs: Vec<crate::file_jobs::FileJobConfig>,
     /// Databases that deliberately have no backup, so nothing points them out:
     /// `connection-id/database`, or just the name for every server.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -536,6 +539,7 @@ impl Default for DaemonConfig {
             server: ServerIdentityConfig::default(),
             connections: Vec::new(),
             jobs: Vec::new(),
+            file_jobs: Vec::new(),
             restore_tasks: Vec::new(),
             ignored_databases: Vec::new(),
             updates: UpdateConfig::default(),
@@ -554,6 +558,10 @@ impl DaemonConfig {
                 job.compression.format == crate::jobs::ArchiveFormat::LzLab
                     || job.compression.recovery_parity_k.is_some()
             })
+            || self
+                .file_jobs
+                .iter()
+                .any(|job| job.format == crate::jobs::ArchiveFormat::LzLab)
     }
 
     /// Creates a starter configuration whose `data_dir` is anchored to `explicit_data_dir` or
@@ -570,11 +578,11 @@ impl DaemonConfig {
     }
 
     /// The legacy top-level `[schedule]` only runs with enabled legacy `[[databases]]`, or when
-    /// neither `[[jobs]]` nor `[[restore_tasks]]` exist (#67, #88, #124).
+    /// neither `[[jobs]]` nor `[[restore_tasks]]` nor `[[file_jobs]]` exist (#67, #88, #124).
     #[must_use]
     pub fn runs_legacy_schedule(&self) -> bool {
         self.databases.iter().any(|d| d.enabled)
-            || (self.jobs.is_empty() && self.restore_tasks.is_empty())
+            || (self.jobs.is_empty() && self.restore_tasks.is_empty() && self.file_jobs.is_empty())
     }
 
     /// Time zone of this server; an unknown name counts as UTC and is reported by `doctor`.
@@ -740,8 +748,10 @@ impl DaemonConfig {
                 "bind_addr must not be empty".to_string(),
             ));
         }
-        let any_encryption_active =
-            self.encrypt_archives || self.jobs.iter().any(|j| j.enabled && j.compression.encrypt);
+        crate::file_jobs::validate_file_jobs(&self.file_jobs).map_err(ConfigError::Validation)?;
+        let any_encryption_active = self.encrypt_archives
+            || self.jobs.iter().any(|j| j.enabled && j.compression.encrypt)
+            || self.file_jobs.iter().any(|j| j.enabled && j.encrypt);
         if self.mode == OperatingMode::Production
             && any_encryption_active
             && !self.recovery_key_confirmed
@@ -883,6 +893,12 @@ impl DaemonConfig {
             .map_err(ConfigError::Validation)?;
         let mut seen_names = std::collections::HashSet::new();
         for db in &self.databases {
+            if db.engine == DatabaseEngine::Files {
+                return Err(ConfigError::Validation(format!(
+                    "database '{}': files are backed up by [[file_jobs]], not by [[databases]]",
+                    db.name
+                )));
+            }
             if db.name.trim().is_empty() || db.host.trim().is_empty() {
                 return Err(ConfigError::Validation(
                     "database name and host must not be empty".to_string(),

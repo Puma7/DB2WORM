@@ -205,6 +205,38 @@ mod tests {
     }
 
     #[test]
+    fn retention_keeps_the_full_that_a_file_backup_builds_on() {
+        let now = Utc::now();
+        let file_backup = |kind, days| BackupManifest {
+            engine: DatabaseEngine::Files,
+            source_id: Some("files:srv:images".to_string()),
+            ..mk_manifest_at("images", kind, now - Duration::days(days), GIB, false)
+        };
+        let policy = RetentionPolicy {
+            retention_days: 30,
+            worm_lock_days: 0,
+            require_fresh_full_hours: 48,
+        };
+        let manifests = vec![
+            file_backup(BackupKind::Full, 120),
+            file_backup(BackupKind::Diff, 119),
+            file_backup(BackupKind::Full, 60),
+            file_backup(BackupKind::Diff, 5),
+            file_backup(BackupKind::Full, 0),
+        ];
+        let plan = plan_retention(&manifests, &policy, now);
+        let deletable: Vec<_> = plan.deletable.iter().map(|m| m.backup_id).collect();
+        assert_eq!(deletable, [manifests[0].backup_id, manifests[1].backup_id]);
+        assert_eq!(plan.protected_by_chain, 1);
+        // Between two full backups nothing is deleted at all.
+        assert!(
+            plan_retention(&manifests[..4], &policy, now)
+                .deletable
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn storage_forecast_calculates_days_remaining_and_extra_space() {
         let now = Utc::now();
         let manifests = vec![

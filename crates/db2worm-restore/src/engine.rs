@@ -89,6 +89,9 @@ pub enum RestoreError {
     #[error("Core error: {0}")]
     Core(#[from] db2worm_core::CoreError),
 
+    #[error("{0}")]
+    Files(String),
+
     #[error("Restore operation cancelled by operator before database commit")]
     Cancelled,
 
@@ -158,7 +161,7 @@ impl RestoreStageHooks<'_> {
         }
     }
 
-    fn report_phase(&self, phase: &str, detail: Option<String>) {
+    pub(crate) fn report_phase(&self, phase: &str, detail: Option<String>) {
         if let Some(cb) = self.on_phase {
             cb(phase, detail);
         }
@@ -425,6 +428,7 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                             let engine_key = match parsed.engine {
                                 DatabaseEngine::MsSql => "MsSql",
                                 DatabaseEngine::PostgreSql => "PostgreSql",
+                                DatabaseEngine::Files => "Files",
                             };
                             let raw_identity = parsed
                                 .source_id
@@ -434,7 +438,9 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                                 .unwrap_or(&parsed.database_name);
                             let identity = match parsed.engine {
                                 DatabaseEngine::MsSql => raw_identity.to_ascii_lowercase(),
-                                DatabaseEngine::PostgreSql => raw_identity.to_string(),
+                                DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
+                                    raw_identity.to_string()
+                                }
                             };
                             let entry = grouped.entry((engine_key, identity)).or_default();
                             entry.1.insert(parsed.backup_id, tier_dir.clone());
@@ -513,6 +519,13 @@ pub async fn reconstruct_all_timelines_with_diagnostics(
                         None,
                     ),
                 }
+            }
+            DatabaseEngine::Files => {
+                let newest = crate::files::newest_restorable(&manifests);
+                let limitation = newest
+                    .is_none()
+                    .then(|| "No full backup of these folders found".to_string());
+                (newest.map(|m| m.created_at_utc), limitation, None)
             }
         };
 
@@ -2101,7 +2114,7 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
         .is_file()
         .then(|| globals_candidate.to_string_lossy().into_owned());
 
-    info!(file = %dump_path, has_globals = globals_path.is_some(), "Verified and staged PostgreSQL backup");
+    info!(file = %dump_path, has_globals = globals_path.is_some(), "Verified and staged backup");
     Ok((dump_path, globals_path))
 }
 
@@ -2289,7 +2302,7 @@ fn ps_quote_safe(raw: &str) -> Result<String, RestoreError> {
 
 /// Creates `dir` for the current user only. A directory that exists already keeps its permissions:
 /// it may be `/tmp` or belong to someone else.
-fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
     if dir.is_dir() {
         return Ok(());
     }

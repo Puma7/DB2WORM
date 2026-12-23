@@ -97,7 +97,7 @@ fn resolve_db_secret(secrets_data_dir: Option<&Path>, key: &str) -> Option<Secre
 pub fn build_source_id(target: &DatabaseTargetConfig, database_name: &str) -> String {
     let eng = match target.engine {
         DatabaseEngine::MsSql => "mssql",
-        DatabaseEngine::PostgreSql => "postgres",
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => "postgres",
     };
     let port = target
         .port
@@ -1063,10 +1063,9 @@ pub fn build_producer_with_options(
         DatabaseEngine::MsSql => {
             Box::new(MsSqlBackupProducer::with_options(target.clone(), options))
         }
-        DatabaseEngine::PostgreSql => Box::new(PostgresBackupProducer::with_options(
-            target.clone(),
-            options,
-        )),
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => Box::new(
+            PostgresBackupProducer::with_options(target.clone(), options),
+        ),
     }
 }
 

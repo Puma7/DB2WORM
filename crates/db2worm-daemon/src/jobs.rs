@@ -1117,6 +1117,12 @@ pub fn validate_multi_server_config_with_legacy(
         if conn.id.trim().is_empty() || conn.name.trim().is_empty() || conn.host.trim().is_empty() {
             return Err("DBMS connection id, name, and host must not be empty".to_string());
         }
+        if conn.engine == DatabaseEngine::Files {
+            return Err(format!(
+                "connection '{}': files are backed up by [[file_jobs]], not by a connection",
+                conn.name
+            ));
+        }
         let cid = conn.id.trim().to_ascii_lowercase();
         if conn_info.insert(cid, (conn.enabled, conn.engine)).is_some() {
             return Err(format!("duplicate DBMS connection id '{}'", conn.id));
@@ -1544,7 +1550,7 @@ fn build_endpoint_source_id_key(
 ) -> String {
     let eng = match engine {
         DatabaseEngine::MsSql => "mssql",
-        DatabaseEngine::PostgreSql => "postgres",
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => "postgres",
     };
     let port_str = port
         .map(|p| p.to_string())

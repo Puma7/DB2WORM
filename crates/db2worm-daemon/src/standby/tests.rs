@@ -8449,7 +8449,9 @@ impl StandbyBench {
     async fn publish(&self, db: &str, kind: BackupKind, minute: i64, first: u32, last: u32) {
         let (name, payload): (_, &[u8]) = match self.conn.engine {
             DatabaseEngine::MsSql => ("db.bak", b"MSSQL-PAYLOAD"),
-            DatabaseEngine::PostgreSql => ("db.dump", b"PGDMP\x01\x0e\x00test-pg-custom-dump"),
+            DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
+                ("db.dump", b"PGDMP\x01\x0e\x00test-pg-custom-dump")
+            }
         };
         let lsn = (self.conn.engine == DatabaseEngine::MsSql).then(|| MsSqlLsnMetadata {
             first_lsn: first.to_string(),
@@ -9049,7 +9051,7 @@ async fn stopping_a_mirror_ends_a_check_and_leaves_the_other_databases_alone() {
     ] {
         let mode = match engine {
             DatabaseEngine::MsSql => RestoreMirrorMode::NoRecovery,
-            DatabaseEngine::PostgreSql => RestoreMirrorMode::Recovery,
+            DatabaseEngine::PostgreSql | DatabaseEngine::Files => RestoreMirrorMode::Recovery,
         };
         let Some(bench) = StandbyBench::new(engine, "*", mode) else {
             return;

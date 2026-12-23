@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod files;
 
 pub use engine::{
     ManifestDiagnostic, MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy,

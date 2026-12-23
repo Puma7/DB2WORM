@@ -8,6 +8,8 @@ pub mod discovery;
 pub mod disk_need;
 pub mod doctor;
 pub mod executor;
+pub mod file_backup;
+pub mod file_jobs;
 pub mod health_verdict;
 pub mod jobs;
 pub mod lanes;
@@ -1819,6 +1821,12 @@ impl JobCoordinator {
         has_protected_step
     }
 
+    /// The queued or running operation with this key.
+    pub(crate) fn active_operation(&self, dedup_key: &str) -> Option<OperationId> {
+        let queued = self.queued_keys.lock().unwrap_or_else(|p| p.into_inner());
+        queued.get(dedup_key).copied()
+    }
+
     fn reserve_job_slot(
         &self,
         dedup_key: &str,
@@ -3526,6 +3534,15 @@ pub async fn run_daemon_server_with_ready(
                                     now,
                                     false,
                                 );
+                            }
+                        }
+                    }
+
+                    if cfg_snap.server.role != ServerRole::Hotspare {
+                        for job in cfg_snap.file_jobs.iter().filter(|j| j.enabled) {
+                            if job.is_due(&cfg_snap, last_evaluated, now) {
+                                info!(job_id = %job.id, "Dispatching scheduled file backup");
+                                file_backup::spawn_file_backup(&sched_state, &job.id);
                             }
                         }
                     }

@@ -201,7 +201,9 @@ pub fn catalog_identity_key(
         .unwrap_or(database_name);
     match engine {
         db2worm_core::DatabaseEngine::MsSql => raw.to_ascii_lowercase(),
-        db2worm_core::DatabaseEngine::PostgreSql => raw.to_string(),
+        db2worm_core::DatabaseEngine::PostgreSql | db2worm_core::DatabaseEngine::Files => {
+            raw.to_string()
+        }
     }
 }
 

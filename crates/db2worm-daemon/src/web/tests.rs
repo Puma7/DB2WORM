@@ -4536,3 +4536,136 @@ async fn the_overview_shows_how_reliable_the_lzl_archives_are() {
     assert!(page.contains("The archive shop_FULL.lzl was damaged on"));
     server.abort();
 }
+
+#[tokio::test]
+async fn files_page_saves_runs_restores_and_deletes_a_job() {
+    let (base, state, handle, dir) = spawn_test_web(None).await;
+    let source = dir.path().join("images");
+    let storage = dir.path().join("nas");
+    std::fs::create_dir_all(&source).unwrap();
+    std::fs::create_dir_all(&storage).unwrap();
+    std::fs::write(source.join("a.jpg"), "picture").unwrap();
+    let mut cfg = state.config_snapshot();
+    cfg.network_profile = NetworkProfile::OfflineLan;
+    cfg.storage.local_path = Some(storage);
+    cfg.server.min_free_disk_gb = 0;
+    state.replace_config(cfg);
+    let get = |path: &str| {
+        let url = format!("{base}{path}");
+        async move { reqwest::get(url).await.unwrap().text().await.unwrap() }
+    };
+    let post = |action: &str, fields: String| {
+        let url = format!("{base}/files/{action}?lang=en");
+        let state = Arc::clone(&state);
+        async move { post_form(&state, url, &fields).await }
+    };
+
+    let empty = get("/files?lang=de").await;
+    assert!(empty.contains(">Beta</span>") && empty.contains("id=\"file-job-form\""));
+    assert!(get("/backup-jobs?lang=en").await.contains("href=\"/files?"));
+    assert!(get("/restore?lang=en").await.contains("href=\"/files?"));
+
+    let form = |folder: &str, time: &str| {
+        format!(
+            "name={}&folders={}&exclude=*.tmp&start_time={}&weekdays=1&weekdays=5&full_every_days=14&format=seven_zip&enabled=true",
+            percent_encode_query_value("Bilder & Belege"),
+            percent_encode_query_value(folder),
+            percent_encode_query_value(time),
+        )
+    };
+    // A refused form keeps what was typed.
+    let refused = post("save", form("images", "21:30")).await;
+    assert!(refused.contains("Not saved") && refused.contains(">images</textarea>"));
+    let refused = post("save", form("/srv/images", "")).await;
+    assert!(refused.contains("the start time is invalid"));
+    assert!(state.config_snapshot().file_jobs.is_empty());
+
+    let missing = dir.path().join("missing");
+    let warned = post("save", form(&missing.display().to_string(), "21:30")).await;
+    assert!(warned.contains("cannot read this right now"), "{warned}");
+    let folder = source.display().to_string();
+    let edit = format!("id=bilder-belege&{}", form(&folder, "21:30"));
+    assert!(post("save", edit).await.contains("is saved."));
+    let jobs = state.config_snapshot().file_jobs;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!((jobs[0].start_hour, jobs[0].start_minute), (21, 30));
+    assert_eq!(jobs[0].weekdays, [1, 5]);
+    assert_eq!(jobs[0].folders, std::slice::from_ref(&source));
+    assert!(!jobs[0].encrypt);
+    post("save", form(&folder, "21:30")).await;
+    assert_eq!(state.config_snapshot().file_jobs[1].id, "bilder-belege-2");
+    assert!(
+        post("delete", "id=bilder-belege-2".to_string())
+            .await
+            .contains("is deleted")
+    );
+    let page = get("/files?lang=en&edit=bilder-belege").await;
+    assert!(page.contains("Mon, Fri 21:30") && page.contains("no backup yet"));
+    assert!(page.contains("value=\"21:30\""));
+
+    post("run", "id=nope".to_string()).await;
+    let started = post("run", "id=bilder-belege".to_string()).await;
+    assert!(started.contains("has started"));
+    let run = wait_for_jobs(&state, 1).await.remove(0);
+    assert_eq!(run.state, "completed", "{run:?}");
+    assert!(run.has_run_profile);
+    let page = get("/files?lang=en").await;
+    assert!(
+        page.contains("backed up") && page.contains("full backup"),
+        "{page}"
+    );
+
+    let id = open_file_catalog(&state)[0].manifest.backup_id;
+    let target = dir.path().join("out");
+    let refused = post("restore", "backup_id=nope".to_string()).await;
+    assert!(refused.contains("choose a backup first"));
+    let refused = post("restore", format!("backup_id={id}&target_dir=out")).await;
+    assert!(refused.contains("not a complete path"));
+    let target_field = percent_encode_query_value(&target.display().to_string());
+    let running = post(
+        "restore",
+        format!("backup_id={id}&target_dir={target_field}"),
+    )
+    .await;
+    assert!(running.contains("The restore is running"));
+    let run = wait_for_jobs(&state, 2).await.remove(0);
+    assert_eq!(run.state, "completed", "{run:?}");
+    let inside = db2worm_restore::files::archive_path(&folder).unwrap();
+    assert!(target.join(inside).join("a.jpg").is_file());
+
+    // The backups stay usable without the job, also after a new installation.
+    post("delete", "id=bilder-belege".to_string()).await;
+    let data_dir = state.config_snapshot().data_dir;
+    std::fs::remove_file(data_dir.join("files-catalog.db")).unwrap();
+    assert!(
+        get("/files?lang=en")
+            .await
+            .contains("knows no file backup yet")
+    );
+    post("read-storage", String::new()).await;
+    let run = wait_for_jobs(&state, 3).await.remove(0);
+    assert_eq!(run.state, "completed", "{run:?}");
+    assert!(get("/files?lang=en").await.contains(&id.to_string()));
+
+    let mut cfg = state.config_snapshot();
+    cfg.server.role = ServerRole::Hotspare;
+    state.replace_config(cfg);
+    assert!(
+        get("/files?lang=en")
+            .await
+            .contains("standby server, so it makes no backups")
+    );
+    assert!(
+        post("run", "id=x".to_string())
+            .await
+            .contains("a standby server makes no backups")
+    );
+    handle.abort();
+}
+
+fn open_file_catalog(state: &AppState) -> Vec<db2worm_catalog::CatalogBackupRow> {
+    crate::file_backup::open_catalog(&state.config_snapshot().data_dir)
+        .unwrap()
+        .list_backups(None, 10)
+        .unwrap()
+}

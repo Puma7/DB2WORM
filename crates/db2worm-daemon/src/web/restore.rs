@@ -34,7 +34,7 @@ pub(super) fn render_restore_page(
         std::collections::BTreeMap::new();
     let db_id_key = |engine: DatabaseEngine, name: &str| match engine {
         DatabaseEngine::MsSql => name.to_ascii_lowercase(),
-        DatabaseEngine::PostgreSql => name.to_string(),
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => name.to_string(),
     };
     for s in summaries {
         let eng = format!("{:?}", s.engine);

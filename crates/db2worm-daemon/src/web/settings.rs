@@ -3734,7 +3734,7 @@ pub(super) async fn test_database_connection_handler(
             Ok((summary, details))
         }
         .await,
-        DatabaseEngine::PostgreSql => async {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => async {
             let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
             let mut pg_cfg = PgConfig::new(
                 conn.host.clone(),
@@ -4009,7 +4009,7 @@ pub(super) async fn discover_databases_handler(
     };
     let default_port = match conn.engine {
         DatabaseEngine::MsSql => 1433,
-        DatabaseEngine::PostgreSql => DEFAULT_POSTGRES_PORT,
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => DEFAULT_POSTGRES_PORT,
     };
     let req_port = conn.port.unwrap_or(default_port);
     let configured_names: BTreeSet<String> = cfg
@@ -4057,7 +4057,7 @@ pub(super) async fn discover_databases_handler(
             }
             .await
         }
-        DatabaseEngine::PostgreSql => {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             async {
                 let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
                 let mut pg_cfg = PgConfig::new(
@@ -4563,7 +4563,7 @@ pub(super) async fn remove_database_handler(
     candidate.databases.retain(|d| match d.engine {
         DatabaseEngine::MsSql => !d.name.eq_ignore_ascii_case(&name),
         // PostgreSQL names are case-sensitive: `App` and `app` are different databases.
-        DatabaseEngine::PostgreSql => d.name != name,
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => d.name != name,
     });
     let removed = before.saturating_sub(candidate.databases.len());
 
@@ -6006,7 +6006,7 @@ pub(super) fn build_connection_views_with_vault(
             };
             let engine_slug = match c.engine {
                 DatabaseEngine::MsSql => "mssql",
-                DatabaseEngine::PostgreSql => "postgresql",
+                DatabaseEngine::PostgreSql | DatabaseEngine::Files => "postgresql",
             }
             .to_string();
             DbmsConnectionView {

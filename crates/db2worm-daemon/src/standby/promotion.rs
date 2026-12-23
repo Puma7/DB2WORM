@@ -145,7 +145,9 @@ pub(super) async fn drop_interrupted_check(
         loop {
             let res = match engine {
                 DatabaseEngine::MsSql => executor.drop_mssql_database(check_db).await,
-                DatabaseEngine::PostgreSql => executor.drop_postgres_check_database(check_db).await,
+                DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
+                    executor.drop_postgres_check_database(check_db).await
+                }
             };
             match res {
                 Ok(()) => break,

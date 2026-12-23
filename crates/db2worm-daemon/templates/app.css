@@ -332,6 +332,11 @@ p { margin: 0.45rem 0 0; }
 }
 
 /* Form Controls */
+.form-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
 .field {
   display: flex;
   flex-direction: column;

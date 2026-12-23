@@ -549,7 +549,7 @@ fn is_recognized_legacy_non_anchor_artifact(file_name: &str) -> bool {
 }
 
 /// Fail-safe predicate: returns `true` ONLY when `dir` is definitely an orphaned disposable
-/// staging directory (`COPY_ONLY`, `DIFF`, PostgreSQL `pg_dump`, or empty pre-backup dir) with
+/// staging directory (`COPY_ONLY`, `DIFF`, PostgreSQL `pg_dump`, files and folders, or empty pre-backup dir) with
 /// zero `.trn` files, zero log-committed markers, zero symlinks, and zero potentially-committed
 /// regular MS SQL `FULL` base backups (whose deletion would orphan subsequent `DIFF` backups).
 fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
@@ -594,6 +594,10 @@ fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
             return false;
         };
         if m.copy_only {
+            return true;
+        }
+        if m.engine == Some(DatabaseEngine::Files) {
+            // The files themselves are still there, and nothing builds on an unfinished backup.
             return true;
         }
         let has_full_bak = other_files
@@ -643,6 +647,11 @@ pub trait BackupProducer: Send + Sync {
         copy_only: bool,
         staging_dir: &Path,
     ) -> Result<ProducedBackup, PipelineError>;
+
+    /// Step of the run that produces the native file.
+    fn phase(&self) -> &'static str {
+        "sql_backup"
+    }
 
     /// Produces a backup while notifying `on_irreplaceable_log_committed` immediately after a
     /// non-copy-only `BACKUP LOG` completes (or times out post-dispatch), before verification or

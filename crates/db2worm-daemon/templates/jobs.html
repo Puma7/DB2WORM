@@ -127,6 +127,8 @@
   {% endif %}
 </div>
 
+<p class="small muted">{% if is_de %}Auch Bilder, Belege oder andere Ordner sichern?{% else %}Back up images, receipts or other folders as well?{% endif %} <a href="/files?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Dateien und Ordner{% else %}Files and Folders{% endif %}</a> {% include "beta_badge.html" %}</p>
+
 <!-- BACKUP JOB EDITOR -->
 {% if show_editor %}
 <div class="card" id="job-editor">
