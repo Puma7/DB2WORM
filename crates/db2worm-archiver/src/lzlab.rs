@@ -1671,6 +1671,7 @@ impl LzLabArchiver {
         if caps.reports_pack_receipt()
             && let Err(err) = self
                 .compare_with_source(
+                    &caps,
                     &tmp_lzl,
                     input_file,
                     &on_disk,
@@ -1736,8 +1737,10 @@ impl LzLabArchiver {
 
     /// Opens a new archive in processes of their own and compares what comes out with the original
     /// file: small backups completely, large ones in parts spread over the whole file.
+    #[allow(clippy::too_many_arguments)]
     async fn compare_with_source(
         &self,
+        caps: &LzLabCapabilities,
         archive_lzl: &Path,
         source: &Path,
         packed: &LzLabPackReceipt,
@@ -1749,7 +1752,16 @@ impl LzLabArchiver {
         let mut result = Ok(());
         for (offset, length) in reopened_ranges(source_bytes, &packed.archive_sha256) {
             result = self
-                .compare_range(archive_lzl, source, &part, offset, length, password, hooks)
+                .compare_range(
+                    caps,
+                    archive_lzl,
+                    source,
+                    &part,
+                    offset,
+                    length,
+                    password,
+                    hooks,
+                )
                 .await;
             remove_file_with_retry(&part).await;
             if result.is_err() {
@@ -1762,6 +1774,7 @@ impl LzLabArchiver {
     #[allow(clippy::too_many_arguments)]
     async fn compare_range(
         &self,
+        caps: &LzLabCapabilities,
         archive_lzl: &Path,
         source: &Path,
         part: &Path,
@@ -1770,10 +1783,16 @@ impl LzLabArchiver {
         password: Option<&SecretString>,
         hooks: &ArchiveProgressHooks<'_>,
     ) -> Result<(), LzLabError> {
+        let audit_threads = self.audit_threads_for_caps(caps)?;
+        let decode_threads = self.check_decode_threads_for_caps(caps)?;
         let mut cmd = self.build_base_command();
         cmd.arg("unpack-range");
         if password.is_some() {
             cmd.arg("--passphrase-stdin");
+        }
+        self.push_global_options_before_separator(&mut cmd, audit_threads);
+        if let Some(threads) = decode_threads {
+            cmd.arg("--decode-threads").arg(threads.to_string());
         }
         cmd.arg("--")
             .arg(archive_lzl)

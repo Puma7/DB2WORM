@@ -1643,6 +1643,7 @@ mod tests {
                 seen_at_utc: at(9, 12, 0),
                 detail: String::new(),
                 is_reported: true,
+                is_logged: true,
             };
             let lzl = LzlHealth {
                 damages: vec![damage("a.lzl"), damage("b.lzl")],

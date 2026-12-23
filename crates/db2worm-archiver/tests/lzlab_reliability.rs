@@ -218,7 +218,10 @@ async fn large_archives_are_compared_in_parts() {
     let size = 70 * MIB as u64 + 3;
     file.set_len(size).unwrap();
 
-    LzLabArchiver::new(LzLabConfig::new(script))
+    let mut config = LzLabConfig::new(script);
+    config.max_memory_mib = Some(3000);
+    config.decode_threads = Some(2);
+    LzLabArchiver::new(config)
         .unwrap()
         .pack_verified(
             &source,
@@ -236,6 +239,8 @@ async fn large_archives_are_compared_in_parts() {
         .lines()
         .filter(|line| line.starts_with("unpack-range "))
         .map(|line| {
+            assert!(line.contains("--max-memory 3000 "), "{line}");
+            assert!(line.contains("--decode-threads 2 "), "{line}");
             let mut words = line.rsplit(' ').map(|w| w.parse().unwrap());
             let length = words.next().unwrap();
             (words.next().unwrap(), length)
@@ -352,16 +357,17 @@ async fn an_archive_that_does_not_open_again_fails_the_backup() {
         ),
         // Right size, one wrong byte.
         (
-            r#"'REAL' "$@" || exit $?; printf X | dd of="$4" bs=1 seek=70000 conv=notrunc 2>/dev/null"#,
+            r#"'REAL' "$@" || exit $?; printf X | dd of="$out" bs=1 seek=70000 conv=notrunc 2>/dev/null"#,
             "returns other data",
         ),
         // Too short.
-        (r#": > "$4""#, "returns other data"),
+        (r#": > "$out""#, "returns other data"),
     ] {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("lzlab-broken");
         let body = format!(
-            "#!/bin/sh\nif [ \"$1\" != unpack-range ]; then exec 'REAL' \"$@\"; fi\n{broken}\n"
+            "#!/bin/sh\nif [ \"$1\" != unpack-range ]; then exec 'REAL' \"$@\"; fi\n\
+             out=$(while [ \"$1\" != -- ]; do shift; done; printf %s \"$3\")\n{broken}\n"
         );
         std::fs::write(&script, body.replace("REAL", real.to_str().unwrap())).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();

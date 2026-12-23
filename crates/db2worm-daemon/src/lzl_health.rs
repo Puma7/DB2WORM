@@ -85,6 +85,9 @@ pub struct Damage {
     pub detail: String,
     /// Whether the operator was told.
     pub is_reported: bool,
+    /// Whether the history has it. It is written there even if no notification gets through.
+    #[serde(default)]
+    pub is_logged: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,10 +191,11 @@ impl LzlHealth {
             (LzLabStep::Pack, Err(detail)) => (DamageKind::BadPack, detail),
             (LzLabStep::Unpack | LzLabStep::Repair, Err(detail)) => (DamageKind::Lost, detail),
         };
-        let was_reported = self
+        let (was_reported, was_logged) = self
             .damages
             .iter()
-            .any(|d| d.file_name == event.file_name && d.kind == kind && d.is_reported);
+            .find(|d| d.file_name == event.file_name && d.kind == kind)
+            .map_or((false, false), |d| (d.is_reported, d.is_logged));
         self.damages.retain(|d| d.file_name != event.file_name);
         self.damages.push(Damage {
             file_name: event.file_name,
@@ -200,6 +204,7 @@ impl LzlHealth {
             detail,
             // The failed backup job reports itself.
             is_reported: was_reported || kind == DamageKind::BadPack,
+            is_logged: was_logged || kind == DamageKind::BadPack,
         });
         let surplus = self.damages.len().saturating_sub(MAX_DAMAGES);
         self.damages.drain(..surplus);
@@ -527,9 +532,28 @@ pub(crate) async fn watch(state: Arc<AppState>, mut shutdown: tokio::sync::watch
 #[derive(Debug, Default)]
 struct Progress {
     /// The program whose SHA-256 was compared with the last check.
-    program: Option<PathBuf>,
+    program: Option<ProgramFile>,
     last_check: Option<DateTime<Utc>>,
     last_report: Option<DateTime<Utc>>,
+}
+
+/// A program file as it was seen. An update can replace it under the same path.
+#[derive(Debug, PartialEq, Eq)]
+struct ProgramFile {
+    path: PathBuf,
+    size: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+}
+
+impl ProgramFile {
+    fn new(path: PathBuf) -> Self {
+        let meta = std::fs::metadata(&path).ok();
+        Self {
+            size: meta.as_ref().map(std::fs::Metadata::len),
+            modified: meta.and_then(|m| m.modified().ok()),
+            path,
+        }
+    }
 }
 
 async fn tick(state: &AppState, cfg: &DaemonConfig, progress: &mut Progress, now: DateTime<Utc>) {
@@ -544,12 +568,12 @@ async fn tick(state: &AppState, cfg: &DaemonConfig, progress: &mut Progress, now
         let program = resolve_lzlab_archiver(cfg, None, true)
             .ok()
             .flatten()
-            .map(|lz| lz.config().binary_path.clone());
+            .map(|lz| ProgramFile::new(lz.config().binary_path.clone()));
         let is_new_program = if progress.program == program {
             false
         } else {
             let sha256 = match &program {
-                Some(path) => file_sha256(path).await,
+                Some(program) => file_sha256(&program.path).await,
                 None => String::new(),
             };
             health
@@ -566,9 +590,9 @@ async fn tick(state: &AppState, cfg: &DaemonConfig, progress: &mut Progress, now
             finish_check(state, cfg, &check).await;
         }
     }
+    log_damages(state, cfg);
     // An unreachable channel is not asked every minute.
-    if !was_recent(progress.last_report, REPORT_RETRY_MINUTES) && !report_damages(state, cfg).await
-    {
+    if !was_recent(progress.last_report, REPORT_RETRY_MINUTES) && !report_damages(cfg).await {
         progress.last_report = Some(now);
     }
 }
@@ -651,8 +675,50 @@ async fn deliver(cfg: &DaemonConfig, message: &NotificationMessage) -> bool {
     notifier.confirms_delivery(&report)
 }
 
+fn describe(damage: &Damage) -> String {
+    match damage.kind {
+        DamageKind::Repaired => format!(
+            "{}: damaged when it was read, repaired from its repair data and used",
+            damage.file_name
+        ),
+        DamageKind::Lost | DamageKind::BadPack => {
+            format!("{}: {}", damage.file_name, damage.detail)
+        }
+    }
+}
+
+/// Writes every damaged archive once into the history, whether or not a notification gets through.
+fn log_damages(state: &AppState, cfg: &DaemonConfig) {
+    let mut logged: Vec<Damage> = LzlHealth::load(&cfg.data_dir).damages;
+    logged.retain(|d| !d.is_logged);
+    if logged.is_empty() {
+        return;
+    }
+    if let Ok(catalog) = state.catalog.lock() {
+        logged.retain(|damage| {
+            catalog
+                .record_audit_event(&AuditEvent::failure(
+                    OperationId::new(),
+                    "lzlab.archive",
+                    "E_LZLAB_ARCHIVE",
+                    describe(damage),
+                ))
+                .is_ok()
+        });
+    } else {
+        return;
+    }
+    update(&cfg.data_dir, |health| {
+        for damage in &mut health.damages {
+            if logged.contains(damage) {
+                damage.is_logged = true;
+            }
+        }
+    });
+}
+
 /// Tells the operator once about every damaged archive. Returns `false` when nobody could be told.
-async fn report_damages(state: &AppState, cfg: &DaemonConfig) -> bool {
+async fn report_damages(cfg: &DaemonConfig) -> bool {
     let open: Vec<Damage> = LzlHealth::load(&cfg.data_dir)
         .damages
         .into_iter()
@@ -663,16 +729,7 @@ async fn report_damages(state: &AppState, cfg: &DaemonConfig) -> bool {
     }
     let op_id = OperationId::new();
     let is_lost = open.iter().any(|d| d.kind == DamageKind::Lost);
-    let lines: Vec<String> = open
-        .iter()
-        .map(|d| match d.kind {
-            DamageKind::Repaired => format!(
-                "{}: damaged when it was read, repaired from its repair data and used",
-                d.file_name
-            ),
-            DamageKind::Lost | DamageKind::BadPack => format!("{}: {}", d.file_name, d.detail),
-        })
-        .collect();
+    let lines: Vec<String> = open.iter().map(describe).collect();
     let message = NotificationMessage {
         operation_id: op_id,
         severity: if is_lost { "CRITICAL" } else { "WARNING" }.to_string(),
@@ -689,16 +746,6 @@ async fn report_damages(state: &AppState, cfg: &DaemonConfig) -> bool {
     };
     if !deliver(cfg, &message).await {
         return false;
-    }
-    if let Ok(catalog) = state.catalog.lock() {
-        for line in lines {
-            let _ = catalog.record_audit_event(&AuditEvent::failure(
-                op_id,
-                "lzlab.archive",
-                "E_LZLAB_ARCHIVE",
-                line,
-            ));
-        }
     }
     update(&cfg.data_dir, |health| {
         for damage in &mut health.damages {
@@ -976,6 +1023,35 @@ mod tests {
             tick(&state, &good, &mut progress, now() + Duration::minutes(2)).await;
             assert!(alerts().is_empty());
 
+            // The same path with another file is another program, too.
+            let checked_at = || LzlHealth::load(dir.path()).last_check.unwrap().at_utc;
+            let replaced = config(dir.path(), broken(dir.path(), "none", ":"));
+            tick(
+                &state,
+                &replaced,
+                &mut progress,
+                now() + Duration::minutes(3),
+            )
+            .await;
+            assert_eq!(checked_at(), now() + Duration::minutes(3));
+            broken(dir.path(), "never", "exit 1");
+            tick(
+                &state,
+                &replaced,
+                &mut progress,
+                now() + Duration::minutes(4),
+            )
+            .await;
+            assert_eq!(checked_at(), now() + Duration::minutes(4));
+            tick(
+                &state,
+                &replaced,
+                &mut progress,
+                now() + Duration::minutes(5),
+            )
+            .await;
+            assert_eq!(checked_at(), now() + Duration::minutes(4));
+
             let recorder = resolve_lzlab_archiver(&good, None, true).unwrap().unwrap();
             let archive = dir.path().join("Kunden_FULL.lzl");
             std::fs::write(&archive, REFERENCE_ARCHIVES[0].bytes).unwrap();
@@ -991,19 +1067,20 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            for minute in 3..6 {
-                tick(
-                    &state,
-                    &good,
-                    &mut progress,
-                    now() + Duration::minutes(minute),
-                )
-                .await;
+            // The history has the damage even while nobody can be told, and only once.
+            let mut unreachable = good.clone();
+            unreachable.notify.webhook_urls = vec!["http://127.0.0.1:9/".to_string()];
+            let logged = || failures().iter().filter(|a| *a == "lzlab.archive").count();
+            let is_reported = || LzlHealth::load(dir.path()).damages[0].is_reported;
+            for (cfg, minute, told) in [
+                (&unreachable, 6, false),
+                (&unreachable, 7, false),
+                (&good, 6 + REPORT_RETRY_MINUTES, true),
+            ] {
+                let at = now() + Duration::minutes(minute);
+                tick(&state, cfg, &mut progress, at).await;
+                assert_eq!((logged(), is_reported()), (1, told), "minute {minute}");
             }
-            assert_eq!(
-                failures().iter().filter(|a| *a == "lzlab.archive").count(),
-                1
-            );
             let health = LzlHealth::load(dir.path());
             assert_eq!(health.damages[0].file_name, "Kunden_FULL.lzl");
             assert!(health.damages[0].is_reported);
