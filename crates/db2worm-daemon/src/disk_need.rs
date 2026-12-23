@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
-    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, available_space_bytes, required_staging_bytes,
+    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, available_space_bytes, is_system_database,
+    required_staging_bytes,
 };
 
 use crate::config::DaemonConfig;
@@ -270,6 +271,7 @@ pub(crate) fn copied_databases(cfg: &DaemonConfig, job: &BackupJobConfig) -> Vec
             let mut found = databases_in_copy_folder(&target);
             found.retain(|db| {
                 db.engine == server.engine
+                    && !is_system_database(db.engine, &db.name)
                     && db.source_id.as_deref().is_some_and(|source| {
                         source.eq_ignore_ascii_case(&build_source_id(&server, &db.name))
                     })
@@ -464,6 +466,8 @@ mod tests {
             std::fs::write(folder.join(manifest.manifest_file_name()), json).unwrap();
         };
         add("shop", build_source_id(&target, "shop"));
+        // Copied by another job that selects it.
+        add("master", build_source_id(&target, "master"));
         add("erp", "mssql:other:default:-:erp".to_string());
         let selected = copied_databases(&cfg, &cfg.jobs[0]);
         assert_eq!(selected.len(), 1);
