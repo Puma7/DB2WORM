@@ -3800,7 +3800,7 @@ async fn history_lists_runs_and_shows_the_steps_of_one() {
         (resp.status().as_u16(), resp.text().await.unwrap())
     };
     let (_, history) = get("/history?lang=de".to_string()).await;
-    assert!(history.contains("Letzte Läufe"));
+    assert!(history.contains("Letzte Backups") && !history.contains("other-runs"));
     assert!(!history.contains("Nightly <b>") && history.contains("Nightly"));
     assert!(!history.contains("LogJob"));
     assert!(history.contains("30,0 s") && history.contains("1 min 00 s"));
@@ -3808,6 +3808,45 @@ async fn history_lists_runs_and_shows_the_steps_of_one() {
     assert!(history.matches(&format!("/history/run/{full_id}")).count() >= 2);
     let (_, with_logs) = get("/history?lang=de&runs=all".to_string()).await;
     assert!(with_logs.contains("LogJob"));
+
+    let restore_id = db2worm_core::OperationId::new();
+    let restore = serde_json::json!({
+        "action": "restore_test",
+        "kind": "restore",
+        "job_name": "Disaster Restore (shop)",
+        "started_at_utc": "2026-12-23T08:00:00Z",
+        "duration_ms": 90_000,
+        "state": "completed",
+        "encrypted": false,
+        "memory_total": 1000,
+        "load": {"measured_ms": 0, "cpu_ms": 0.0, "cpu_max": 0.0, "mem_max": 0,
+                 "disk_read_bytes": 0, "disk_write_bytes": 0, "net_in_bytes": 0, "net_out_bytes": 0},
+        "steps": [
+            {"phase": "downloading", "database": "shop", "start_ms": 0, "end_ms": 20_000, "bytes": 5},
+            {"phase": "restore_full", "database": "shop", "start_ms": 20_000, "end_ms": 90_000}
+        ]
+    });
+    state
+        .catalog
+        .lock()
+        .unwrap()
+        .record_run_profile(&db2worm_catalog::RunProfileRow {
+            operation_id: restore_id.to_string(),
+            started_at_utc: Utc::now(),
+            is_log: false,
+            summary_json: restore.to_string(),
+            samples_json: "[]".to_string(),
+        })
+        .unwrap();
+    let (_, history) = get("/history?lang=de".to_string()).await;
+    let (backups, others) = history.split_once("id=\"other-runs\"").unwrap();
+    let link = format!("/history/run/{restore_id}");
+    assert!(!backups.contains(&link) && others.contains(&link));
+    assert!(others.contains("Wiederherstellung <span class=\"muted\">shop</span>"));
+    let (_, page) = get(format!("{link}?lang=de")).await;
+    assert!(page.contains("Wiederherstellung · shop"));
+    assert!(page.contains("Vollsicherung einspielen") && page.contains("1 min 10 s"));
+    assert!(page.contains("Suchen und herunterladen") && !page.contains("<span>Hochladen</span>"));
 
     let (status, page) = get(format!("/history/run/{full_id}?lang=de")).await;
     assert_eq!(status, 200);

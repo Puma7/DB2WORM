@@ -326,11 +326,15 @@
         } catch (e) { step.textContent = text.failedLoad + e; }
         cancel.disabled = false;
       });
+      const details = document.createElement('div');
+      step.after(details);
       async function look() {
         try {
           const resp = await fetch('/jobs/' + encodeURIComponent(box.dataset.job), { headers: { Accept: 'application/json' } });
           const job = await window.db2wormParseJsonResponse(resp);
           if (job.phase) step.textContent = text.step + window.db2wormFormatPhase(job.phase);
+          details.textContent = '';
+          window.db2wormAppendRunDetails(details, job, true);
           if (['queued', 'running', 'cancelling'].indexOf(job.state) < 0) {
             const url = new URL(window.location.href);
             url.searchParams.set('op', box.dataset.job);

@@ -22,7 +22,7 @@ pub use sql::{
     MSDB_BACKUP_FILELIST_QUERY, MSDB_BACKUP_HEADER_QUERY, MSDB_METADATA_PERMS_QUERY,
     MsSqlBackupOptions, MsSqlDbFileAllocation, MsSqlMetadataPermissions, MsSqlStepRecovery,
     MsSqlVolumeInfo, RESTORE_TEST_EXTENDED_PROPERTY_NAME, SERVER_UTC_OFFSET_COLUMN,
-    SERVER_UTC_OFFSET_QUERY, SqlCompressionArg, SqlServiceInfo, TargetDbState,
+    SERVER_UTC_OFFSET_QUERY, SqlCompressionArg, SqlServiceInfo, StatementProgress, TargetDbState,
     VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
     build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
     build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,

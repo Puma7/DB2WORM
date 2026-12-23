@@ -4301,6 +4301,8 @@ mod tests {
                 parity_k: None,
                 sidecar_size_bytes: 0,
                 audit_ms: 0,
+                threads: None,
+                cpu_percent: None,
             }],
             recommendation: crate::benchmark::BenchmarkRecommendation {
                 format: ArchiveFormat::SevenZip,
@@ -4314,6 +4316,7 @@ mod tests {
             lzlab_version: None,
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
+            matrix: None,
         };
         let proj_legacy_bench = estimate_daemon_worm_locked_space(
             &legacy_cfg,
@@ -4624,6 +4627,8 @@ mod tests {
                 parity_k: Some(8),
                 sidecar_size_bytes: sidecar_bytes,
                 audit_ms: 10,
+                threads: None,
+                cpu_percent: None,
             }],
             recommendation: crate::benchmark::BenchmarkRecommendation {
                 format: ArchiveFormat::SevenZip,
@@ -4637,6 +4642,7 @@ mod tests {
             lzlab_version: Some("0.7.2".to_string()),
             lzlab_sha256_prefix: Some("1234567890ab".to_string()),
             lzlab_simd_path: Some("avx2".to_string()),
+            matrix: None,
         };
         assert_eq!(
             benchmark_compression_ratio_pct(ArchiveFormat::LzLab, 2, &[bench_rec]),

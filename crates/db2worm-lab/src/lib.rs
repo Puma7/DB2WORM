@@ -1221,8 +1221,54 @@ mod tests {
             .unwrap();
         assert_eq!(hist_json["ok"], true);
         let hist_arr = hist_json["records"].as_array().unwrap();
-        assert_eq!(hist_arr.len(), 2);
+        assert_eq!(hist_arr.len(), 3);
         let first_bench_id = hist_arr[0]["id"].as_str().unwrap().to_string();
+
+        // The full run is recalculated for any database size and upload speed.
+        let matrix_id = hist_arr
+            .iter()
+            .find(|r| r["matrix"].is_object())
+            .and_then(|r| r["id"].as_str())
+            .unwrap();
+        let mut total_minutes = Vec::new();
+        for (id, query, is_ok) in [
+            (matrix_id, "&db_gb=147&upload_mbit_s=300", true),
+            (matrix_id, "&db_gb=147&upload_mbit_s=30", true),
+            (matrix_id, "&db_gb=0", false),
+            (matrix_id, "&upload_mbit_s=-1", false),
+            (matrix_id, "&upload_mbit_s=NaN", false),
+            ("unknown", "", false),
+        ] {
+            let answer: serde_json::Value = client
+                .get(format!(
+                    "{ui}/api/benchmark/compression/matrix?id={id}{query}"
+                ))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(answer["ok"], is_ok, "{id}{query}: {answer}");
+            if !is_ok {
+                let error = answer["error"].as_str().unwrap();
+                assert!(error.contains("Next step: "), "{error}");
+                assert!(error.contains(answer["operation_id"].as_str().unwrap()));
+            }
+            if is_ok {
+                let sweet_spot = &answer["view"]["picks"]["sweet_spot"];
+                total_minutes.extend(
+                    answer["view"]["rows"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .flat_map(|row| row["cells"].as_array().unwrap())
+                        .filter(|cell| !cell.is_null() && cell["result"] == *sweet_spot)
+                        .filter_map(|cell| cell["total_minutes"].as_f64()),
+                );
+            }
+        }
+        assert!(total_minutes[1] > 5.0 * total_minutes[0]);
 
         let bench_no_csrf = client
             .post(format!("{ui}/api/benchmark/compression/run"))
@@ -1231,6 +1277,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bench_no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+        for wrong in [
+            serde_json::json!({ "csrf_token": csrf, "full": true, "upload_mbit_s": 0 }),
+            serde_json::json!({ "csrf_token": csrf, "sample_mib": 100_000 }),
+            serde_json::json!({ "csrf_token": csrf, "priority": "fast" }),
+        ] {
+            let rejected: serde_json::Value = client
+                .post(format!("{ui}/api/benchmark/compression/run"))
+                .header("x-db2worm-csrf", &csrf)
+                .json(&wrong)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(rejected["ok"], false, "{wrong}");
+            let error = rejected["error"].as_str().unwrap();
+            assert!(error.contains("Next step: "), "{error}");
+            assert!(error.contains(rejected["operation_id"].as_str().unwrap()));
+        }
 
         let choose_json: serde_json::Value = client
             .post(format!("{ui}/api/benchmark/compression/choose"))

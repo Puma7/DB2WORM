@@ -2736,7 +2736,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           : (IS_DE ? 'Läuft im Hintergrund (op=' + jobId + ')…' : 'Running in background (op=' + jobId + ')…');
         showBox(resId, null, statusMsg, hint ? [hint] : []);
         const boxEl = document.getElementById(resId);
-        if (boxEl && job.transfer) {
+        if (boxEl) window.db2wormAppendRunDetails(boxEl, job, true);
+        if (boxEl && job.transfer && !job.db_progress) {
           const tr = job.transfer;
           const pct = Math.max(0, Math.min(100, Number(tr.percent || 0)));
           const bar = document.createElement('progress');

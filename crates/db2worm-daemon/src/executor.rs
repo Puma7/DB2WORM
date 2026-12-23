@@ -1041,7 +1041,8 @@ pub async fn execute_scheduled_action_with_job_options(
                     job_opts.encrypt_connection,
                     job_opts.job_id_slug.as_deref(),
                     allow_source,
-                );
+                )
+                .map(|verifier| verifier.with_progress(job_opts.progress.clone()));
                 match Box::pin(execute_automated_restore_test_with_timelines_and_progress(
                     cfg,
                     backend.as_ref(),
@@ -3412,17 +3413,8 @@ pub async fn execute_standby_mirror_task(
     force_verify: bool,
     op_id: OperationId,
 ) -> StandbyTaskRunSummary {
-    // Only the handle knows when bytes move, and without that nobody hears about a slow relay.
-    let progress = crate::JobProgressHandle::detached(op_id, ScheduledAction::RestoreTest);
-    execute_standby_mirror_task_with_progress(
-        cfg,
-        catalog,
-        task_id,
-        force_verify,
-        op_id,
-        Some(progress),
-    )
-    .await
+    execute_standby_mirror_task_with_progress(cfg, catalog, task_id, force_verify, op_id, None)
+        .await
 }
 
 /// Same as [`execute_standby_mirror_task`], with live phase/PID/staging reporting and race-free
@@ -3628,7 +3620,8 @@ pub async fn execute_standby_mirror_task_with_progress(
         }
     };
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
-        .with_min_free_disk_gb(cfg.server.min_free_disk_gb);
+        .with_min_free_disk_gb(cfg.server.min_free_disk_gb)
+        .with_progress(progress.clone());
     let run = Box::pin(execute_standby_task_with_executor_and_lzlab(
         &task,
         &target_conn,
@@ -3860,7 +3853,8 @@ pub async fn take_over_from_point(
         }
     };
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
-        .with_min_free_disk_gb(cfg.server.min_free_disk_gb);
+        .with_min_free_disk_gb(cfg.server.min_free_disk_gb)
+        .with_progress(progress.clone());
     let outcome = Box::pin(crate::standby::restore_point_and_take_over(
         task,
         target_conn,
@@ -4272,7 +4266,8 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         }
     };
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
-        .with_min_free_disk_gb(cfg.server.min_free_disk_gb);
+        .with_min_free_disk_gb(cfg.server.min_free_disk_gb)
+        .with_progress(progress.clone());
     let outcome = Box::pin(execute_one_time_disaster_restore_with_executor_and_lzlab(
         req,
         &target_conn,
@@ -4813,15 +4808,6 @@ mod tests {
         let _guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
         let state = AlertState::load(&dir.path().join("daemon_alert_state.json")).unwrap();
         assert!(state.scoped.contains_key("tailscale.derp"));
-    }
-
-    #[test]
-    fn a_run_from_the_command_line_knows_when_bytes_move() {
-        let progress =
-            crate::JobProgressHandle::detached(OperationId::new(), ScheduledAction::RestoreTest);
-        assert!(!progress.is_transferring());
-        progress.update_transfer_progress(db2worm_storage::TransferDirection::Download, 50, 100);
-        assert!(progress.is_transferring());
     }
 
     #[tokio::test]

@@ -208,6 +208,19 @@ pub const VOLUME_FREE_SPACE_QUERY: &str = "SELECT DISTINCT \
     FROM sys.master_files AS mf \
     CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS vs;";
 
+/// State of a long statement, as SQL Server reports it while the statement runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatementProgress {
+    /// E.g. `RESTORE DATABASE`, or the current part of a `DBCC CHECKDB` like `DBCC TABLE CHECK`.
+    pub command: String,
+    pub percent: f64,
+    pub remaining_ms: Option<u64>,
+}
+
+pub(crate) const STATEMENT_PROGRESS_QUERY: &str = "SELECT CAST(command AS nvarchar(64)) AS command, \
+    percent_complete, estimated_completion_time \
+    FROM sys.dm_exec_requests WHERE session_id = @P1;";
+
 /// Statement for an administrator that gives `login` all rights of a standby or restore login.
 ///
 /// The role `dbcreator` is enough for `RESTORE`, but not for `DBCC CHECKDB` afterwards: a restored

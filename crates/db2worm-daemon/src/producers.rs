@@ -1072,6 +1072,9 @@ pub fn build_producer_with_options(
 
 /// Maximum idle duration for a pooled standby MS SQL TDS connection before reconnecting.
 const MSSQL_POOL_MAX_IDLE: Duration = Duration::from_secs(60);
+const STATEMENT_PROGRESS_INTERVAL: Duration = Duration::from_secs(1);
+/// The progress is only for display, so a server that refuses to report it is left alone.
+const MAX_STATEMENT_PROGRESS_FAILURES: u32 = 5;
 
 /// Live MS SQL / PostgreSQL executor powering automated Warm-Standby mirroring,
 /// isolated `DBCC CHECKDB` verification, and Emergency Failover (`WITH RECOVERY`).
@@ -1081,6 +1084,7 @@ pub struct LiveStandbyExecutor {
     data_dir: PathBuf,
     min_free_disk_gb: u64,
     mssql_pool: tokio::sync::Mutex<Option<(MsSqlClient, Instant)>>,
+    progress: Option<crate::JobProgressHandle>,
 }
 
 impl LiveStandbyExecutor {
@@ -1091,7 +1095,15 @@ impl LiveStandbyExecutor {
             data_dir,
             min_free_disk_gb: 0,
             mssql_pool: tokio::sync::Mutex::new(None),
+            progress: None,
         }
+    }
+
+    /// Reports the steps inside the database server to `progress`.
+    #[must_use]
+    pub fn with_progress(mut self, progress: Option<crate::JobProgressHandle>) -> Self {
+        self.progress = progress;
+        self
     }
 
     /// Configures the minimum free-space reserve (in GiB) enforced on SQL Server target volumes
@@ -1145,6 +1157,68 @@ impl LiveStandbyExecutor {
             return Ok((client, true));
         }
         Ok((self.connect_mssql().await?, false))
+    }
+
+    /// A connection for a statement that may run for hours, with its session number if the progress
+    /// of the statement is wanted.
+    async fn connect_for_long_statement(&self) -> Result<(MsSqlClient, Option<i32>), String> {
+        let (mut client, _) = self.take_or_connect_mssql().await?;
+        if self.progress.is_none() {
+            return Ok((client, None));
+        }
+        match client.session_id().await {
+            Ok(session_id) => Ok((client, Some(session_id))),
+            // The connection may be broken now; the statement must not suffer from that.
+            Err(_) => Ok((self.connect_mssql().await?, None)),
+        }
+    }
+
+    /// Waits for `statement` and meanwhile asks the server over a second connection how far it is.
+    async fn with_statement_progress<T>(
+        &self,
+        session_id: Option<i32>,
+        statement: impl Future<Output = T>,
+    ) -> T {
+        let (Some(progress), Some(session_id)) = (&self.progress, session_id) else {
+            return statement.await;
+        };
+        let watch = async {
+            // Most LOG backups are restored before the first look.
+            tokio::time::sleep(STATEMENT_PROGRESS_INTERVAL).await;
+            let mut failures = 0;
+            let mut monitor = None;
+            while failures < MAX_STATEMENT_PROGRESS_FAILURES {
+                let look = async {
+                    let mut client = match monitor.take() {
+                        Some(client) => client,
+                        None => self.connect_mssql().await?,
+                    };
+                    let state = client.statement_progress(session_id).await;
+                    let state = state.map_err(|e| e.to_string())?;
+                    Ok::<_, String>((client, state))
+                };
+                match look.await {
+                    Ok((client, state)) => {
+                        failures = 0;
+                        monitor = Some(client);
+                        if let Some(state) = state {
+                            progress.update_statement_progress(&state);
+                        }
+                    }
+                    Err(error) => {
+                        failures += 1;
+                        tracing::debug!(error, "Cannot read the progress of the statement");
+                    }
+                }
+                tokio::time::sleep(STATEMENT_PROGRESS_INTERVAL).await;
+            }
+            std::future::pending::<T>().await
+        };
+        tokio::select! {
+            biased;
+            result = statement => result,
+            result = watch => result,
+        }
     }
 
     async fn return_mssql(&self, client: MsSqlClient) {
@@ -1351,10 +1425,16 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
         }
     }
 
+    fn begin_restore_step(&self, files: &[(BackupKind, String)], index: usize) {
+        if let Some(ref progress) = self.progress {
+            progress.begin_restore_step(files, index);
+        }
+    }
+
     async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
-        let (mut client, _) = self.take_or_connect_mssql().await?;
-        let res = client
-            .execute_sql_batch(sql)
+        let (mut client, session_id) = self.connect_for_long_statement().await?;
+        let res = self
+            .with_statement_progress(session_id, client.execute_sql_batch(sql))
             .await
             .map_err(|e| e.to_string());
         if res.is_ok() {
@@ -1364,8 +1444,14 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
     }
 
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
-        let (mut client, _) = self.take_or_connect_mssql().await?;
-        match client.run_checkdb(db_name).await {
+        let (mut client, session_id) = self.connect_for_long_statement().await?;
+        if let Some(ref progress) = self.progress {
+            progress.set_phase(crate::run_profile::PHASE_CHECKDB, Some(db_name.to_string()));
+        }
+        let checked = self
+            .with_statement_progress(session_id, client.run_checkdb(db_name))
+            .await;
+        match checked {
             Ok(report) => {
                 self.return_mssql(client).await;
                 Ok(report)
@@ -1499,6 +1585,10 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
         purpose: PgRestorePurpose,
     ) -> Result<String, String> {
         let pg_cfg = self.build_pg_config()?;
+        if let Some(ref progress) = self.progress {
+            let size = std::fs::metadata(dump_path).map_or(0, |file| file.len());
+            progress.add_step_bytes(&["restoring_db", crate::run_profile::PHASE_CHECKDB], size);
+        }
         restore_database_and_verify(&pg_cfg, target_db, dump_path, overwrite_existing, purpose)
             .await
             .map_err(|e| e.to_string())
@@ -1536,6 +1626,13 @@ impl LiveDbRestoreVerifier {
             relocate_data_dir,
             reserve_bytes,
         }
+    }
+
+    /// Reports the steps inside the database server to `progress`.
+    #[must_use]
+    pub fn with_progress(mut self, progress: Option<crate::JobProgressHandle>) -> Self {
+        self.executor = self.executor.with_progress(progress);
+        self
     }
 }
 
@@ -1742,6 +1839,7 @@ pub(crate) async fn verify_mssql_restore_with_executor<E: StandbyTargetExecutor>
                 )
                 .map_err(PipelineError::Producer)?;
             }
+            executor.begin_restore_step(steps, idx);
             executor
                 .execute_mssql_sql(&sql)
                 .await

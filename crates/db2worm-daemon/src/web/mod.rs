@@ -55,8 +55,8 @@ use serde::{Deserialize, Serialize};
 use crate::benchmark::{
     BenchmarkProfileSpec, BenchmarkSampleSource, CompressionBenchmarkRecord,
     CompressionBenchmarkRequest, CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB,
-    MAX_WEB_BENCHMARK_THREADS, MAX_WEB_SAMPLE_MIB, default_benchmark_profiles, format_spec_label,
-    run_compression_benchmark, validate_benchmark_request,
+    MAX_WEB_BENCHMARK_THREADS, default_benchmark_profiles, format_spec_label,
+    validate_benchmark_request,
 };
 use crate::config::{
     DaemonConfig, DatabaseTargetConfig, LZLAB_MISSING, LZLAB_SELFTEST_CACHE_FILE, OperatingMode,
@@ -75,7 +75,7 @@ use crate::doctor::{
 };
 use crate::executor::{
     ActionRunSummary, JobExecutionOptions, RestoreTestTargetKind, describe_restore_test_target,
-    execute_named_backup_job_with_options, execute_scheduled_action_with_job_options,
+    execute_named_backup_job_with_progress, execute_scheduled_action_with_job_options,
     format_restore_test_target_label, load_observed_worm_level, load_worm_probe_state,
     promote_standby_mirror_task, save_early_worm_probe, save_observed_worm_level,
 };
@@ -1605,6 +1605,7 @@ struct DashboardTemplate {
 struct BenchmarkResultRowView {
     format_value: String,
     level: u8,
+    threads: u8,
     lzlab_profile: String,
     lzlab_codec: String,
     parity_k: String,
@@ -1623,6 +1624,7 @@ struct BenchmarkResultRowView {
 
 struct BenchmarkRecordView {
     id: String,
+    is_matrix: bool,
     created_utc: String,
     server_name: String,
     seven_zip_version: String,
@@ -1678,6 +1680,8 @@ struct BackupJobsTemplate {
     archive_pw_set: bool,
     benchmark_history: Vec<BenchmarkRecordView>,
     default_projected_db_gb: u64,
+    /// Empty while no upload speed is known.
+    measured_upload_mbit: String,
     auto_threads: u8,
     cfg_mode: String,
     cfg_quota_gb: u64,
@@ -1876,6 +1880,8 @@ struct HistoryTemplate {
     empty_events: String,
     events: Vec<EventRowView>,
     runs: Vec<runs::RunRowView>,
+    /// Restores, hotspare syncs and everything else that is not a backup.
+    other_runs: Vec<runs::RunRowView>,
     shows_log_runs: bool,
     csrf_token: String,
     auth_active: bool,
@@ -2080,6 +2086,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/benchmark/compression/run",
             post(benchmark_run_handler),
+        )
+        .route(
+            "/api/benchmark/compression/matrix",
+            get(benchmark_matrix_handler),
         )
         .route(
             "/api/benchmark/compression/choose",

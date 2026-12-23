@@ -1146,7 +1146,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <div class="field">
             <label class="field-label" for="lzlab_binary_path">
               {% if is_de %}Pfad zu einem anderen LZLab-Programm (optional){% else %}Path to a different LZLab program (optional){% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer lassen, um das mitgelieferte LZLab zu nutzen. Unterstützt werden 0.7.2 bis 0.7.5, 0.9.0 und 0.9.3.{% else %}Leave blank to use the included LZLab. Supported versions are 0.7.2 to 0.7.5, 0.9.0 and 0.9.3.{% endif %}">?</span>
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Leer lassen, um das mitgelieferte LZLab zu nutzen. Unterstützt werden 0.7.2 bis 0.7.5, 0.9.0, 0.9.3 und 0.9.4.{% else %}Leave blank to use the included LZLab. Supported versions are 0.7.2 to 0.7.5, 0.9.0, 0.9.3 and 0.9.4.{% endif %}">?</span>
             </label>
             <input id="lzlab_binary_path" type="text" name="lzlab_binary_path" value="{{ cfg_lzlab_binary_path }}" placeholder="{% if is_de %}Leer = mitgeliefertes LZLab{% else %}Blank = included LZLab{% endif %}" autocorrect="off" autocapitalize="none" spellcheck="false" />
           </div>

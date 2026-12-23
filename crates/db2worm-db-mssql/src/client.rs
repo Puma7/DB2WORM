@@ -15,13 +15,14 @@ use crate::sql::{
     CheckDbIssue, CheckDbReport, DB_FILE_ALLOCATIONS_QUERY, DatabaseInfo, FIXED_DRIVES_QUERY,
     FULL_CONTROL_QUERY, ForeignBackupRecord, MSDB_BACKUP_FILELIST_QUERY, MSDB_BACKUP_HEADER_QUERY,
     MSDB_METADATA_PERMS_QUERY, MsSqlBackupOptions, MsSqlDbFileAllocation, MsSqlMetadataPermissions,
-    MsSqlVolumeInfo, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg,
-    SqlServiceInfo, TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
-    build_mssql_check_restore_test_marker_sql, build_mssql_checkdb_sql, build_mssql_drop_db_sql,
-    build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
-    build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
-    decode_msdb_backup_type_char, derive_linux_volume_dir, evaluate_checkdb_rows,
-    grant_restore_role_sql, is_checkdb_corruption_row, quote_ident, quote_literal,
+    MsSqlVolumeInfo, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, STATEMENT_PROGRESS_QUERY,
+    SqlCompressionArg, SqlServiceInfo, StatementProgress, TargetDbState, VOLUME_FREE_SPACE_QUERY,
+    build_foreign_backups_query, build_mssql_check_restore_test_marker_sql,
+    build_mssql_checkdb_sql, build_mssql_drop_db_sql, build_mssql_kick_sessions_sql,
+    build_mssql_mark_restore_test_sql, build_mssql_promote_sql, build_sql_like_prefix_pattern,
+    convert_backup_window_to_utc, decode_backup_type_code, decode_msdb_backup_type_char,
+    derive_linux_volume_dir, evaluate_checkdb_rows, grant_restore_role_sql,
+    is_checkdb_corruption_row, quote_ident, quote_literal,
 };
 
 /// How sure it is that SQL Server finished a `BACKUP` when the commit hook runs.
@@ -910,6 +911,65 @@ impl MsSqlClient {
                 Err(MsSqlError::Timeout {
                     operation: "execute_sql_batch".to_string(),
                     timeout_secs,
+                })
+            }
+        }
+    }
+
+    /// Session number of this connection on the server, for [`Self::statement_progress`].
+    pub async fn session_id(&mut self) -> Result<i32, MsSqlError> {
+        let row = self
+            .query_metadata_row("session_id", "SELECT CAST(@@SPID AS int) AS spid;", &[])
+            .await?
+            .ok_or_else(|| MsSqlError::MissingBackupHeader("@@SPID".to_string()))?;
+        extract_sql_int(&row, "spid", "session_id")
+    }
+
+    /// How far the `RESTORE` or `DBCC CHECKDB` of another session is.
+    ///
+    /// `None` when the session runs nothing, or when the login lacks `VIEW SERVER STATE`: SQL
+    /// Server then shows it only its own session.
+    pub async fn statement_progress(
+        &mut self,
+        session_id: i32,
+    ) -> Result<Option<StatementProgress>, MsSqlError> {
+        let row = self
+            .query_metadata_row(
+                "statement_progress",
+                STATEMENT_PROGRESS_QUERY,
+                &[&session_id],
+            )
+            .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        Ok(Some(StatementProgress {
+            command: row
+                .try_get::<&str, _>("command")?
+                .unwrap_or_default()
+                .to_string(),
+            percent: f64::from(row.try_get::<f32, _>("percent_complete")?.unwrap_or(0.0)),
+            remaining_ms: row
+                .try_get::<i64, _>("estimated_completion_time")?
+                .and_then(|ms| u64::try_from(ms).ok()),
+        }))
+    }
+
+    async fn query_metadata_row(
+        &mut self,
+        operation: &str,
+        sql: &str,
+        params: &[&dyn tiberius::ToSql],
+    ) -> Result<Option<Row>, MsSqlError> {
+        self.ensure_not_poisoned(operation)?;
+        let query = async { self.inner.query(sql, params).await?.into_row().await };
+        match tokio::time::timeout(self.metadata_timeout, query).await {
+            Ok(row) => Ok(row?),
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                Err(MsSqlError::Timeout {
+                    operation: operation.to_string(),
+                    timeout_secs: self.metadata_timeout.as_secs(),
                 })
             }
         }
