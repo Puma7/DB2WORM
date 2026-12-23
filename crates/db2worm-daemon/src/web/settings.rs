@@ -3863,7 +3863,7 @@ async fn create_standby_login(
     login: &str,
     ui_locale: Locale,
 ) -> Result<(), String> {
-    let script = db2worm_db_mssql::standby_login_script(login, &req.new_password)
+    let script = db2worm_db_mssql::standby_login_script(login, Some(&req.new_password))
         .map_err(|_| {
             say!(
                 ui_locale,

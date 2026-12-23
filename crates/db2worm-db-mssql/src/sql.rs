@@ -233,19 +233,22 @@ pub fn explain_checkdb_error(error: &str, login: &str) -> String {
 }
 
 /// Script for an administrator that creates the login of a standby server. It can run again: an
-/// existing login gets the new password and the missing rights.
+/// existing login gets the new password and the missing rights. Without a password the script
+/// carries a placeholder that the administrator replaces.
 ///
 /// Only names that start with `db2worm` are allowed, so no other application loses its password.
-pub fn standby_login_script(login: &str, password: &str) -> Result<String, MsSqlError> {
+pub fn standby_login_script(login: &str, password: Option<&str>) -> Result<String, MsSqlError> {
     let plain = login
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     if !plain || login.len() > 128 || !login.to_ascii_lowercase().starts_with("db2worm") {
         return Err(MsSqlError::InvalidInput(login.to_string()));
     }
-    Ok(include_str!("standby_login.sql")
-        .replace("{login}", login)
-        .replace("{password}", &password.replace('\'', "''")))
+    let script = include_str!("standby_login.sql").replace("{login}", login);
+    Ok(match password {
+        Some(password) => script.replace("{password}", &password.replace('\'', "''")),
+        None => script.replace("{password}", "CHANGE_ME_STRONG_PASSWORD"),
+    })
 }
 
 /// Whether the login can open and check every restored database.

@@ -54,12 +54,19 @@ mod tests {
 
     #[test]
     fn standby_login_script_quotes_the_password_and_spares_foreign_logins() {
-        let sql = standby_login_script("db2worm_standby2", "a'b").unwrap();
+        let id = std::process::id();
+        let mut password = id.to_string();
+        password.push('\'');
+        let sql = standby_login_script("db2worm_standby2", Some(&password)).unwrap();
         assert!(sql.starts_with("USE [master];"));
-        assert!(sql.contains("CREATE LOGIN [db2worm_standby2] WITH PASSWORD = N'a''b';"));
+        assert!(sql.contains(&format!(
+            "CREATE LOGIN [db2worm_standby2] WITH PASSWORD = N'{id}''';"
+        )));
         assert!(!sql.contains('{'));
+        let guide = standby_login_script("db2worm_standby2", None).unwrap();
+        assert!(guide.contains("WITH PASSWORD = N'CHANGE_ME_STRONG_PASSWORD';"));
         for login in ["sa", "", "erp", "db2worm]; DROP LOGIN [sa", "db2worm'"] {
-            assert!(standby_login_script(login, "x").is_err(), "{login}");
+            assert!(standby_login_script(login, None).is_err(), "{login}");
         }
     }
 

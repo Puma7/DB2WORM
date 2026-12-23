@@ -319,10 +319,8 @@ pub(super) async fn setup_wizards_handler(
     let next_db_pw_key = next_free_db_password_key(&cfg_for_bg, DEFAULT_DB_PASSWORD_KEY);
     let next_hotspare_pw_key =
         next_free_db_password_key(&cfg_for_bg, DEFAULT_HOTSPARE_PASSWORD_KEY);
-    let login_script = |login| {
-        db2worm_db_mssql::standby_login_script(login, "CHANGE_ME_STRONG_PASSWORD")
-            .unwrap_or_default()
-    };
+    let login_script =
+        |login| db2worm_db_mssql::standby_login_script(login, None).unwrap_or_default();
     let standby_login_sql = login_script("db2worm_standby");
     let restore_login_sql = login_script("db2worm_restore");
     let tmpl = SetupTemplate {
