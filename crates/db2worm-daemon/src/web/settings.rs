@@ -2299,6 +2299,13 @@ pub(super) async fn benchmark_storage_upload_handler(
 
     // On its own task, so closing the page does not leave a test file on the storage.
     let backups_before = state.coordinator.running_jobs_count();
+    let run = crate::CommandRun::start(
+        OperationId::new(),
+        ScheduledAction::RestoreTest,
+        crate::run_profile::RunKind::Benchmark,
+        Some(say!(ui_locale, "Upload-Test", "Upload test")),
+    );
+    run.progress().set_phase("upload_benchmark", None);
     let task_pw = smb_pw.clone();
     let outcome = tokio::spawn(async move {
         run_storage_ab_upload_benchmark_with_options(
@@ -2324,6 +2331,8 @@ pub(super) async fn benchmark_storage_upload_handler(
                     "Another job ran during the test. Repeat it when nothing is running."
                 ));
             }
+            run.renamed(report.operation_id)
+                .finish(&state.catalog, true);
             let summary = match ui_locale {
                 Locale::De => format!(
                     "A/B-Benchmark ({} MiB): Basis {:.1} MB/s ({:.1} Mbit/s) → Optimiert {:.1} MB/s ({:.1} Mbit/s) · Faktor {:.2}×",
@@ -2379,6 +2388,7 @@ pub(super) async fn benchmark_storage_upload_handler(
         }
         Err(err) => {
             let op_id = OperationId::new();
+            run.renamed(op_id).finish(&state.catalog, false);
             let safe_err = redact_secret(&err.to_string(), smb_pw.as_ref());
             let (summary, next_step) = format_storage_benchmark_error(&err, &safe_err, ui_locale);
             {
@@ -4918,8 +4928,10 @@ pub(super) async fn cutover_action_handler(
             let bg_enabled_jobs: Vec<_> = snap.jobs.iter().filter(|j| j.enabled).collect();
             let mut full_succeeded = Vec::new();
             let mut full_failed = Vec::new();
+            let progress = bg_state.coordinator.uncancellable_progress(bg_op_id);
             let opts = JobExecutionOptions {
                 operation_id: Some(bg_op_id),
+                progress: Some(progress.clone()),
                 ..JobExecutionOptions::default()
             };
 
@@ -4936,13 +4948,14 @@ pub(super) async fn cutover_action_handler(
                 full_failed.extend(s.failed_dbs);
             }
             for job in &bg_enabled_jobs {
-                let s = execute_named_backup_job_with_options(
+                let s = execute_named_backup_job_with_progress(
                     &snap,
                     &bg_state.catalog,
                     &job.id,
                     ScheduledAction::FullRegular,
                     bg_op_id,
                     true,
+                    Some(progress.clone()),
                 )
                 .await;
                 full_succeeded.extend(s.succeeded_dbs);
@@ -5013,13 +5026,14 @@ pub(super) async fn cutover_action_handler(
                     log_failed.extend(s.failed_dbs);
                 }
                 for job in &mssql_jobs {
-                    let s = execute_named_backup_job_with_options(
+                    let s = execute_named_backup_job_with_progress(
                         &snap,
                         &bg_state.catalog,
                         &job.id,
                         ScheduledAction::Log,
                         bg_op_id,
                         true,
+                        Some(progress.clone()),
                     )
                     .await;
                     log_succeeded.extend(s.succeeded_dbs);

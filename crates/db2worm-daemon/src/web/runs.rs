@@ -1,7 +1,10 @@
 //! Steps, duration and server load of single runs: a list in the history and a page per run.
 
 use super::*;
-use crate::run_profile::{LoadSample, LoadTotals, RunProfile, RunStep};
+use crate::run_profile::{
+    LoadSample, LoadTotals, PHASE_CHECKDB, PHASE_RESTORE_DIFF, PHASE_RESTORE_FILES,
+    PHASE_RESTORE_FINISH, PHASE_RESTORE_FULL, PHASE_RESTORE_LOG, RunKind, RunProfile, RunStep,
+};
 use crate::scheduler::ScheduledAction;
 
 /// Runs listed on the history page.
@@ -19,18 +22,35 @@ const PACK_PHASES: &[&str] = &[
     "auditing_parity",
 ];
 const UPLOAD_PHASES: &[&str] = &["uploading", "verifying_remote"];
+const DOWNLOAD_PHASES: &[&str] = &["reconstructing", "downloading"];
+const UNPACK_PHASES: &[&str] = &["verifying", "repairing", "extracting"];
+const RESTORE_PHASES: &[&str] = &[
+    "restoring_db",
+    PHASE_RESTORE_FILES,
+    PHASE_RESTORE_FULL,
+    PHASE_RESTORE_DIFF,
+    PHASE_RESTORE_LOG,
+    PHASE_RESTORE_FINISH,
+    "promoting",
+];
+const CHECK_PHASES: &[&str] = &[PHASE_CHECKDB];
 
 pub(super) struct RunRowView {
     pub(super) url: String,
     pub(super) time: String,
     pub(super) name: String,
-    pub(super) kind: &'static str,
+    pub(super) kind: String,
+    pub(super) is_backup: bool,
     pub(super) state: String,
     pub(super) state_class: &'static str,
     pub(super) total: String,
     pub(super) backup: String,
     pub(super) pack: String,
     pub(super) upload: String,
+    pub(super) download: String,
+    pub(super) unpack: String,
+    pub(super) restore: String,
+    pub(super) check: String,
     pub(super) cpu_max: String,
     pub(super) mem_max: String,
 }
@@ -46,6 +66,13 @@ struct StepRowView {
     mem: String,
     disk: String,
     net: String,
+}
+
+struct NowView {
+    step: String,
+    /// E.g. `43 % · about 25 min left`.
+    progress: String,
+    percent: Option<String>,
 }
 
 #[derive(Template)]
@@ -73,6 +100,8 @@ struct RunTemplate {
     operation_id: String,
     is_live: bool,
     run: Option<RunRowView>,
+    /// The step that is running and how far it is.
+    now: Option<NowView>,
     /// What took longest and whether the server was at its limit then.
     findings: Vec<String>,
     has_several_databases: bool,
@@ -143,6 +172,20 @@ fn phase_label(phase: &str, encrypted: bool, locale: Locale) -> String {
         ("extracting", _) => ("Entpacken", "Extract"),
         ("repairing", _) => ("Reparieren", "Repair"),
         ("restoring_db", _) => ("Datenbank wiederherstellen", "Restore the database"),
+        (PHASE_RESTORE_FILES, _) => ("Datenbankdateien anlegen", "Create the database files"),
+        (PHASE_RESTORE_FULL, _) => ("Vollsicherung einspielen", "Restore the full backup"),
+        (PHASE_RESTORE_DIFF, _) => (
+            "Differenzsicherung einspielen",
+            "Restore the differential backup",
+        ),
+        (PHASE_RESTORE_LOG, _) => ("Protokollsicherungen einspielen", "Restore the log backups"),
+        (PHASE_RESTORE_FINISH, _) => ("Einspielen abschließen", "Complete the restore"),
+        ("promoting", _) => (
+            "Datenbank in Betrieb nehmen",
+            "Bring the database into service",
+        ),
+        ("archiving_wal", _) => ("WAL-Datei archivieren", "Archive the WAL file"),
+        ("upload_benchmark", _) => ("Upload messen", "Measure the upload"),
         ("checkdb", _) => ("Datenbank prüfen (CHECKDB)", "Check the database (CHECKDB)"),
         ("restore_test", _) => ("Restore-Test", "Restore test"),
         ("benchmark", _) => ("Kompressionstest", "Compression test"),
@@ -169,12 +212,76 @@ fn state_label(state: &str, locale: Locale) -> (String, &'static str) {
     (label.to_string(), class)
 }
 
-const fn kind_label(action: ScheduledAction) -> &'static str {
-    match action {
-        ScheduledAction::FullCopyOnly | ScheduledAction::FullRegular => "FULL",
-        ScheduledAction::Diff => "DIFF",
-        ScheduledAction::Log => "LOG",
-        ScheduledAction::RestoreTest => "",
+fn kind_label(profile: &RunProfile, locale: Locale) -> String {
+    let (de, en) = match profile.kind() {
+        RunKind::Backup => match profile.action {
+            ScheduledAction::Diff => ("DIFF", "DIFF"),
+            ScheduledAction::Log => ("LOG", "LOG"),
+            _ => ("FULL", "FULL"),
+        },
+        RunKind::RestoreTest => ("Restore-Test", "Restore test"),
+        RunKind::Restore => ("Wiederherstellung", "Restore"),
+        RunKind::Standby => ("Hotspare", "Hotspare"),
+        RunKind::Takeover => ("Notfall-Übernahme", "Emergency takeover"),
+        RunKind::Failover => ("Failover", "Failover"),
+        RunKind::Benchmark => ("Test der Geschwindigkeit", "Speed test"),
+        RunKind::Catalog => ("Katalog neu aufbauen", "Rebuild the catalog"),
+    };
+    say!(locale, "{de}", "{en}")
+}
+
+/// Name of the job without the prefix that says what [`kind_label`] already says.
+fn run_name(profile: &RunProfile) -> String {
+    let name = profile.job_name.as_deref().unwrap_or_default();
+    match profile.kind() {
+        RunKind::Restore => name
+            .strip_prefix("Disaster Restore (")
+            .and_then(|rest| rest.strip_suffix(')')),
+        RunKind::Standby => name.strip_prefix("Hotspare: "),
+        RunKind::Takeover => name.strip_prefix("Takeover: "),
+        RunKind::Failover | RunKind::Catalog => Some(""),
+        _ => None,
+    }
+    .unwrap_or(name)
+    .to_string()
+}
+
+fn now_view(profile: &RunProfile, locale: Locale) -> Option<NowView> {
+    // The step that runs beside the upload is not the one that the run waits for.
+    let step =
+        profile.steps.iter().rev().find(|step| {
+            step.end_ms.is_none() && step.phase != crate::run_profile::PHASE_LOCAL_COPY
+        })?;
+    let mut parts = Vec::new();
+    if let Some(percent) = profile.progress.percent {
+        parts.push(format!("{percent:.0} %"));
+    }
+    if let Some(secs) = profile.progress.remaining_secs {
+        let time = rough_duration(secs, locale);
+        parts.push(say!(locale, "noch etwa {time}", "about {time} left"));
+    }
+    let time = duration_label(step.duration_ms(profile.duration_ms), locale);
+    parts.push(say!(locale, "seit {time}", "for {time}"));
+    if step.phase == PHASE_RESTORE_FILES {
+        parts.push(say!(
+            locale,
+            "SQL Server reserviert zuerst den Platz und meldet dabei noch keinen Fortschritt",
+            "SQL Server reserves the space first and reports no progress meanwhile",
+        ));
+    }
+    Some(NowView {
+        step: phase_label(&step.phase, profile.encrypted, locale),
+        progress: parts.join(" · "),
+        percent: profile.progress.percent.map(|p| format!("{p:.1}")),
+    })
+}
+
+/// The estimate of SQL Server changes all the time, so seconds would only pretend to be exact.
+fn rough_duration(secs: u64, locale: Locale) -> String {
+    match secs {
+        0..60 => say!(locale, "1 Minute", "1 minute"),
+        60..5400 => format!("{} min", secs.div_ceil(60)),
+        _ => format!("{} h {:02} min", secs / 3600, secs / 60 % 60),
     }
 }
 
@@ -212,14 +319,19 @@ fn run_row(
             chrome.theme
         ),
         time: clock.format(profile.started_at_utc, "%Y-%m-%d %H:%M"),
-        name: profile.job_name.clone().unwrap_or_default(),
-        kind: kind_label(profile.action),
+        name: run_name(profile),
+        kind: kind_label(profile, locale),
+        is_backup: profile.action != ScheduledAction::RestoreTest,
         state,
         state_class,
         total: duration_label(profile.duration_ms, locale),
         backup: time_in(BACKUP_PHASES),
         pack: time_in(PACK_PHASES),
         upload: time_in(UPLOAD_PHASES),
+        download: time_in(DOWNLOAD_PHASES),
+        unpack: time_in(UNPACK_PHASES),
+        restore: time_in(RESTORE_PHASES),
+        check: time_in(CHECK_PHASES),
         cpu_max: if is_measured {
             format!("{:.0} %", profile.load.cpu_max)
         } else {
@@ -341,6 +453,19 @@ fn findings(profile: &RunProfile, sums: &[StepSum<'_>], locale: Locale) -> Vec<S
             ));
         }
     }
+    if let Some((_, ms, _)) = by_phase
+        .iter()
+        .find(|(phase, ..)| *phase == PHASE_RESTORE_FILES)
+        && *ms >= 60_000
+        && percent_of(*ms, profile.duration_ms).is_some_and(|share| share >= 15.0)
+    {
+        let time = duration_label(*ms, locale);
+        found.push(say!(
+            locale,
+            "SQL Server brauchte {time}, um die leeren Datenbankdateien anzulegen. Unter Windows geht das bei den Datendateien fast sofort, wenn das Dienstkonto von SQL Server das Recht „Durchführen von Volumewartungsaufgaben“ hat. Die Protokolldatei wird immer vollständig beschrieben.",
+            "SQL Server needed {time} to create the empty database files. On Windows this is almost immediate for the data files if the service account of SQL Server has the right “Perform volume maintenance tasks”. The log file is always written completely.",
+        ));
+    }
     if percent_of(profile.load.mem_max, profile.memory_total).is_some_and(|mem| mem >= 95.0) {
         found.push(say!(
             locale,
@@ -378,14 +503,24 @@ fn chart_json(profile: &RunProfile, locale: Locale) -> String {
 }
 
 /// Active runs and the latest finished ones for the history page.
-pub(super) fn load_run_rows(state: &AppState, include_logs: bool) -> Vec<(String, RunProfile)> {
+pub(super) fn load_run_rows(
+    state: &AppState,
+    backups: bool,
+    include_logs: bool,
+) -> Vec<(String, RunProfile)> {
     let mut runs = state.coordinator.live_run_profiles();
-    runs.retain(|(_, run)| include_logs || run.action != ScheduledAction::Log);
+    runs.retain(|(_, run)| {
+        (run.action != ScheduledAction::RestoreTest) == backups
+            && (include_logs || run.action != ScheduledAction::Log)
+    });
     let finished = state
         .catalog
         .lock()
         .ok()
-        .and_then(|cat| cat.list_run_profiles(include_logs, MAX_LISTED_RUNS).ok())
+        .and_then(|cat| {
+            cat.list_run_profiles(backups, include_logs, MAX_LISTED_RUNS)
+                .ok()
+        })
         .unwrap_or_default();
     for (id, summary) in finished {
         // A run that is just being stored is in both lists.
@@ -452,6 +587,10 @@ pub(super) async fn run_handler(
         run: profile
             .as_ref()
             .map(|p| run_row(&id, p, &chrome, &clock, locale)),
+        now: profile
+            .as_ref()
+            .filter(|_| is_live)
+            .and_then(|p| now_view(p, locale)),
         findings: profile
             .as_ref()
             .filter(|_| !is_live)
@@ -490,8 +629,10 @@ pub(super) async fn run_handler(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod unit_tests {
     use super::*;
+    use crate::run_profile::StepProgress;
 
     fn step(phase: &str, database: &str, start_ms: u64, end_ms: u64) -> RunStep {
         RunStep {
@@ -507,6 +648,7 @@ mod unit_tests {
     fn profile(steps: Vec<RunStep>) -> RunProfile {
         RunProfile {
             action: ScheduledAction::FullRegular,
+            kind: None,
             job_name: Some("Nightly".to_string()),
             started_at_utc: Utc::now(),
             duration_ms: 100_000,
@@ -516,6 +658,7 @@ mod unit_tests {
             load: LoadTotals::default(),
             steps,
             samples: Vec::new(),
+            progress: StepProgress::default(),
         }
     }
 
@@ -558,6 +701,47 @@ mod unit_tests {
                 ("uploading", Some("b"), 1_000, None),
             ]
         );
+    }
+
+    #[test]
+    fn a_running_restore_shows_its_step_and_the_time_left() {
+        let mut current = step(PHASE_RESTORE_FULL, "shop", 40_000, 0);
+        current.end_ms = None;
+        let mut run = profile(vec![step("downloading", "shop", 0, 40_000), current]);
+        run.action = ScheduledAction::RestoreTest;
+        run.kind = Some(RunKind::Restore);
+        run.job_name = Some("Disaster Restore (shop)".to_string());
+        run.progress = StepProgress {
+            percent: Some(42.6),
+            remaining_secs: Some(1_490),
+        };
+        assert_eq!(run_name(&run), "shop");
+        assert_eq!(kind_label(&run, Locale::De), "Wiederherstellung");
+        let now = now_view(&run, Locale::De).unwrap();
+        assert_eq!(now.step, "Vollsicherung einspielen");
+        assert_eq!(now.progress, "43 % · noch etwa 25 min · seit 1 min 00 s");
+        assert_eq!(now.percent.as_deref(), Some("42.6"));
+
+        run.steps[1].phase = PHASE_RESTORE_FILES.to_string();
+        run.progress = StepProgress::default();
+        let now = now_view(&run, Locale::En).unwrap();
+        assert!(
+            now.progress.contains("reserves the space first"),
+            "{}",
+            now.progress
+        );
+        assert!(now.percent.is_none());
+        run.steps[1].end_ms = Some(100_000);
+        let sums = sum_steps(&run.steps, run.duration_ms);
+        let found = findings(&run, &sums, Locale::De);
+        assert!(found[1].contains("leeren Datenbankdateien"), "{found:?}");
+    }
+
+    #[test]
+    fn rough_times_have_no_seconds() {
+        assert_eq!(rough_duration(5, Locale::De), "1 Minute");
+        assert_eq!(rough_duration(61, Locale::En), "2 min");
+        assert_eq!(rough_duration(7_260, Locale::En), "2 h 01 min");
     }
 
     #[test]

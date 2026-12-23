@@ -1645,6 +1645,10 @@ async fn run_failover(
     op_id: OperationId,
 ) -> ActionRunSummary {
     let snap = state.config_snapshot();
+    state
+        .coordinator
+        .uncancellable_progress(op_id)
+        .set_phase("promoting", target_db.map(str::to_string));
     let summary =
         promote_standby_mirror_task(&snap, &state.catalog, task_id, target_db, op_id).await;
 

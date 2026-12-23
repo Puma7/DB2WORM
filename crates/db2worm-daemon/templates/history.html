@@ -3,16 +3,16 @@
 <div class="card" id="runs">
   <div class="card-header">
     <div>
-      <h2>{% if is_de %}Letzte Läufe{% else %}Latest runs{% endif %}</h2>
+      <h2>{% if is_de %}Letzte Backups{% else %}Latest backups{% endif %}</h2>
       <div class="card-subtitle">
         {% if is_de %}Wie lange jeder Schritt gedauert hat und wie stark der Server dabei ausgelastet war. Ein Klick auf den Zeitpunkt zeigt den Ablauf als Grafik.{% else %}How long each step took and how busy the server was. Click the time to see the run as a chart.{% endif %}
       </div>
     </div>
     <div class="toolbar-right">
       {% if shows_log_runs %}
-      <a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}#runs">{% if is_de %}LOG-Läufe ausblenden{% else %}Hide LOG runs{% endif %}</a>
+      <a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}#runs">{% if is_de %}Häufige kleine Läufe ausblenden{% else %}Hide frequent small runs{% endif %}</a>
       {% else %}
-      <a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}&runs=all#runs">{% if is_de %}LOG-Läufe anzeigen{% else %}Show LOG runs{% endif %}</a>
+      <a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}&runs=all#runs">{% if is_de %}Auch LOG-Läufe anzeigen{% else %}Show LOG runs too{% endif %}</a>
       {% endif %}
     </div>
   </div>
@@ -53,6 +53,46 @@
   </div>
   {% endif %}
 </div>
+{% if !other_runs.is_empty() %}
+<div class="card" id="other-runs">
+  <h2>{% if is_de %}Letzte Wiederherstellungen, Hotspare-Läufe und Tests{% else %}Latest restores, hotspare runs and tests{% endif %}</h2>
+  {% if !shows_log_runs %}<div class="card-subtitle">{% if is_de %}Hotspare-Läufe, die nichts Neues fanden oder nur LOG-Sicherungen einspielten, sind ausgeblendet. „Auch LOG-Läufe anzeigen“ oben blendet sie ein.{% else %}Hotspare runs that found nothing new or only applied LOG backups are hidden. “Show LOG runs too” above shows them.{% endif %}</div>{% endif %}
+  <div class="table-wrap run-table">
+    <table>
+      <thead>
+        <tr>
+          <th>{% if is_de %}Zeitpunkt{% else %}Time{% endif %}</th>
+          <th>{% if is_de %}Vorgang{% else %}Operation{% endif %}</th>
+          <th>Status</th>
+          <th>{% if is_de %}Gesamt{% else %}Total{% endif %}</th>
+          <th>{% if is_de %}Herunterladen{% else %}Download{% endif %}</th>
+          <th>{% if is_de %}Prüfen &amp; entpacken{% else %}Check &amp; extract{% endif %}</th>
+          <th>{% if is_de %}Einspielen{% else %}Restore{% endif %}</th>
+          <th>CHECKDB</th>
+          <th>{% if is_de %}CPU max.{% else %}CPU max{% endif %}</th>
+          <th>{% if is_de %}RAM max.{% else %}RAM max{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for run in other_runs %}
+        <tr>
+          <td class="cell-nowrap"><a href="{{ run.url }}">{{ run.time }}</a></td>
+          <td>{{ run.kind }} <span class="muted">{{ run.name }}</span></td>
+          <td class="cell-nowrap"><span class="badge {{ run.state_class }}">{{ run.state }}</span></td>
+          <td class="cell-nowrap"><strong>{{ run.total }}</strong></td>
+          <td class="cell-nowrap">{{ run.download }}</td>
+          <td class="cell-nowrap">{{ run.unpack }}</td>
+          <td class="cell-nowrap">{{ run.restore }}</td>
+          <td class="cell-nowrap">{{ run.check }}</td>
+          <td class="cell-nowrap">{{ run.cpu_max }}</td>
+          <td class="cell-nowrap">{{ run.mem_max }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</div>
+{% endif %}
 <div class="card">
   <div class="card-header">
     <div>

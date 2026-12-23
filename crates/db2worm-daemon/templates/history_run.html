@@ -6,16 +6,30 @@
 <div class="card">
   <div class="card-header">
     <div>
-      <h2>{{ run.name }}{% if run.kind != "" %} · {{ run.kind }}{% endif %}</h2>
+      <h2>{% if run.is_backup %}{{ run.name }} · {{ run.kind }}{% else %}{{ run.kind }}{% if run.name != "" %} · {{ run.name }}{% endif %}{% endif %}</h2>
       <div class="card-subtitle">{{ run.time }} · <span class="mono">{{ operation_id }}</span></div>
     </div>
     <span class="badge {{ run.state_class }}">{{ run.state }}</span>
   </div>
+  {% if let Some(now) = now %}
+  <div class="run-now" id="run-now">
+    <strong>{% if is_de %}Gerade:{% else %}Now:{% endif %} {{ now.step }}</strong>
+    {% if let Some(percent) = now.percent %}<progress class="transfer-progress" max="100" value="{{ percent }}" aria-label="{{ now.step }}"></progress>{% endif %}
+    <div>{{ now.progress }}</div>
+  </div>
+  {% endif %}
   <div class="run-facts">
     <div><span>{% if is_de %}Gesamt{% else %}Total{% endif %}</span><strong>{{ run.total }}</strong></div>
+    {% if run.is_backup %}
     <div><span>{% if is_de %}Datenbank sichern{% else %}Database backup{% endif %}</span><strong>{{ run.backup }}</strong></div>
     <div><span>{% if is_de %}Packen, verschlüsseln, prüfen{% else %}Compress, encrypt, check{% endif %}</span><strong>{{ run.pack }}</strong></div>
     <div><span>{% if is_de %}Hochladen{% else %}Upload{% endif %}</span><strong>{{ run.upload }}</strong></div>
+    {% else %}
+    {% if run.download != "–" %}<div><span>{% if is_de %}Suchen und herunterladen{% else %}Find and download{% endif %}</span><strong>{{ run.download }}</strong></div>{% endif %}
+    {% if run.unpack != "–" %}<div><span>{% if is_de %}Prüfen und entpacken{% else %}Check and extract{% endif %}</span><strong>{{ run.unpack }}</strong></div>{% endif %}
+    {% if run.restore != "–" %}<div><span>{% if is_de %}Datenbank wiederherstellen{% else %}Restore the database{% endif %}</span><strong>{{ run.restore }}</strong></div>{% endif %}
+    {% if run.check != "–" %}<div><span>{% if is_de %}Datenbank prüfen (CHECKDB){% else %}Check the database (CHECKDB){% endif %}</span><strong>{{ run.check }}</strong></div>{% endif %}
+    {% endif %}
     <div><span>{% if is_de %}CPU, höchster Wert{% else %}CPU, highest{% endif %}</span><strong>{{ run.cpu_max }}</strong></div>
     <div><span>{% if is_de %}RAM, höchster Wert{% else %}RAM, highest{% endif %}</span><strong>{{ run.mem_max }}</strong></div>
   </div>
@@ -73,7 +87,7 @@
 {% else %}
 <div class="card">
   <h2>{% if is_de %}Keine Messwerte{% else %}No measurements{% endif %}</h2>
-  <p>{% if is_de %}Zu diesem Lauf sind keine Zeiten gespeichert. Aufgezeichnet werden Läufe des Dienstes seit dieser Funktion, 90 Tage lang.{% else %}No times are stored for this run. Runs of the service are recorded since this feature exists and kept for 90 days.{% endif %}</p>
+  <p>{% if is_de %}Zu diesem Lauf sind keine Zeiten gespeichert. Aufgezeichnet wird jeder Lauf seit dieser Funktion, 90 Tage lang.{% else %}No times are stored for this run. Every run is recorded since this feature exists and kept for 90 days.{% endif %}</p>
   <p class="small muted">Operation ID: <span class="mono">{{ operation_id }}</span></p>
 </div>
 {% endif %}
