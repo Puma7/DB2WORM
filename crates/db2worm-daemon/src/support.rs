@@ -3385,6 +3385,7 @@ mod tests {
                 archive: "LZLAB01".to_string(),
                 archives: Vec::new(),
                 ciphers: Vec::new(),
+                cipher_auto: None,
                 kdf: Vec::new(),
                 adaptive: false,
                 hybrid: false,
