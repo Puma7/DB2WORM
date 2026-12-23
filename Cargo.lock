@@ -718,6 +718,7 @@ name = "db2worm-archiver"
 version = "1.0.0-rc.31"
 dependencies = [
  "db2worm-core",
+ "futures-util",
  "serde",
  "serde_json",
  "tempfile",

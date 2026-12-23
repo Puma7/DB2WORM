@@ -695,7 +695,7 @@ pub async fn execute_backup_pipeline_with_options(
             })?;
             let eff_k = opts.recovery_parity_k.unwrap_or(LZLAB_DEFAULT_PARITY_K);
             // Enforce conservative `.lzl` + 2×`.lzr` staging space ceiling (and query `lzlab plan`
-            // preflight for exact RAM/disk ceilings) BEFORE spawning `lzlab pack-verified`.
+            // preflight for exact RAM/disk ceilings) BEFORE LZLab packs anything.
             let (a_max, r_max) =
                 estimate_lzlab_lzl_and_lzr_upper_bounds(produced.original_size_bytes, eff_k)
                     .map_err(PipelineError::Producer)?;

@@ -1598,7 +1598,9 @@ impl PackBench {
                     let _ = fs::remove_file(&out_lzr);
                     format!("benchmark profile {} failed: {e}", format_spec_label(spec))
                 })?;
-            let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+            // Opening the archive again takes as long for the whole database as for the sample.
+            let duration_ms = (started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64)
+                .saturating_sub(packed.reopen_duration_ms);
             let _ = fs::remove_file(&out_lzl);
             let _ = fs::remove_file(&out_lzr);
 
@@ -1620,7 +1622,9 @@ impl PackBench {
             m.lzlab_codec = Some(codec);
             m.parity_k = Some(k);
             m.sidecar_size_bytes = packed.sidecar_size_bytes;
-            m.audit_ms = packed.audit_duration_ms;
+            m.audit_ms = packed
+                .audit_duration_ms
+                .saturating_sub(packed.reopen_duration_ms);
             return Ok(m);
         }
 
