@@ -210,6 +210,7 @@ pub(super) async fn adopt_leftovers(
             lzlab_threads: lzlab.and_then(|lz| lz.config().max_threads),
             recovery_parity_k: opts.recovery_parity_k,
             manifest: None,
+            local_copy: opts.local_copy.clone(),
             server_free_bytes: check_available_space(&left.dir, 0)
                 .map(|disk| disk.available_bytes)
                 .unwrap_or_default(),
@@ -451,9 +452,11 @@ mod tests {
     }
 
     struct Fixture {
-        _dir: TempDir,
+        dir: TempDir,
         cfg: DaemonConfig,
-        backend: LocalStorageBackend,
+        backend: Box<dyn StorageBackend>,
+        /// Runs like the scheduler with a second copy in this folder.
+        copies: Option<PathBuf>,
         catalog: Mutex<CatalogStore>,
         server: FakeServer,
     }
@@ -471,9 +474,10 @@ mod tests {
             };
             cfg.storage.local_path = Some(storage.clone());
             Self {
-                _dir: dir,
+                dir,
+                copies: None,
                 cfg,
-                backend: LocalStorageBackend::new(&storage).unwrap(),
+                backend: Box::new(LocalStorageBackend::new(&storage).unwrap()),
                 catalog: Mutex::new(CatalogStore::open_in_memory().unwrap()),
                 server: FakeServer::new(),
             }
@@ -494,13 +498,19 @@ mod tests {
             };
             let opts = PipelineExecutionOptions {
                 archive_format: ArchiveFormat::None,
+                preflight_already_verified: self.copies.is_some(),
+                local_copy: self.copies.clone().map(|root| LocalCopyTarget {
+                    root,
+                    subfolder_per_database: true,
+                    retention_days: None,
+                }),
                 ..Default::default()
             };
             let run = execute_backup_pipeline_with_options(
                 &self.cfg,
                 &self.server,
                 None,
-                &self.backend,
+                self.backend.as_ref(),
                 &self.catalog,
                 DB,
                 kind,
@@ -567,6 +577,35 @@ mod tests {
         // Nothing is left to do for later runs.
         fx.works(Log).await;
         assert_eq!(fx.stored(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_leftover_does_not_stop_the_second_copy_during_an_outage() {
+        let mut fx = Fixture::new();
+        fx.works(Full).await;
+        assert!(fx.run(Log, false, FailsAfterCommit).await.is_err());
+        let copies = fx.dir.path().join("copies");
+        let copied_logs = || {
+            std::fs::read_dir(copies.join(DB).join("LOG")).map_or(0, |dir| {
+                dir.flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".trn"))
+                    .count()
+            })
+        };
+        let online = std::mem::replace(&mut fx.backend, Box::new(OfflineStorage::new("NAS off")));
+        fx.copies = Some(copies.clone());
+        let err = fx.run(Log, false, Works).await.unwrap_err();
+        assert!(matches!(err, PipelineError::OnlyLocalCopy { .. }), "{err}");
+        assert_eq!(copied_logs(), 1);
+        assert_eq!(list_pending_uploads(&fx.cfg.data_dir, None).len(), 2);
+
+        // Both LOGs follow, and the older one gets its copy too.
+        fx.backend = online;
+        fx.copies = None;
+        fx.works(Log).await;
+        assert_eq!(fx.stored(), 4);
+        assert_eq!(copied_logs(), 2);
+        assert_eq!(fx.chain_break(), None);
     }
 
     #[tokio::test]

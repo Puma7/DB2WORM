@@ -1334,6 +1334,7 @@ async fn pending_log_finalizes_cleanly_when_local_files_removed_after_remote_pub
         lzlab_threads: None,
         recovery_parity_k: None,
         manifest: Some(manifest),
+        local_copy: None,
         server_free_bytes: 100 * 1024 * 1024,
         created_at_utc: created,
     };
@@ -1590,6 +1591,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             lzlab_threads: None,
             recovery_parity_k: None,
             manifest: None,
+            local_copy: None,
             server_free_bytes: 1024,
             created_at_utc: Utc::now(),
         },
@@ -2517,7 +2519,11 @@ async fn lzlab_pipeline_lzf_and_lzl_upload_bitflip_autorepair_and_retention() {
             lzlab_codec: LzLabCodec::ZstdFast1,
             lzlab_zstd_level: 2,
             recovery_parity_k: Some(32),
-            local_backup_copy_dir: Some(mirror_dir.clone()),
+            local_copy: Some(LocalCopyTarget {
+                root: mirror_dir.clone(),
+                subfolder_per_database: true,
+                retention_days: None,
+            }),
             preflight_already_verified: true,
             ..Default::default()
         },
@@ -3173,6 +3179,7 @@ async fn pending_upload_replay_freezes_worm_lock_at_actual_upload_time() {
         lzlab_threads: None,
         recovery_parity_k: None,
         manifest: None,
+        local_copy: None,
         server_free_bytes: 1_000_000,
         created_at_utc: ten_days_ago,
     };
@@ -4000,4 +4007,189 @@ async fn network_path_follows_the_link_during_an_upload() {
     // Without an observation the caller keeps the path of the check before the job.
     let (_, label) = with_live_network_path(None, interval, || async { None }, async {}).await;
     assert_eq!(label, None);
+}
+
+struct CopyFixture {
+    dir: tempfile::TempDir,
+    cfg: DaemonConfig,
+    catalog: Mutex<CatalogStore>,
+    options: PipelineExecutionOptions,
+}
+
+impl CopyFixture {
+    fn new() -> Self {
+        let dir = tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            network_profile: NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..Default::default()
+        };
+        cfg.storage.local_path = Some(dir.path().join("nas"));
+        std::fs::create_dir_all(dir.path().join("nas")).unwrap();
+        let options = PipelineExecutionOptions {
+            archive_format: ArchiveFormat::None,
+            preflight_already_verified: true,
+            local_copy: Some(LocalCopyTarget {
+                root: dir.path().join("copies"),
+                subfolder_per_database: true,
+                retention_days: None,
+            }),
+            ..Default::default()
+        };
+        Self {
+            catalog: Mutex::new(CatalogStore::open_in_memory().unwrap()),
+            dir,
+            cfg,
+            options,
+        }
+    }
+
+    fn nas(&self) -> LocalStorageBackend {
+        LocalStorageBackend::new(self.dir.path().join("nas")).unwrap()
+    }
+
+    async fn run(
+        &self,
+        backend: &dyn StorageBackend,
+        copy_only: bool,
+    ) -> Result<BackupJobOutcome, PipelineError> {
+        execute_backup_pipeline_with_options(
+            &self.cfg,
+            &MockProducer {
+                payload: b"payload".to_vec(),
+            },
+            None,
+            backend,
+            &self.catalog,
+            "shop",
+            BackupKind::Full,
+            copy_only,
+            7,
+            None,
+            WormProtectionLevel::Standard,
+            &DiskGuardConfig::with_min_free_gb(0, 100),
+            &self.options,
+        )
+        .await
+    }
+
+    async fn replay(&self) -> (Result<usize, PipelineError>, Vec<(String, String)>) {
+        let mut copy_errors = Vec::new();
+        let replayed = replay_pending_uploads_with_options(
+            &self.cfg,
+            None,
+            &self.nas(),
+            &self.catalog,
+            Some("shop"),
+            None,
+            None,
+            WormProtectionLevel::Standard,
+            None,
+            None,
+            false,
+            &mut copy_errors,
+        )
+        .await;
+        (replayed, copy_errors)
+    }
+
+    fn copied_archives(&self) -> usize {
+        std::fs::read_dir(self.dir.path().join("copies/shop/FULL")).map_or(0, |dir| {
+            dir.filter(|e| {
+                let name = e.as_ref().unwrap().file_name();
+                name.to_string_lossy().ends_with(".bak")
+            })
+            .count()
+        })
+    }
+
+    fn has_copy_alarm(&self) -> bool {
+        self.catalog
+            .lock()
+            .unwrap()
+            .list_audit_events(None, 20)
+            .unwrap()
+            .iter()
+            .any(|e| e.action == "backup.local_copy_failed")
+    }
+
+    /// A file where the copy folder should be.
+    fn block_copy_folder(&self) {
+        std::fs::write(self.dir.path().join("copies"), b"not a folder").unwrap();
+    }
+}
+
+#[tokio::test]
+async fn second_copy_survives_an_unreachable_nas_and_the_upload_follows() {
+    let fx = CopyFixture::new();
+    let offline = OfflineStorage::new("NAS is off");
+    let err = fx.run(&offline, false).await.unwrap_err();
+    let PipelineError::OnlyLocalCopy { path, source } = &err else {
+        panic!("unexpected error: {err}");
+    };
+    assert!(path.is_file());
+    assert!(matches!(**source, PipelineError::Storage(_)));
+    assert!(err.to_string().contains("NAS is off"), "{err}");
+    assert_eq!(fx.copied_archives(), 1);
+
+    let pending = list_pending_uploads(&fx.cfg.data_dir, Some("shop"));
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].local_copy, None, "the copy is already there");
+    assert_eq!(fx.replay().await.0.unwrap(), 1);
+    assert!(list_pending_uploads(&fx.cfg.data_dir, None).is_empty());
+
+    // A copy-only FULL does not wait for the upload, so its working files go at once.
+    let err = fx.run(&offline, true).await.unwrap_err();
+    assert!(matches!(err, PipelineError::OnlyLocalCopy { .. }));
+    assert_eq!(fx.copied_archives(), 2);
+    assert!(list_pending_uploads(&fx.cfg.data_dir, None).is_empty());
+}
+
+#[tokio::test]
+async fn failed_second_copy_is_reported_and_does_not_harm_the_backup() {
+    let fx = CopyFixture::new();
+    fx.block_copy_folder();
+    let outcome = fx.run(&fx.nas(), false).await.unwrap();
+    let detail = outcome.local_copy_error.unwrap();
+    assert!(detail.contains("copies"), "{detail}");
+    assert!(outcome.staging_cleaned);
+    assert!(fx.has_copy_alarm());
+
+    std::fs::remove_file(fx.dir.path().join("copies")).unwrap();
+    let outcome = fx.run(&fx.nas(), false).await.unwrap();
+    assert_eq!(outcome.local_copy_error, None);
+    assert_eq!(fx.copied_archives(), 1);
+}
+
+#[tokio::test]
+async fn replay_makes_the_missing_second_copy() {
+    for is_blocked in [false, true] {
+        let fx = CopyFixture::new();
+        fx.block_copy_folder();
+        let err = fx
+            .run(&OfflineStorage::new("NAS is off"), false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, PipelineError::Storage(_)), "{err}");
+        let pending = list_pending_uploads(&fx.cfg.data_dir, None);
+        assert_eq!(pending[0].local_copy, fx.options.local_copy);
+
+        if !is_blocked {
+            std::fs::remove_file(fx.dir.path().join("copies")).unwrap();
+        }
+        // A second upload that cannot work must not hide the missing copy of the first one.
+        let mut broken = pending[0].clone();
+        broken.backup_id = BackupId::new();
+        broken.created_at_utc += chrono::Duration::hours(1);
+        broken.manifest = None;
+        broken.local_archive_path = None;
+        broken.local_native_path = fx.dir.path().join("gone.bak");
+        save_pending_record(&fx.cfg.data_dir, &broken).unwrap();
+        let (replayed, copy_errors) = fx.replay().await;
+        assert!(replayed.is_err());
+        assert_eq!(copy_errors.len(), usize::from(is_blocked));
+        assert!(copy_errors.iter().all(|(name, _)| name == "shop"));
+        assert_eq!(fx.copied_archives(), usize::from(!is_blocked));
+    }
 }

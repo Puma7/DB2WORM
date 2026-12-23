@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::error::CatalogError;
 
-const CURRENT_SCHEMA_VERSION: i64 = 5;
+const CURRENT_SCHEMA_VERSION: i64 = 6;
 /// Maximum allowed `.manifest.json` size (4 MiB) to prevent OOM on corrupt/rogue files (#105).
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -208,6 +208,18 @@ pub struct RestoreTestRecord {
     pub checkdb_passed: bool,
     pub passed: bool,
     pub summary: String,
+    /// Server and database of the tested backup; `None` for tests before schema v6.
+    #[serde(default)]
+    pub source_id: Option<String>,
+}
+
+/// When a database last passed a restore test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PassedRestoreTest {
+    pub database_name: String,
+    /// `None` for tests before schema v6.
+    pub source_id: Option<String>,
+    pub tested_at_utc: DateTime<Utc>,
 }
 
 impl RestoreTestRecord {
@@ -454,6 +466,16 @@ impl CatalogStore {
                      CREATE INDEX IF NOT EXISTS idx_backups_lifecycle_time_size
                          ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes, sidecar_size_bytes);",
                 )?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
+                    params![5i64, Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current < 6 {
+                // Schema v6: the server of a restore test, so that a test does not count for a
+                // database of the same name on another server.
+                self.conn
+                    .execute_batch("ALTER TABLE restore_tests ADD COLUMN source_id TEXT;")?;
                 self.conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
                     params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
@@ -1466,8 +1488,8 @@ impl CatalogStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO restore_tests (
                  operation_id, database_name, tested_at_utc, target_point_in_time_utc,
-                 duration_secs, files_restored, checkdb_passed, passed, summary
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 duration_secs, files_restored, checkdb_passed, passed, summary, source_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 rec.operation_id.to_string(),
                 rec.database_name,
@@ -1478,16 +1500,51 @@ impl CatalogStore {
                 i32::from(rec.checkdb_passed),
                 i32::from(rec.passed),
                 rec.summary,
+                rec.source_id,
             ],
         )?;
         Ok(())
+    }
+
+    /// The latest passed restore test of every database. Tests that only checked the archive do
+    /// not count.
+    pub fn latest_passed_restore_tests(&self) -> Result<Vec<PassedRestoreTest>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT database_name, source_id, MAX(tested_at_utc) FROM restore_tests
+             WHERE passed = 1 GROUP BY database_name, source_id",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get::<_, String>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (database_name, source_id, tested) = row?;
+            if let Ok(tested) = DateTime::parse_from_rfc3339(&tested) {
+                out.push(PassedRestoreTest {
+                    database_name,
+                    source_id,
+                    tested_at_utc: tested.with_timezone(&Utc),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    /// When the first backup on record was made, also when retention has deleted it since.
+    pub fn first_known_backup_utc(&self) -> Result<Option<DateTime<Utc>>, CatalogError> {
+        let epoch: Option<i64> =
+            self.conn
+                .query_row("SELECT MIN(created_at_epoch) FROM backups", [], |row| {
+                    row.get(0)
+                })?;
+        Ok(epoch.and_then(|e| DateTime::from_timestamp(e, 0)))
     }
 
     pub fn list_restore_tests(&self, limit: usize) -> Result<Vec<RestoreTestRecord>, CatalogError> {
         let lim = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = self.conn.prepare(
             "SELECT operation_id, database_name, tested_at_utc, target_point_in_time_utc,
-                    duration_secs, files_restored, checkdb_passed, passed, summary
+                    duration_secs, files_restored, checkdb_passed, passed, summary, source_id
              FROM restore_tests
              ORDER BY tested_at_utc DESC
              LIMIT ?1",
@@ -1537,6 +1594,7 @@ impl CatalogStore {
                 checkdb_passed: checkdb != 0,
                 passed: passed != 0,
                 summary: row.get(8)?,
+                source_id: row.get(9)?,
             })
         })?;
         for r in rows {
@@ -2377,6 +2435,44 @@ mod store_tests {
     use super::*;
 
     #[test]
+    fn latest_passed_restore_test_per_database_ignores_failures() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        assert_eq!(store.latest_passed_restore_tests().unwrap(), []);
+        assert_eq!(store.first_known_backup_utc().unwrap(), None);
+        let at = |day: i64| DateTime::from_timestamp(day * 86_400, 0).unwrap();
+        for (name, source, day, passed) in [
+            ("a", None, 1, true),
+            ("a", None, 3, true),
+            ("a", None, 5, false),
+            ("a", Some("server-2"), 4, true),
+            ("b", None, 2, false),
+        ] {
+            store
+                .record_restore_test(&RestoreTestRecord {
+                    operation_id: OperationId::new(),
+                    database_name: name.to_string(),
+                    tested_at_utc: at(day),
+                    target_point_in_time_utc: at(day),
+                    duration_secs: 1,
+                    files_restored: 1,
+                    checkdb_passed: passed,
+                    passed,
+                    summary: String::new(),
+                    source_id: source.map(str::to_string),
+                })
+                .unwrap();
+        }
+        assert_eq!(
+            store.latest_passed_restore_tests().unwrap(),
+            [(None, 3), (Some("server-2"), 4)].map(|(source, day)| PassedRestoreTest {
+                database_name: "a".to_string(),
+                source_id: source.map(str::to_string),
+                tested_at_utc: at(day),
+            })
+        );
+    }
+
+    #[test]
     fn retry_on_sqlite_busy_recovers_transient_busy_and_propagates_fatal() {
         let mut calls = 0;
         let ok = retry_on_sqlite_busy(|| {
@@ -2410,6 +2506,7 @@ mod store_tests {
             checkdb_passed,
             passed,
             summary: summary.to_string(),
+            source_id: None,
         };
         let archive = "Archive verified & decrypted (1 archive(s))";
         assert_eq!(rec(false, false, archive).result_label(), "ARCHIVE ONLY");

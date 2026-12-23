@@ -15,7 +15,8 @@ use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopba
 use crate::config_history::list_config_snapshots;
 use crate::executor::load_worm_probe_state;
 use crate::health_verdict::{
-    HealthFacts, HealthLevel, HealthVerdict, judge_health, nas_link_relayed, worm_check,
+    HealthFacts, HealthLevel, HealthVerdict, RestoreTestHistory, judge_health, nas_link_relayed,
+    worm_check,
 };
 use crate::jobs::{ServerRole, estimate_daemon_worm_locked_space};
 use crate::local_time::DisplayClock;
@@ -750,6 +751,11 @@ where
             standby: &sb_state,
             known_databases: &crate::coverage::KnownDatabases::load(&cfg.data_dir),
             last_restore_test: last_restore_test.as_ref(),
+            restore_tests: &catalog_store
+                .map(RestoreTestHistory::load)
+                .unwrap_or_default(),
+            // `status` cannot tell whether a running job occupies the space right now.
+            staging_shortages: &[],
             watcher: watcher_status.as_ref(),
             pending_uploads,
             low_disk_gb: host.low_disk_gb(),
@@ -1379,6 +1385,7 @@ mod tests {
                 checkdb_passed: true,
                 passed: true,
                 summary: "ok".to_string(),
+                source_id: None,
             })
             .unwrap();
         drop(store);

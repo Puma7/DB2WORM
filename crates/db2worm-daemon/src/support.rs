@@ -3271,6 +3271,7 @@ mod tests {
             checkdb_passed: true,
             passed: true,
             summary: "CHECKDB passed on SecretErpDb at 10.20.30.40".to_string(),
+            source_id: None,
         })
         .unwrap();
         cat.record_audit_event(&AuditEvent::success(

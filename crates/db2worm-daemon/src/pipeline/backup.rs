@@ -69,7 +69,8 @@ pub struct PipelineExecutionOptions {
     pub job_id_slug: Option<String>,
     pub host_label: Option<String>,
     pub subfolder_per_database: bool,
-    pub local_backup_copy_dir: Option<PathBuf>,
+    /// Second copy in a folder of this server, written beside the upload.
+    pub local_copy: Option<LocalCopyTarget>,
     /// Skip redundant per-DB `check_network_gate` / `replay_pending_uploads` when already verified by caller batch.
     pub preflight_already_verified: bool,
     /// Optional live coordinator handle for phase/PID/staging progress and cooperative cancellation.
@@ -101,7 +102,7 @@ impl Default for PipelineExecutionOptions {
             job_id_slug: None,
             host_label: None,
             subfolder_per_database: true,
-            local_backup_copy_dir: None,
+            local_copy: None,
             preflight_already_verified: false,
             progress: None,
             lzlab_profile: LzLabProfile::Compact,
@@ -117,7 +118,7 @@ impl Default for PipelineExecutionOptions {
 
 /// Runs the complete end-to-end DB2WORM backup pipeline:
 /// Network Gate -> Dynamic DiskGuard -> DB Backup -> Hash-Verified 7-Zip/ZIP (or Raw) ->
-/// Atomic WORM Upload -> Optional Local Mirror Copy -> Dual-Check Staging Cleanup -> SQLite Catalog -> Retention.
+/// Atomic WORM Upload (+ Second Local Copy beside it) -> Dual-Check Staging Cleanup -> SQLite Catalog -> Retention.
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_backup_pipeline(
     cfg: &DaemonConfig,
@@ -242,9 +243,15 @@ pub async fn execute_backup_pipeline_with_options(
         )
         .await?
     };
+    let mut missed_copies = Vec::new();
+    // With a copy folder the new backup is worth taking during an outage; the older file stays in
+    // the journal and is uploaded first once the storage is back.
+    let is_bridged_outage = |err: &PipelineError| {
+        opts.preflight_already_verified && opts.local_copy.is_some() && err.is_storage_failure()
+    };
     if (!opts.preflight_already_verified || adopted > 0) && !copy_only {
         if backup_kind == BackupKind::Log {
-            replay_pending_uploads_filtered(
+            let replayed_logs = replay_pending_uploads_filtered(
                 cfg,
                 archiver,
                 backend,
@@ -257,8 +264,17 @@ pub async fn execute_backup_pipeline_with_options(
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
                 PendingReplayKindFilter::LogOnly,
+                &mut missed_copies,
             )
-            .await?;
+            .await;
+            match replayed_logs {
+                Err(err) if is_bridged_outage(&err) => {
+                    warn!(operation_id = %op_id, db = database_name, error = %err, "Could not upload an earlier LOG backup yet; the new one still goes to the copy folder");
+                }
+                other => {
+                    other?;
+                }
+            }
             if let Err(err) = replay_pending_uploads_filtered(
                 cfg,
                 archiver,
@@ -272,6 +288,7 @@ pub async fn execute_backup_pipeline_with_options(
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
                 PendingReplayKindFilter::NonLogOnly,
+                &mut missed_copies,
             )
             .await
             {
@@ -285,7 +302,7 @@ pub async fn execute_backup_pipeline_with_options(
                         error = %err,
                         "Pending non-LOG upload hit stuck-.part circuit breaker; proceeding with LOG backup so transaction-log truncation is not starved"
                     );
-                } else {
+                } else if !is_bridged_outage(&err) {
                     return Err(err);
                 }
             }
@@ -302,13 +319,17 @@ pub async fn execute_backup_pipeline_with_options(
                 Some(disk_guard),
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
+                &mut missed_copies,
             )
             .await;
             match replayed {
                 // The caller has already uploaded everything it could. A new FULL restarts the
                 // chain, so a file found just now must not hold it up; it stays in the journal.
-                Err(err) if opts.preflight_already_verified && backup_kind == BackupKind::Full => {
-                    warn!(operation_id = %op_id, db = database_name, error = %err, "Could not upload an earlier backup yet; the FULL backup still runs");
+                Err(err)
+                    if (opts.preflight_already_verified && backup_kind == BackupKind::Full)
+                        || is_bridged_outage(&err) =>
+                {
+                    warn!(operation_id = %op_id, db = database_name, error = %err, "Could not upload an earlier backup yet; the new backup still runs");
                 }
                 other => {
                     other?;
@@ -557,6 +578,7 @@ pub async fn execute_backup_pipeline_with_options(
             lzlab_threads: active_lzlab.as_ref().and_then(|lz| lz.config().max_threads),
             recovery_parity_k: opts.recovery_parity_k,
             manifest: None,
+            local_copy: opts.local_copy.clone(),
             server_free_bytes: disk.available_bytes,
             created_at_utc: now,
         };
@@ -1199,7 +1221,7 @@ pub async fn execute_backup_pipeline_with_options(
     let upload_started = Instant::now();
     let progress_cb =
         make_transfer_progress_callback(opts.progress.as_ref(), manifest.archive_file_name.clone());
-    let (uploaded, live_network_path) = with_live_network_path(
+    let upload = with_live_network_path(
         opts.progress.as_ref(),
         NETWORK_PATH_INTERVAL,
         || observe_network_path(cfg),
@@ -1215,13 +1237,63 @@ pub async fn execute_backup_pipeline_with_options(
                 progress_cb,
             ),
         ),
-    )
-    .await;
-    let uploaded = uploaded?;
+    );
+    // The second copy runs beside the upload and does not depend on it: when the NAS fails, this
+    // copy is the backup that is left.
+    let local_copy = async {
+        let target = opts.local_copy.as_ref()?;
+        Some(
+            write_local_copy(
+                cfg,
+                opts.staging_root_override.as_deref(),
+                target,
+                &local_archive_path,
+                local_sidecar_path.as_deref(),
+                &manifest,
+                op_id,
+            )
+            .await,
+        )
+    };
+    let ((uploaded, live_network_path), local_copy) = tokio::join!(upload, local_copy);
+    let (local_copy_path, local_copy_error) = match local_copy {
+        Some(Ok(path)) => (Some(path), None),
+        Some(Err(detail)) => (None, Some(detail)),
+        None => (None, None),
+    };
+    if local_copy_path.is_some()
+        && let Some(ref mut rec) = pending_rec
+    {
+        // The copy is done, so a later replay only has to upload.
+        rec.local_copy = None;
+        if uploaded.is_err() {
+            save_pending_record(&cfg.data_dir, rec)?;
+        }
+    }
+    if let Some(ref detail) = local_copy_error
+        && let Ok(cat) = catalog.lock()
+    {
+        let _ = cat.record_audit_event(&AuditEvent::failure(
+            op_id,
+            "backup.local_copy_failed",
+            "E_LOCAL_COPY",
+            format!("{}: {detail}", manifest.database_name),
+        ));
+    }
+    let uploaded = match (uploaded, local_copy_path) {
+        (Ok(uploaded), _) => uploaded,
+        (Err(err), Some(path)) => {
+            return Err(PipelineError::OnlyLocalCopy {
+                path,
+                source: Box::new(err.into()),
+            });
+        }
+        (Err(err), None) => return Err(err.into()),
+    };
     let network_path_label = live_network_path.or_else(|| opts.network_path_label.clone());
     // Propagate server-verified per-object WORM lock status (e.g. S3 Object Lock HEAD
-    // `retain-until-date`) immediately so both the optional secondary local copy and the
-    // SQLite catalog match the published remote `.manifest.json`.
+    // `retain-until-date`) immediately so the SQLite catalog
+    // matches the published remote `.manifest.json`.
     let lock_status = match uploaded.verified_worm_status {
         Some(status) => Some(status),
         None => backend
@@ -1297,105 +1369,6 @@ pub async fn execute_backup_pipeline_with_options(
         pure_upload_elapsed,
         Utc::now(),
     );
-
-    // 5b. Optional secondary local backup folder copy: atomic `.part` -> rename on a blocking thread,
-    // strictly best-effort so a full/unmounted USB drive NEVER aborts post-WORM cataloging/cleanup (#89, #115).
-    if let Some(ref local_copy_root) = opts.local_backup_copy_dir {
-        let dest_dir = if opts.subfolder_per_database {
-            local_copy_root
-                .join(sanitize_identifier(&manifest.database_name))
-                .join(manifest.backup_kind.as_str())
-        } else {
-            local_copy_root.join(manifest.backup_kind.as_str())
-        };
-        let src_arch = local_archive_path.clone();
-        let src_sidecar = local_sidecar_path.clone();
-        let dest_sidecar = manifest
-            .recovery_sidecar
-            .as_ref()
-            .map(|sc| dest_dir.join(&sc.file_name));
-        let dest_arch = dest_dir.join(&manifest.archive_file_name);
-        let dest_manifest = dest_dir.join(manifest.manifest_file_name());
-        let manifest_json = manifest.to_pretty_json()?;
-        let copy_op_id = op_id;
-        let copy_res = tokio::task::spawn_blocking(move || -> std::io::Result<PathBuf> {
-            use std::io::Write;
-            std::fs::create_dir_all(&dest_dir)?;
-            let arch_part = dest_dir.join(format!(
-                ".{}.{copy_op_id}.part",
-                dest_arch
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("archive")
-            ));
-            if let Err(err) = std::fs::copy(&src_arch, &arch_part) {
-                let _ = std::fs::remove_file(&arch_part);
-                return Err(err);
-            }
-            if let Err(err) = db2worm_core::atomic_replace_file(&arch_part, &dest_arch) {
-                let _ = std::fs::remove_file(&arch_part);
-                return Err(err);
-            }
-            if let (Some(sc_src), Some(sc_dest)) = (src_sidecar, dest_sidecar) {
-                let sc_part = dest_dir.join(format!(
-                    ".{}.{copy_op_id}.part",
-                    sc_dest
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("sidecar")
-                ));
-                if let Err(err) = std::fs::copy(&sc_src, &sc_part) {
-                    let _ = std::fs::remove_file(&sc_part);
-                    return Err(err);
-                }
-                if let Err(err) = db2worm_core::atomic_replace_file(&sc_part, &sc_dest) {
-                    let _ = std::fs::remove_file(&sc_part);
-                    return Err(err);
-                }
-            }
-            let mf_part = dest_dir.join(format!(
-                ".{}.{copy_op_id}.part",
-                dest_manifest
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("manifest.json")
-            ));
-            {
-                let mut f = std::fs::File::create(&mf_part)?;
-                f.write_all(manifest_json.as_bytes())?;
-                f.sync_all()?;
-            }
-            if let Err(err) = db2worm_core::atomic_replace_file(&mf_part, &dest_manifest) {
-                let _ = std::fs::remove_file(&mf_part);
-                return Err(err);
-            }
-            Ok(dest_arch)
-        })
-        .await;
-        match copy_res {
-            Ok(Ok(dest_archive)) => {
-                info!(
-                    operation_id = %op_id,
-                    dest = %dest_archive.display(),
-                    "Copied verified backup & manifest atomically to secondary local backup folder (#89, #115)"
-                );
-            }
-            Ok(Err(err)) => {
-                warn!(
-                    operation_id = %op_id,
-                    error = %err,
-                    "Best-effort secondary local backup copy failed (primary WORM backup is intact)"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    operation_id = %op_id,
-                    error = %err,
-                    "Best-effort secondary local backup copy task join failed"
-                );
-            }
-        }
-    }
 
     // 6. Dual-Check local staging cleanup (confirm remote archive & manifest size before delete!)
     if let Some(ref p) = opts.progress {
@@ -1729,6 +1702,8 @@ pub async fn execute_backup_pipeline_with_options(
         retention_deleted,
         retention_aborted_no_fresh_full,
         after_backup_sql_error,
+        local_copy_error: local_copy_error
+            .or_else(|| missed_copies.pop().map(|(_, detail)| detail)),
     })
 }
 

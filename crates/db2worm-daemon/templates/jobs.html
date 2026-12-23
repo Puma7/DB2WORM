@@ -182,6 +182,7 @@
           <span><strong>{% if is_de %}Verstanden: Dieser Zeitplan belegt mindestens die Hälfte des freien Platzes, bis die Löschsperre abläuft. Trotzdem speichern{% else %}Understood: this schedule takes at least half of the free space until the deletion lock expires. Save anyway{% endif %}</strong></span>
         </label>
       </div>
+      <div id="job-server-space" aria-live="polite"></div>
       <details class="advanced">
         <summary>{% if is_de %}Erweitert: Wochentage, Zeitfenster, Restore-Test{% else %}Advanced: weekdays, time window, restore test{% endif %}</summary>
       <div class="field-grid-3">
@@ -258,6 +259,10 @@
           <input type="hidden" name="diff_minute_utc" value="{{ editing.diff_minute_utc }}" />
         </div>
       </div>
+      <label class="check-row" style="margin-top:10px;">
+        <input type="checkbox" name="restore_tested_elsewhere" value="true"{% if editing.restore_tested_elsewhere %} checked{% endif %} />
+        <span>{% if is_de %}Diese Sicherungen werden auf einem anderen Server getestet (nicht an fehlende Restore-Tests erinnern){% else %}These backups are tested on another server (no reminders about missing restore tests){% endif %}</span>
+      </label>
       <div class="sub-panel" style="margin-top:10px;border-color:var(--warn-border, #d97706);">
         <label class="check-row">
           <input type="checkbox" name="allow_restore_test_on_source_server" value="true"{% if editing.allow_restore_test_on_source_server %} checked{% endif %} />
@@ -284,9 +289,16 @@
         <div class="field">
           <label class="field-label" for="local_backup_copy_dir">
             {% if is_de %}Zusätzliche Kopie in diesen Ordner (optional){% else %}Extra copy in this folder (optional){% endif %}
-            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Optionaler zweiter lokaler Ordner auf dem PC/Server für eine zusätzliche schnelle lokale Kopie neben dem WORM-Speicher.{% else %}Optional secondary local directory on the server to keep a fast local copy alongside immutable WORM storage.{% endif %}">?</span>
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zweite Kopie jeder Sicherung, zum Beispiel auf einer USB-Platte oder im OneDrive-Ordner. Sie entsteht gleichzeitig mit dem Hochladen und auch dann, wenn das NAS nicht erreichbar ist. Anders als auf dem NAS ist sie nicht vor Löschen geschützt.{% else %}Second copy of every backup, for example on a USB drive or in the OneDrive folder. It is written during the upload, also when the NAS is unreachable. Unlike on the NAS, it is not protected from deletion.{% endif %}">?</span>
           </label>
           <input id="local_backup_copy_dir" type="text" name="local_backup_copy_dir" value="{{ editing.local_backup_copy_dir }}" placeholder="D:\LocalBackups" />
+        </div>
+        <div class="field">
+          <label class="field-label" for="local_copy_retention_days">
+            {% if is_de %}Zusätzliche Kopien aufbewahren (Tage){% else %}Keep extra copies (days){% endif %}
+            <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Ältere Kopien dieser Datenbanken löscht DB2WORM nach der nächsten Voll- oder DIFF-Sicherung aus dem Ordner. Was neuere Sicherungen noch brauchen, bleibt. Leer lassen, um nie etwas zu löschen.{% else %}DB2WORM removes older copies of these databases from the folder after the next full or DIFF backup. Anything that newer backups still need stays. Leave empty to never delete.{% endif %}">?</span>
+          </label>
+          <input id="local_copy_retention_days" type="number" name="local_copy_retention_days" min="0" max="36500" value="{{ editing.local_copy_retention_days }}" placeholder="{% if is_de %}nie löschen{% else %}never delete{% endif %}" />
         </div>
       </div>
     </div>
@@ -1557,6 +1569,11 @@
       return Number.isFinite(n) ? n : fb;
     };
     const rawGb = numOr(document.getElementById('estimated_db_size_gb'), 0);
+    // "All databases" has no checked boxes that count, so every listed one does.
+    const takesAll = document.getElementById('selection_mode')?.value === 'all_non_system';
+    const largestDbMib = Array.from(document.querySelectorAll('#job-db-checklist input[name="selected_db"]'))
+      .filter(function (cb) { return takesAll || cb.checked; })
+      .reduce(function (max, cb) { return Math.max(max, Math.ceil(Number(cb.dataset.sizeMib) || 0)); }, 0);
     try {
       const resp = await fetch('/api/worm/estimate', {
         method: 'POST',
@@ -1589,7 +1606,12 @@
           compression_level: numOr(document.getElementById('compression_level'), 1),
           lzlab_codec: document.getElementById('lzlab_codec')?.value || 'zstd',
           lzlab_zstd_level: numOr(document.getElementById('lzlab_zstd_level'), 2),
-          recovery_parity_k: numOr(document.getElementById('recovery_parity_k'), 0)
+          recovery_parity_k: numOr(document.getElementById('recovery_parity_k'), 0),
+          largest_db_mb: largestDbMib > 0 ? largestDbMib : null,
+          encrypt: !!document.querySelector('#job-editor-form input[name="encrypt"]')?.checked,
+          temp_staging_dir: document.querySelector('#job-editor-form input[name="temp_staging_dir"]')?.value || '',
+          local_backup_copy_dir: document.getElementById('local_backup_copy_dir')?.value || '',
+          local_copy_retention_days: numOr(document.getElementById('local_copy_retention_days'), 0) || null
         })
       });
       if (!resp.ok || seq !== JOB_WORM_EST_SEQ) return;
@@ -1605,9 +1627,21 @@
       }
       txt.textContent = d.summary || '';
       if (confirmWrap) confirmWrap.classList.toggle('hidden', !warn);
+      showServerSpace(d.server_space || []);
     } catch (_) {
       // Keep the server-rendered state intact if the live preview request fails.
     }
+  }
+
+  function showServerSpace(notes) {
+    const box = document.getElementById('job-server-space');
+    if (!box) return;
+    box.replaceChildren(...notes.map(function (note) {
+      const line = document.createElement('div');
+      line.className = 'alert ' + (note.is_warning ? 'alert-warn' : 'alert-ok');
+      line.textContent = note.text;
+      return line;
+    }));
   }
 
   (function wireJobWormListeners() {
@@ -1624,6 +1658,7 @@
 
   toggleJobDbSelection();
   syncCompressionFormatUi();
+  updateJobWormLockEstimate();
 
   // --- LIVE JOB MONITOR & SAFE CANCELLATION ---
   const JOB_LANG = "{{ lang }}";

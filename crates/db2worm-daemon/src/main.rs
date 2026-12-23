@@ -3270,6 +3270,52 @@ mod tests {
         assert_eq!(reloaded_job.jobs[0].compression.split_volume_mb, None);
         assert!(reloaded_job.jobs[0].options.ignore_offline_databases);
 
+        assert_eq!(reloaded_job.jobs[0].options.local_copy_retention_days, None);
+
+        // The extra copy may not go into the working folder, which is cleaned up.
+        let staging_dir = reloaded_job.data_dir.join("staging/copies");
+        for (folder, is_refused) in [(staging_dir, true), (dir.path().join("copies"), false)] {
+            let page = client
+                .post(format!("{base}/backup-jobs/save"))
+                .form(&[
+                    ("csrf_token", csrf.as_str()),
+                    ("name", "Copies"),
+                    ("connection_id", "local-sql-wawi"),
+                    ("selection_mode", "selected"),
+                    ("selected_databases_csv", "shop"),
+                    ("local_backup_copy_dir", folder.to_str().unwrap()),
+                    ("local_copy_retention_days", "14"),
+                    ("restore_tested_elsewhere", "true"),
+                ])
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap();
+            assert_eq!(
+                page.contains("inside the temporary working folder"),
+                is_refused
+            );
+        }
+        let with_copies = DaemonConfig::load(&dir.path().join("db2worm.toml")).unwrap();
+        let copies = with_copies
+            .jobs
+            .iter()
+            .find(|j| j.name == "Copies")
+            .unwrap();
+        assert_eq!(copies.options.local_copy_retention_days, Some(14));
+        assert!(copies.schedule.restore_tested_elsewhere);
+        reqwest::Client::new()
+            .post(format!("{base}/backup-jobs/delete"))
+            .form(&[
+                ("csrf_token", csrf.as_str()),
+                ("job_id", copies.id.as_str()),
+            ])
+            .send()
+            .await
+            .unwrap();
+
         // Missing job ID on POST /backup-jobs/run returns error; real job registers in JobCoordinator (#88)!
         let bad_run = client
             .post(format!("{base}/backup-jobs/run"))
@@ -7531,6 +7577,41 @@ mod tests {
         assert_eq!(job_est["ok"], serde_json::json!(true));
         assert_eq!(job_est["exceeds_warn_threshold"], serde_json::json!(true));
         assert_eq!(job_est["estimated_locked_gb"], serde_json::json!(1500));
+
+        // Space on this server: the working folder, the copy folder and its cloud service
+        let space_est: serde_json::Value = client
+            .post(format!("{base}/api/worm/estimate"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "source": "job",
+                "lang": "en",
+                "connection_id": "sql-2019",
+                "selection_mode": "selected",
+                "selected_databases": ["ERP"],
+                "estimated_db_size_gb": 1_000_000,
+                "archive_format": "seven_zip",
+                "encrypt": false,
+                "temp_staging_dir": "",
+                "local_backup_copy_dir": dir.path().join("OneDrive"),
+                "local_copy_retention_days": 14
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let notes = space_est["server_space"].as_array().unwrap();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        for (note, text) in notes.iter().zip([
+            "Not enough space on this server: a full backup needs 1500020 GB",
+            "The extra copy takes about",
+            "The copy folder belongs to OneDrive, but this job does not encrypt",
+        ]) {
+            assert!(note["text"].as_str().unwrap().contains(text), "{note}");
+            assert_eq!(note["is_warning"], serde_json::json!(true));
+        }
 
         let wiz_est: serde_json::Value = client
             .post(format!("{base}/api/worm/estimate"))

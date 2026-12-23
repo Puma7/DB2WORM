@@ -188,6 +188,21 @@ class HealthyBackupTests(PageChecks, LabTestCase):
         expect(page.get_by_text("Nachtsicherung").first).to_be_visible()
         self.assert_clean(page)
 
+    def test_job_form_shows_the_space_on_this_server(self):
+        page = self.open("/backup-jobs", "de")
+        page.locator("a[href*='edit=']").first.click()
+        notes = page.locator("#job-server-space .alert")
+        expect(notes.first).to_contain_text("Eine Vollsicherung braucht vorübergehend")
+        page.locator("#local_backup_copy_dir").fill("/srv/OneDrive/Backup")
+        page.locator("#local_copy_retention_days").fill("14")
+        expect(notes.filter(has_text="Die zusätzliche Kopie belegt für 14 Tage")).to_be_visible()
+        cloud = notes.filter(has_text="gehört zu OneDrive, aber dieser Job verschlüsselt nicht")
+        expect(cloud).to_have_count(0)
+        page.locator("details:has(#job_encrypt)").evaluate("d => { d.open = true; }")
+        page.locator("#job_encrypt").uncheck()
+        expect(cloud).to_be_visible()
+        self.assert_clean(page)
+
     def test_checkboxes_beside_inputs_sit_on_the_line_of_the_inputs(self):
         page = self.open("/backup-jobs", "de")
         page.locator("a[href*='edit=']").first.click()

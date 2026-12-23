@@ -250,6 +250,7 @@ impl LabSandbox {
         cfg.storage.smb_username = None;
         cfg.storage.local_path = Some(worm_dir.clone());
         cfg.storage.subdir = "DB2WORM".to_string();
+        cfg.server.min_free_disk_gb = 1;
         cfg.storage.quota_gb = 200;
         cfg.storage.retention_days = 35;
         cfg.storage.worm_lock_days = 30;
@@ -2359,8 +2360,9 @@ fn write_mssql_artifact_opts(
     let (sha256, actual_size) =
         sha256_file(&archive_path).map_err(|e| format!("hash archive: {e}"))?;
     let display_orig = match kind {
-        BackupKind::Full => 18 * GIB,
-        BackupKind::Diff => 2 * GIB,
+        // Small enough that the demo backups fit on the drive of a test machine.
+        BackupKind::Full => 4 * GIB,
+        BackupKind::Diff => GIB,
         BackupKind::Log => 128 * 1024 * 1024,
     };
     let manifest = BackupManifest {
@@ -2802,6 +2804,7 @@ fn write_pending_upload_stub(data_dir: &Path, db_name: &str) -> Result<(), Strin
         lzlab_threads: None,
         recovery_parity_k: None,
         manifest: None,
+        local_copy: None,
         server_free_bytes: 280 * GIB,
         created_at_utc: Utc::now(),
     };
@@ -2839,6 +2842,7 @@ fn seed_restore_test(
             checkdb_passed: passed,
             passed,
             summary,
+            source_id: None,
         })
         .map_err(|e| format!("record restore test: {e}"))?;
     Ok(())

@@ -23,10 +23,12 @@ use crate::jobs::{
     JobOptionsConfig, SqlServerCompressionMode,
 };
 use crate::pipeline::{
-    LiveRestoreVerifier, PendingReplayKindFilter, PipelineError, PipelineExecutionOptions,
-    check_network_gate, execute_automated_restore_test_with_timelines_and_progress,
-    execute_backup_pipeline_with_options, open_configured_storage_with_s3_override,
-    replay_pending_uploads_filtered, replay_pending_uploads_with_options,
+    LiveRestoreVerifier, OfflineStorage, PendingReplayKindFilter, PipelineError,
+    PipelineExecutionOptions, check_network_gate,
+    execute_automated_restore_test_with_timelines_and_progress,
+    execute_backup_pipeline_with_options, list_pending_uploads_for_source,
+    open_configured_storage_with_s3_override, replay_pending_uploads_filtered,
+    replay_pending_uploads_with_options,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -55,7 +57,7 @@ pub struct JobExecutionOptions {
     pub host_label: Option<String>,
     pub archive_password_env: String,
     pub staging_root_override: Option<PathBuf>,
-    pub local_backup_copy_dir: Option<PathBuf>,
+    pub local_copy: Option<crate::pipeline::LocalCopyTarget>,
     pub subfolder_per_database: bool,
     pub encrypt_connection: bool,
     pub mssql_checksum: bool,
@@ -105,7 +107,7 @@ impl Default for JobExecutionOptions {
             host_label: None,
             archive_password_env: "DB2WORM_7Z_PASSWORD".to_string(),
             staging_root_override: None,
-            local_backup_copy_dir: None,
+            local_copy: None,
             subfolder_per_database: true,
             encrypt_connection: true,
             mssql_checksum: true,
@@ -157,6 +159,7 @@ fn pipeline_error_code(err: &PipelineError) -> &'static str {
         PipelineError::Catalog(_) => "E_CATALOG",
         PipelineError::Restore(_) => "E_RESTORE",
         PipelineError::Core(_) => "E_CORE",
+        PipelineError::OnlyLocalCopy { source, .. } => pipeline_error_code(source),
         PipelineError::Cancelled => "CANCELLED",
         PipelineError::Io(_) => "E_IO",
     }
@@ -598,7 +601,24 @@ pub async fn execute_scheduled_action_with_job_options(
     // Ride out transient ISP/Tailscale outages within `storage.upload_outage_tolerance_secs`
     // while failing fast on permanent misconfiguration, expired keys, DERP-guard blocks, or missing Tailscale.
     let mut network_path_label: Option<String> = None;
-    match check_network_gate_with_outage_retry(cfg, job_opts.progress.as_ref(), op_id).await {
+    // With a second copy the backup still runs when the storage is unreachable. Transaction logs
+    // then do not wait for the full outage tolerance, because their schedule is tight.
+    let has_offline_fallback =
+        job_opts.local_copy.is_some() && action != ScheduledAction::RestoreTest;
+    let startup_policy = if has_offline_fallback && action == ScheduledAction::Log {
+        capped_outage_policy(cfg, OFFLINE_LOG_WAIT_SECS)
+    } else {
+        executor_outage_policy(cfg)
+    };
+    let mut is_storage_offline = false;
+    match check_network_gate_with_outage_retry(
+        cfg,
+        startup_policy,
+        job_opts.progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
         Ok(report) => {
             if let Some(ref mode) = report.target_link_mode {
                 let label = mode.summary_label();
@@ -664,23 +684,35 @@ pub async fn execute_scheduled_action_with_job_options(
                     msg.clone(),
                 ));
             }
-            return finalize_with_notify_opts(
-                cfg,
-                op_id,
-                action,
-                &action_scope,
-                succeeded_dbs,
-                vec![("network_gate".to_string(), msg)],
-                vec![ProblemKey::new(
-                    "network_gate",
+            if !has_offline_fallback {
+                return finalize_with_notify_opts(
+                    cfg,
+                    op_id,
+                    action,
                     &action_scope,
-                    "E_NETWORK_GATE",
-                )],
-                preflight_warnings,
-                job_opts.notify_on_failure,
-                false,
-            )
-            .await;
+                    succeeded_dbs,
+                    vec![("network_gate".to_string(), msg)],
+                    vec![ProblemKey::new(
+                        "network_gate",
+                        &action_scope,
+                        "E_NETWORK_GATE",
+                    )],
+                    preflight_warnings,
+                    job_opts.notify_on_failure,
+                    false,
+                )
+                .await;
+            }
+            failed_dbs.push((
+                "network_gate".to_string(),
+                format!("{msg}. {ONLY_LOCAL_COPY}"),
+            ));
+            problem_keys.push(ProblemKey::new(
+                "network_gate",
+                &action_scope,
+                "E_NETWORK_GATE",
+            ));
+            is_storage_offline = true;
         }
     }
 
@@ -809,66 +841,70 @@ pub async fn execute_scheduled_action_with_job_options(
         None
     };
 
-    let backend = match open_configured_storage_with_outage_retry(
-        cfg,
-        smb_pw.as_ref(),
-        None,
-        job_opts.progress.as_ref(),
-        op_id,
-    )
-    .await
-    {
-        Ok(b) => b,
-        Err(PipelineError::Cancelled) => {
-            preflight_warnings.push("Cancelled by operator".to_string());
-            return ActionRunSummary {
-                operation_id: op_id,
-                action,
-                succeeded_dbs,
-                failed_dbs,
-                preflight_warnings,
-                alert_decision: "cancelled".to_string(),
-                dead_man_pinged: false,
-            };
-        }
-        Err(err) => {
-            let msg = format!("Storage connection failed: {err}");
-            if let Ok(cat) = catalog.lock() {
-                let _ = cat.record_audit_event(&AuditEvent::failure(
-                    op_id,
-                    "executor.storage",
-                    "E_STORAGE",
-                    msg.clone(),
-                ));
+    let mut backend: Box<dyn StorageBackend> = if is_storage_offline {
+        Box::new(OfflineStorage::new(UNREACHABLE_AT_START))
+    } else {
+        match open_configured_storage_with_outage_retry(
+            cfg,
+            startup_policy,
+            smb_pw.as_ref(),
+            None,
+            job_opts.progress.as_ref(),
+            op_id,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(PipelineError::Cancelled) => {
+                preflight_warnings.push("Cancelled by operator".to_string());
+                return ActionRunSummary {
+                    operation_id: op_id,
+                    action,
+                    succeeded_dbs,
+                    failed_dbs,
+                    preflight_warnings,
+                    alert_decision: "cancelled".to_string(),
+                    dead_man_pinged: false,
+                };
             }
-            return finalize_with_notify_opts(
-                cfg,
-                op_id,
-                action,
-                &action_scope,
-                succeeded_dbs,
-                vec![("storage".to_string(), msg)],
-                vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
-                preflight_warnings,
-                job_opts.notify_on_failure,
-                false,
-            )
-            .await;
+            Err(err) => {
+                let msg = format!("Storage connection failed: {err}");
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "executor.storage",
+                        "E_STORAGE",
+                        msg.clone(),
+                    ));
+                }
+                if !has_offline_fallback {
+                    return finalize_with_notify_opts(
+                        cfg,
+                        op_id,
+                        action,
+                        &action_scope,
+                        succeeded_dbs,
+                        vec![("storage".to_string(), msg)],
+                        vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
+                        preflight_warnings,
+                        job_opts.notify_on_failure,
+                        false,
+                    )
+                    .await;
+                }
+                failed_dbs.push(("storage".to_string(), format!("{msg}. {ONLY_LOCAL_COPY}")));
+                problem_keys.push(ProblemKey::new("storage", &action_scope, "E_STORAGE"));
+                is_storage_offline = true;
+                Box::new(OfflineStorage::new(UNREACHABLE_AT_START))
+            }
         }
     };
 
-    let staging_multiplier = match job_opts.archive_format {
-        ArchiveFormat::None => 100,
-        ArchiveFormat::LzLab => 170,
-        ArchiveFormat::SevenZip | ArchiveFormat::Zip if job_opts.compression_level == 0 => 200,
-        ArchiveFormat::SevenZip | ArchiveFormat::Zip => 150,
-    } + if job_opts.recovery_parity_k.is_some()
-        && job_opts.archive_format != ArchiveFormat::LzLab
-    {
-        15
-    } else {
-        0
-    };
+    let staging_multiplier = crate::disk_need::staging_multiplier_percent(
+        job_opts.archive_format,
+        job_opts.compression_level,
+        job_opts.recovery_parity_k.is_some(),
+    );
     let disk_guard =
         DiskGuardConfig::with_min_free_gb(cfg.server.min_free_disk_gb, staging_multiplier);
     let mut msdb_cleaned_instances: std::collections::HashSet<(
@@ -969,6 +1005,7 @@ pub async fn execute_scheduled_action_with_job_options(
         None
     };
 
+    let mut missed_copies = Vec::new();
     for (db_idx, db) in applicable_dbs.iter().enumerate() {
         if job_opts
             .progress
@@ -1119,7 +1156,9 @@ pub async fn execute_scheduled_action_with_job_options(
                 // pending regular FULL hits `CircuitBreakerTripped`, record an alert/audit error for
                 // the pending FULL while STILL proceeding with the scheduled LOG backup so SQL Server's
                 // `.ldf` transaction log can truncate and never fills the production disk!
-                if kind == BackupKind::Log {
+                if is_storage_offline {
+                    // Pending backups stay queued until the storage is back.
+                } else if kind == BackupKind::Log {
                     if let Err(err) = replay_pending_uploads_filtered(
                         cfg,
                         archiver.as_ref(),
@@ -1133,33 +1172,42 @@ pub async fn execute_scheduled_action_with_job_options(
                         job_opts.progress.as_ref(),
                         job_opts.override_stuck_part_breaker,
                         PendingReplayKindFilter::LogOnly,
+                        &mut missed_copies,
                     )
                     .await
                     {
                         let code = pipeline_error_code(&err);
                         error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending LOG upload segment");
-                        failed_dbs.push((
-                            db.name.clone(),
-                            describe_pending_replay_failure(&cfg.data_dir, &err),
-                        ));
-                        problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
-                        continue;
+                        if has_offline_fallback && err.is_storage_failure() {
+                            backend.close().await.ok();
+                            backend = Box::new(OfflineStorage::new(err.to_string()));
+                            is_storage_offline = true;
+                        } else {
+                            failed_dbs.push((
+                                db.name.clone(),
+                                describe_pending_replay_failure(&cfg.data_dir, &err),
+                            ));
+                            problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
+                            continue;
+                        }
                     }
-                    if let Err(err) = replay_pending_uploads_filtered(
-                        cfg,
-                        archiver.as_ref(),
-                        backend.as_ref(),
-                        catalog,
-                        Some(&db.name),
-                        Some(source_id.as_str()),
-                        archive_pw.as_ref(),
-                        observed_worm,
-                        Some(&disk_guard),
-                        job_opts.progress.as_ref(),
-                        job_opts.override_stuck_part_breaker,
-                        PendingReplayKindFilter::NonLogOnly,
-                    )
-                    .await
+                    if !is_storage_offline
+                        && let Err(err) = replay_pending_uploads_filtered(
+                            cfg,
+                            archiver.as_ref(),
+                            backend.as_ref(),
+                            catalog,
+                            Some(&db.name),
+                            Some(source_id.as_str()),
+                            archive_pw.as_ref(),
+                            observed_worm,
+                            Some(&disk_guard),
+                            job_opts.progress.as_ref(),
+                            job_opts.override_stuck_part_breaker,
+                            PendingReplayKindFilter::NonLogOnly,
+                            &mut missed_copies,
+                        )
+                        .await
                     {
                         let code = pipeline_error_code(&err);
                         if matches!(
@@ -1189,6 +1237,11 @@ pub async fn execute_scheduled_action_with_job_options(
                                 "pending_full_replay",
                                 code,
                             ));
+                        } else if has_offline_fallback && err.is_storage_failure() {
+                            warn!(operation_id = %op_id, db = %db.name, error = %err, "Storage failed during the replay; this run writes only the second copy");
+                            backend.close().await.ok();
+                            backend = Box::new(OfflineStorage::new(err.to_string()));
+                            is_storage_offline = true;
                         } else {
                             error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending non-LOG upload segment");
                             failed_dbs.push((
@@ -1211,13 +1264,19 @@ pub async fn execute_scheduled_action_with_job_options(
                     Some(&disk_guard),
                     job_opts.progress.as_ref(),
                     job_opts.override_stuck_part_breaker,
+                    &mut missed_copies,
                 )
                 .await
                 {
                     let code = pipeline_error_code(&err);
                     error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending upload segment");
                     let detail = describe_pending_replay_failure(&cfg.data_dir, &err);
-                    if kind == BackupKind::Full && !pending_failure_affects_new_uploads(&err) {
+                    if has_offline_fallback && err.is_storage_failure() {
+                        backend.close().await.ok();
+                        backend = Box::new(OfflineStorage::new(err.to_string()));
+                        is_storage_offline = true;
+                    } else if kind == BackupKind::Full && !pending_failure_affects_new_uploads(&err)
+                    {
                         // A new FULL does not depend on the broken segment and is what restarts
                         // the chain, so it still runs. The broken segment keeps its own alert.
                         failed_dbs.push((
@@ -1231,6 +1290,13 @@ pub async fn execute_scheduled_action_with_job_options(
                         continue;
                     }
                 }
+
+                // One regular FULL waiting for its upload is enough: further ones during the same
+                // outage would fill the working folder and move the differential base each time.
+                let copy_only = copy_only
+                    || (is_storage_offline
+                        && kind == BackupKind::Full
+                        && has_pending_full(&cfg.data_dir, &db.name, db.engine, &source_id));
 
                 if matches!(kind, BackupKind::Diff | BackupKind::Log)
                     && let Some(detail) =
@@ -1301,7 +1367,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         .clone()
                         .or_else(|| Some(db.host.clone())),
                     subfolder_per_database: job_opts.subfolder_per_database,
-                    local_backup_copy_dir: job_opts.local_backup_copy_dir.clone(),
+                    local_copy: job_opts.local_copy.clone(),
                     preflight_already_verified: true,
                     progress: job_opts.progress.clone(),
                     lzlab_profile: job_opts.lzlab_profile,
@@ -1362,6 +1428,17 @@ pub async fn execute_scheduled_action_with_job_options(
                                 &db.name,
                                 "after_backup_sql",
                                 "E_AFTER_BACKUP_SQL",
+                            ));
+                        }
+                        if let Some(detail) = outcome.local_copy_error {
+                            failed_dbs.push((
+                                format!("{}:local_copy", db.name),
+                                format!("Backup is stored and usable, but the second copy failed: {detail}. {COPY_GAP}"),
+                            ));
+                            problem_keys.push(ProblemKey::new(
+                                &db.name,
+                                "local_copy",
+                                "E_LOCAL_COPY",
                             ));
                         }
                         if db.engine == DatabaseEngine::MsSql
@@ -1447,6 +1524,18 @@ pub async fn execute_scheduled_action_with_job_options(
     if let Some(ref p) = job_opts.progress {
         p.set_protected_phase(None);
         p.set_current_db(None, succeeded_dbs.len(), total_dbs);
+    }
+    // Reported even if the new backups got their copies: those would hide the gap.
+    for (name, detail) in missed_copies {
+        let scope = format!("{name}:local_copy");
+        if failed_dbs.iter().any(|(who, _)| *who == scope) {
+            continue;
+        }
+        failed_dbs.push((
+            scope,
+            format!("A backup that waited for its upload is stored now, but its second copy failed: {detail}. {COPY_GAP}"),
+        ));
+        problem_keys.push(ProblemKey::new(&name, "local_copy", "E_LOCAL_COPY"));
     }
     if cancelled_by_operator {
         preflight_warnings.push("Cancelled by operator".to_string());
@@ -2217,7 +2306,7 @@ pub async fn execute_named_backup_job_with_override(
         host_label: Some(conn.host.clone()),
         archive_password_env: job.compression.password_env.clone(),
         staging_root_override: job.options.temp_staging_dir.clone(),
-        local_backup_copy_dir: job.options.local_backup_copy_dir.clone(),
+        local_copy: job.options.local_copy_target(),
         subfolder_per_database: job.options.subfolder_per_database,
         encrypt_connection: conn.encrypt_connection,
         mssql_checksum: job.options.checksum,
@@ -3390,7 +3479,12 @@ pub async fn execute_standby_mirror_task_with_progress(
     let gate = crate::standby::unless_failover_waits(
         &cfg.data_dir,
         crate::standby::OUTAGE_GRACE,
-        check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id),
+        check_network_gate_with_outage_retry(
+            cfg,
+            executor_outage_policy(cfg),
+            progress.as_ref(),
+            op_id,
+        ),
     )
     .await
     .unwrap_or(Err(PipelineError::Cancelled));
@@ -3442,6 +3536,7 @@ pub async fn execute_standby_mirror_task_with_progress(
         crate::standby::OUTAGE_GRACE,
         open_configured_storage_with_outage_retry(
             cfg,
+            executor_outage_policy(cfg),
             smb_pw.as_ref(),
             None,
             progress.as_ref(),
@@ -3763,7 +3858,14 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         guards = async { (crate::lanes::RETENTION_GATE.read().await, target_lock.lock_owned().await) } => guards,
     };
 
-    match check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id).await {
+    match check_network_gate_with_outage_retry(
+        cfg,
+        executor_outage_policy(cfg),
+        progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
         Ok(_) => {}
         Err(PipelineError::Cancelled) => return make_cancelled(),
         Err(err) => {
@@ -3810,6 +3912,7 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
 
     let backend = match open_configured_storage_with_outage_retry(
         cfg,
+        executor_outage_policy(cfg),
         smb_pw.as_ref(),
         s3_keys_override,
         progress.as_ref(),
@@ -3869,13 +3972,29 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
     outcome
 }
 
+/// How long a LOG backup with a second copy waits for an unreachable storage.
+const OFFLINE_LOG_WAIT_SECS: u64 = 60;
+
+/// Cause in the alert of each database; the alert of the storage itself has the details.
+const UNREACHABLE_AT_START: &str = "the storage was unreachable when the run started";
+
+/// Added to the alert about a missing second copy.
+const COPY_GAP: &str = "The copy folder alone is incomplete until the next FULL backup. Next step: check the copy folder in the job settings and its drive";
+/// Added to the alert when the storage is unreachable and the job has a copy folder.
+const ONLY_LOCAL_COPY: &str = "The backup still runs, but only into the copy folder of this server. Next step: make the storage reachable again; backups that wait for their upload follow automatically";
+
 fn executor_outage_policy(cfg: &DaemonConfig) -> OutageRetryPolicy {
-    if cfg.storage.upload_outage_tolerance_secs == 0 {
+    capped_outage_policy(cfg, u64::MAX)
+}
+
+fn capped_outage_policy(cfg: &DaemonConfig, max_secs: u64) -> OutageRetryPolicy {
+    let tolerance_secs = cfg.storage.upload_outage_tolerance_secs.min(max_secs);
+    if tolerance_secs == 0 {
         return OutageRetryPolicy::disabled();
     }
     #[cfg(not(test))]
     {
-        OutageRetryPolicy::from_tolerance_secs(cfg.storage.upload_outage_tolerance_secs)
+        OutageRetryPolicy::from_tolerance_secs(tolerance_secs)
     }
     #[cfg(test)]
     {
@@ -4011,6 +4130,18 @@ fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
             | PipelineError::InsufficientStagingDisk { .. }
             | PipelineError::Cancelled
     )
+}
+
+/// Whether a regular FULL of exactly this database, not of a namesake, waits for its upload.
+fn has_pending_full(
+    data_dir: &std::path::Path,
+    database_name: &str,
+    engine: DatabaseEngine,
+    source_id: &str,
+) -> bool {
+    list_pending_uploads_for_source(data_dir, Some(database_name), Some(source_id))
+        .iter()
+        .any(|rec| rec.engine == engine && rec.backup_kind == BackupKind::Full)
 }
 
 pub(crate) async fn wait_for_operator_cancel(progress: Option<&crate::JobProgressHandle>) {
@@ -4179,11 +4310,12 @@ where
 
 async fn check_network_gate_with_outage_retry(
     cfg: &DaemonConfig,
+    policy: OutageRetryPolicy,
     progress: Option<&crate::JobProgressHandle>,
     op_id: OperationId,
 ) -> Result<PreflightReport, PipelineError> {
     retry_startup_with_outage_budget(
-        executor_outage_policy(cfg),
+        policy,
         progress,
         "network_gate",
         op_id,
@@ -4195,13 +4327,14 @@ async fn check_network_gate_with_outage_retry(
 
 async fn open_configured_storage_with_outage_retry(
     cfg: &DaemonConfig,
+    policy: OutageRetryPolicy,
     smb_pw: Option<&SecretString>,
     s3_keys_override: Option<(&SecretString, &SecretString)>,
     progress: Option<&crate::JobProgressHandle>,
     op_id: OperationId,
 ) -> Result<Box<dyn StorageBackend>, PipelineError> {
     retry_startup_with_outage_budget(
-        executor_outage_policy(cfg),
+        policy,
         progress,
         "storage_connect",
         op_id,
@@ -4237,6 +4370,127 @@ mod tests {
             }),
             ..Default::default()
         }
+    }
+
+    /// The storage folder is blocked by a file and the database is unreachable, so the run shows
+    /// how far a job gets without its storage.
+    #[allow(clippy::expect_used)]
+    async fn run_without_storage(
+        action: super::ScheduledAction,
+        has_copy_folder: bool,
+    ) -> Vec<String> {
+        use super::{DaemonConfig, JobExecutionOptions, Mutex};
+        use crate::config::OperatingMode;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let blocked = dir.path().join("nas");
+        std::fs::write(&blocked, b"file").expect("blocking file");
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            mode: OperatingMode::Production,
+            network_profile: db2worm_core::NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..DaemonConfig::default()
+        };
+        std::fs::create_dir_all(&cfg.data_dir).expect("data dir");
+        cfg.server.min_free_disk_gb = 0;
+        cfg.storage.local_path = Some(blocked.join("sub"));
+        cfg.databases = vec![crate::config::DatabaseTargetConfig {
+            name: "shop".to_string(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1),
+            instance_name: None,
+            username: Some("backup".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
+            sql_compress: false,
+            enabled: true,
+        }];
+        let catalog = Mutex::new(db2worm_catalog::CatalogStore::open_in_memory().expect("catalog"));
+        let options = JobExecutionOptions {
+            archive_format: crate::jobs::ArchiveFormat::None,
+            local_copy: has_copy_folder.then(|| crate::pipeline::LocalCopyTarget {
+                root: dir.path().join("copies"),
+                subfolder_per_database: true,
+                retention_days: None,
+            }),
+            ..JobExecutionOptions::default()
+        };
+        let summary = super::execute_scheduled_action_with_job_options(
+            &cfg, &catalog, action, true, &options,
+        )
+        .await;
+        assert!(summary.succeeded_dbs.is_empty());
+        let storage = &summary.failed_dbs[0].1;
+        assert_eq!(
+            storage.contains("copy folder"),
+            has_copy_folder && action != super::ScheduledAction::RestoreTest,
+            "{storage}"
+        );
+        summary.failed_dbs.into_iter().map(|(who, _)| who).collect()
+    }
+
+    #[tokio::test]
+    async fn jobs_with_a_copy_folder_go_on_without_their_storage() {
+        use super::ScheduledAction::{FullRegular, Log, RestoreTest};
+        assert_eq!(run_without_storage(FullRegular, false).await, ["storage"]);
+        assert_eq!(run_without_storage(RestoreTest, true).await, ["storage"]);
+        for action in [FullRegular, Log] {
+            assert_eq!(run_without_storage(action, true).await, ["storage", "shop"]);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_waiting_full_of_a_namesake_does_not_count() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pending = dir.path().join("pending_uploads");
+        std::fs::create_dir_all(&pending).expect("journal dir");
+        let record = serde_json::json!({
+            "backup_id": db2worm_core::BackupId::new(),
+            "database_name": "shop",
+            "engine": db2worm_core::DatabaseEngine::MsSql,
+            "backup_kind": db2worm_core::BackupKind::Full,
+            "is_copy_only": false,
+            "staging_dir": "s",
+            "local_native_path": "s/shop.bak",
+            "original_file_name": "shop.bak",
+            "original_size_bytes": 1,
+            "mssql_lsn": null,
+            "source_id": "server-a",
+            "server_free_bytes": 1,
+            "created_at_utc": chrono::Utc::now(),
+        });
+        std::fs::write(pending.join("a.json"), record.to_string()).expect("journal");
+        let has = |engine, source| super::has_pending_full(dir.path(), "shop", engine, source);
+        assert!(has(db2worm_core::DatabaseEngine::MsSql, "server-a"));
+        assert!(!has(db2worm_core::DatabaseEngine::MsSql, "server-b"));
+        assert!(!has(db2worm_core::DatabaseEngine::PostgreSql, "server-a"));
+    }
+
+    #[test]
+    fn storage_failures_and_local_copies_keep_their_cause() {
+        use super::{PipelineError, StorageError};
+        let storage = || PipelineError::Storage(StorageError::Smb("gone".to_string()));
+        assert!(storage().is_storage_failure());
+        let breaker = PipelineError::Storage(StorageError::CircuitBreakerTripped {
+            dir: "d".to_string(),
+            stuck_count: 3,
+            stuck_bytes: 1,
+            max_allowed: 2,
+        });
+        assert!(!breaker.is_storage_failure());
+        let only_copy = PipelineError::OnlyLocalCopy {
+            path: "copy.7z".into(),
+            source: Box::new(storage()),
+        };
+        assert_eq!(super::pipeline_error_code(&only_copy), "E_STORAGE_IO");
     }
 
     #[test]

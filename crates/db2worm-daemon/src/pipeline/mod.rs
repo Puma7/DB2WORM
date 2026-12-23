@@ -106,11 +106,27 @@ pub enum PipelineError {
     #[error("Core error: {0}")]
     Core(#[from] db2worm_core::CoreError),
 
+    #[error(
+        "Upload failed, the backup exists only as a second copy at '{}': {source}", path.display()
+    )]
+    OnlyLocalCopy {
+        path: PathBuf,
+        source: Box<PipelineError>,
+    },
+
     #[error("Backup operation cancelled by operator")]
     Cancelled,
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl PipelineError {
+    /// The storage itself failed. The circuit breaker is excluded: it waits for a decision of the
+    /// operator and has its own handling.
+    pub(crate) fn is_storage_failure(&self) -> bool {
+        matches!(self, Self::Storage(cause) if !matches!(cause, StorageError::CircuitBreakerTripped { .. }))
+    }
 }
 
 /// Marker filename written inside each per-operation staging directory so startup orphan cleanup
@@ -670,11 +686,14 @@ pub struct BackupJobOutcome {
     pub retention_aborted_no_fresh_full: bool,
     /// Error of the after-backup SQL. The backup itself is stored and cataloged at that point.
     pub after_backup_sql_error: Option<String>,
+    /// Why the second copy is missing. The upload succeeded in that case.
+    pub local_copy_error: Option<String>,
 }
 
 mod backup;
 mod benchmark;
 mod leftovers;
+mod local_copy;
 mod replay;
 mod restore_test;
 mod storage;
@@ -698,6 +717,9 @@ pub use self::benchmark::{
     run_storage_ab_upload_benchmark_with_options, upload_target_key, upload_worm_test_file,
     upload_worm_test_file_to_backend,
 };
+pub(crate) use self::local_copy::OfflineStorage;
+use self::local_copy::write_local_copy;
+pub use self::local_copy::{LocalCopyTarget, cloud_sync_service, local_copy_folder_conflict};
 pub use self::replay::{
     PendingReplayKindFilter, PendingUploadRecord, list_pending_uploads,
     list_pending_uploads_checked, list_pending_uploads_for_source, replay_pending_uploads,

@@ -4,7 +4,9 @@
 //! recent backup, no incident is open and the last checks passed.
 
 use chrono::{DateTime, Duration, Utc};
-use db2worm_catalog::{ChainBreak, DatabaseSummary, RestoreTestRecord};
+use db2worm_catalog::{
+    CatalogStore, ChainBreak, DatabaseSummary, PassedRestoreTest, RestoreTestRecord,
+};
 use db2worm_core::{
     DatabaseEngine, Locale, NetworkProfile, WormProtectionLevel, is_system_database,
 };
@@ -13,6 +15,7 @@ use db2worm_storage::NasVendorProfile;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DaemonConfig, DatabaseTargetConfig, OperatingMode};
+use crate::disk_need::StagingNeed;
 use crate::executor::WormProbeState;
 use crate::jobs::{DatabaseSelectionMode, ServerRole};
 use crate::local_time::DisplayClock;
@@ -26,6 +29,10 @@ use crate::status::{WatcherStatusSnapshot, compute_next_runs};
 /// A planned backup counts as missed when nothing arrived this long after its start time.
 const FULL_GRACE_HOURS: i64 = 3;
 const LOG_GRACE_MINUTES: i64 = 60;
+/// A new server gets this long before the missing restore test is mentioned.
+const FIRST_RESTORE_TEST_DAYS: i64 = 7;
+/// A restore test older than this says little about the backups of today.
+const RESTORE_TEST_MAX_AGE_DAYS: i64 = 35;
 /// The NAS watcher runs at least once a day in every documented setup.
 const WATCHER_SILENT_DAYS: i64 = 3;
 
@@ -66,6 +73,9 @@ pub struct HealthFacts<'a> {
     pub standby: &'a StandbyStateStore,
     pub known_databases: &'a crate::coverage::KnownDatabases,
     pub last_restore_test: Option<&'a RestoreTestRecord>,
+    pub restore_tests: &'a RestoreTestHistory,
+    /// Jobs whose next full backup does not fit on the drive.
+    pub staging_shortages: &'a [StagingNeed],
     pub watcher: Option<&'a WatcherStatusSnapshot>,
     pub pending_uploads: usize,
     /// Free and required gigabytes when the local drive is too full.
@@ -76,6 +86,24 @@ pub struct HealthFacts<'a> {
     pub worm_check: WormCheck,
     /// `None` when the caller cannot see running jobs.
     pub job_running: Option<bool>,
+}
+
+/// What the catalog knows about full restore tests.
+#[derive(Debug, Clone, Default)]
+pub struct RestoreTestHistory {
+    /// The latest passed test of every database.
+    pub latest_passed: Vec<PassedRestoreTest>,
+    pub first_backup: Option<DateTime<Utc>>,
+}
+
+impl RestoreTestHistory {
+    #[must_use]
+    pub fn load(catalog: &CatalogStore) -> Self {
+        Self {
+            latest_passed: catalog.latest_passed_restore_tests().unwrap_or_default(),
+            first_backup: catalog.first_known_backup_utc().unwrap_or_default(),
+        }
+    }
 }
 
 /// Whether backups take the slow detour over a Tailscale relay, as far as known.
@@ -347,6 +375,7 @@ struct Covered<'a> {
     next_full: Box<dyn Fn(DateTime<Utc>) -> Option<DateTime<Utc>> + 'a>,
     next_log: Box<dyn Fn(DateTime<Utc>) -> Option<DateTime<Utc>> + 'a>,
     log_interval_minutes: u32,
+    is_tested_elsewhere: bool,
 }
 
 /// Checks every database for missing or late backups and returns how far all of them reach.
@@ -370,6 +399,7 @@ fn judge_databases(
     note_unsaved(&unsaved, found);
     note_uncovered(cfg, facts, &covered, &unsaved, found);
     note_broken_chains(&covered, found);
+    note_untested(cfg, facts, &covered, now_utc, found);
     for db in covered {
         let Some(last_full) = db.summary.and_then(|s| s.latest_full_utc) else {
             without_backup.push(db.name);
@@ -606,6 +636,92 @@ fn note_uncovered(
     );
 }
 
+/// Whether the test restored this database and not one of the same name on another server.
+fn is_test_of(test: &PassedRestoreTest, db: &DatabaseSummary) -> bool {
+    let key = |source: &str| db2worm_core::source_id_key(db.engine, source);
+    db2worm_core::db_names_match(db.engine, &test.database_name, &db.database_name)
+        && match (&test.source_id, &db.source_id) {
+            (Some(tested), Some(wanted)) => key(tested) == key(wanted),
+            // Old tests and old backups do not name their server.
+            _ => true,
+        }
+}
+
+/// Points out databases whose backups were never restored as a test, or not for a long time.
+fn note_untested(
+    cfg: &DaemonConfig,
+    facts: &HealthFacts<'_>,
+    covered: &[Covered<'_>],
+    now_utc: DateTime<Utc>,
+    found: &mut Findings,
+) {
+    let is_new = facts
+        .restore_tests
+        .first_backup
+        .is_none_or(|t| t + Duration::days(FIRST_RESTORE_TEST_DAYS) > now_utc);
+    // A failed test is reported on its own, and a standby server restores every backup anyway.
+    let has_failed = facts
+        .last_restore_test
+        .is_some_and(|t| !t.passed && !t.is_archive_only());
+    if is_new || has_failed || cfg.restore_tasks.iter().any(|t| t.enabled) {
+        return;
+    }
+    let mut never = Vec::new();
+    let mut long_ago = Vec::new();
+    // The restore test only checks the archive of `master`, so system databases are left out.
+    for db in covered
+        .iter()
+        .filter(|db| !db.is_tested_elsewhere && !db.is_system)
+    {
+        // DB2WORM cannot replay physical PostgreSQL backups in a test.
+        let Some(summary) = db
+            .summary
+            .filter(|s| s.latest_full_utc.is_some() && !s.pg_physical_pitr)
+        else {
+            continue;
+        };
+        let last_test = facts
+            .restore_tests
+            .latest_passed
+            .iter()
+            .filter(|t| is_test_of(t, summary))
+            .map(|t| t.tested_at_utc)
+            .max();
+        match last_test {
+            None => never.push(db.name.clone()),
+            Some(t) if t + Duration::days(RESTORE_TEST_MAX_AGE_DAYS) < now_utc => {
+                long_ago.push(db.name.clone());
+            }
+            Some(_) => {}
+        }
+    }
+    let action = ("Restore-Test einrichten", "Set up a restore test");
+    if !never.is_empty() {
+        let (de, en) = name_list(&never);
+        found.add(
+            HealthLevel::Hint,
+            (
+                format!("Noch nie zur Probe wiederhergestellt: {de}. Erst ein Restore-Test zeigt, dass die Sicherungen im Ernstfall funktionieren."),
+                format!("Never restored as a test: {en}. Only a restore test shows that the backups work in an emergency."),
+            ),
+            action,
+            "/backup-jobs",
+        );
+    }
+    if !long_ago.is_empty() {
+        let (de, en) = name_list(&long_ago);
+        found.add(
+            HealthLevel::Hint,
+            (
+                format!("Der letzte bestandene Restore-Test von {de} ist mehr als {RESTORE_TEST_MAX_AGE_DAYS} Tage her."),
+                format!("The last passed restore test of {en} is more than {RESTORE_TEST_MAX_AGE_DAYS} days old."),
+            ),
+            action,
+            "/backup-jobs",
+        );
+    }
+}
+
 #[derive(Default)]
 struct LateGroup {
     names: Vec<String>,
@@ -699,6 +815,7 @@ fn covered_databases<'a>(
                     next_job_run(sched, mode, ScheduledAction::Log, schedule_clock, after)
                 }),
                 log_interval_minutes: sched.log_interval_minutes,
+                is_tested_elsewhere: sched.restore_tested_elsewhere,
             });
         };
         match job.selection_mode {
@@ -766,6 +883,7 @@ fn covered_databases<'a>(
                     next_run(sched, mode, ScheduledAction::Log, schedule_clock, after)
                 }),
                 log_interval_minutes: sched.log_interval_minutes,
+                is_tested_elsewhere: false,
             });
         }
     }
@@ -989,6 +1107,22 @@ fn judge_storage(
             "/settings#section-server",
         );
     }
+    // A running backup occupies the very space that this compares.
+    if facts.job_running == Some(false) {
+        for need in facts.staging_shortages {
+            let (name, dir) = (&need.database, need.dir.display());
+            let (required, free) = (need.required_gb(), need.available_gb());
+            found.add(
+                HealthLevel::Problem,
+                (
+                    format!("Für die nächste Vollsicherung von „{name}“ reicht der Platz nicht: nötig sind {required} GB, frei sind {free} GB in {dir}."),
+                    format!("The next full backup of '{name}' does not fit: it needs {required} GB, {free} GB are free in {dir}."),
+                ),
+                ("Job ansehen", "Show the job"),
+                "/backup-jobs",
+            );
+        }
+    }
     if facts.pending_uploads > 0 {
         let n = facts.pending_uploads;
         found.add(
@@ -1148,6 +1282,8 @@ mod tests {
         known: crate::coverage::KnownDatabases,
         test: Option<RestoreTestRecord>,
         watcher: Option<WatcherStatusSnapshot>,
+        history: RestoreTestHistory,
+        shortages: Vec<StagingNeed>,
     }
 
     impl Fixture {
@@ -1168,6 +1304,8 @@ mod tests {
                 standby: &self.standby,
                 known_databases: &self.known,
                 last_restore_test: self.test.as_ref(),
+                restore_tests: &self.history,
+                staging_shortages: &self.shortages,
                 watcher: self.watcher.as_ref(),
                 pending_uploads: 0,
                 low_disk_gb: None,
@@ -1201,6 +1339,79 @@ mod tests {
         assert!(verdict.findings.is_empty());
         let en = judge_health(&config(&["shop", "erp"]), &fx.facts(), noon(), Locale::En);
         assert_eq!(en.headline, "Everything is backed up until 11:45 today");
+    }
+
+    #[test]
+    fn missing_and_old_restore_tests_are_a_hint() {
+        let cfg = config(&["shop", "erp"]);
+        let mut fx = Fixture::healthy(&["shop", "erp"]);
+        fx.history.first_backup = Some(at(8, 1, 0));
+        assert!(fx.judge(&cfg).findings.is_empty(), "too new to complain");
+        let mut system = Fixture::healthy(&["master"]);
+        system.history.first_backup = Some(at(1, 1, 0));
+        let of_system = system.judge(&config(&["master"]));
+        assert!(of_system.findings.iter().all(|f| !f.text.contains("Probe")));
+
+        fx.history.first_backup = Some(at(1, 1, 0));
+        let test = |name: &str, tested_at_utc| PassedRestoreTest {
+            database_name: name.to_string(),
+            source_id: None,
+            tested_at_utc,
+        };
+        fx.history.latest_passed = vec![test("SHOP", noon() - Duration::days(36))];
+        let verdict = fx.judge(&cfg);
+        assert_eq!(verdict.level, HealthLevel::Hint);
+        let texts: Vec<&str> = verdict.findings.iter().map(|f| f.text.as_str()).collect();
+        assert!(texts[0].starts_with("Noch nie zur Probe wiederhergestellt: „erp“."));
+        assert!(texts[1].contains("von „shop“ ist mehr als 35 Tage her"));
+
+        fx.history
+            .latest_passed
+            .extend([test("shop", noon()), test("erp", noon())]);
+        assert!(fx.judge(&cfg).findings.is_empty());
+
+        let mut shop = fx.summaries[0].clone();
+        shop.source_id = Some("mssql:sql01:1433:-:shop".to_string());
+        let mut of_server = |source: &str| {
+            fx.history.latest_passed[1].source_id = Some(source.to_string());
+            is_test_of(&fx.history.latest_passed[1], &shop)
+        };
+        assert!(of_server("mssql:SQL01:1433:-:shop"));
+        assert!(!of_server("mssql:other:1433:-:shop"));
+
+        fx.history.latest_passed.clear();
+        let mut elsewhere = cfg.clone();
+        elsewhere.jobs[0].schedule.restore_tested_elsewhere = true;
+        assert!(fx.judge(&elsewhere).findings.is_empty());
+        for s in &mut fx.summaries {
+            s.pg_physical_pitr = true;
+        }
+        assert!(fx.judge(&cfg).findings.is_empty());
+    }
+
+    #[test]
+    fn a_full_backup_that_will_not_fit_is_a_problem_while_no_job_runs() {
+        const GIB: u64 = db2worm_core::GIB;
+        let mut fx = Fixture::healthy(&["shop"]);
+        fx.shortages.push(StagingNeed {
+            database: "shop".to_string(),
+            dir: "/data/staging".into(),
+            required_bytes: 258 * GIB,
+            available_bytes: 100 * GIB,
+        });
+        let verdict = fx.judge(&config(&["shop"]));
+        assert_eq!(verdict.level, HealthLevel::Problem);
+        assert!(
+            verdict.findings[0]
+                .text
+                .contains("nötig sind 258 GB, frei sind 100 GB in /data/staging")
+        );
+        let facts = HealthFacts {
+            job_running: Some(true),
+            ..fx.facts()
+        };
+        let running = judge_health(&config(&["shop"]), &facts, noon(), Locale::En);
+        assert!(running.findings.is_empty(), "{running:?}");
     }
 
     #[test]
@@ -1422,6 +1633,7 @@ mod tests {
             checkdb_passed: false,
             passed: false,
             summary: "Msg 8921".to_string(),
+            source_id: None,
         };
         fx.test = Some(test.clone());
         let verdict = fx.judge(&config(&["shop"]));

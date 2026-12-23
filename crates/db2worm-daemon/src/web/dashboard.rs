@@ -20,6 +20,8 @@ pub(super) async fn dashboard_handler(
         forecast_samples,
         (_, used_bytes),
         last_test,
+        test_history,
+        shortages,
         worm_proj,
         host,
         sb_state,
@@ -34,7 +36,7 @@ pub(super) async fn dashboard_handler(
         let benchmarks = CompressionBenchmarkStore::load(&cfg_bg.data_dir).unwrap_or_default();
         let target_scope = (!cfg_bg.storage.target_id.trim().is_empty())
             .then_some(cfg_bg.storage.target_id.trim());
-        let (summaries, samples, totals, last_test, worm_proj) =
+        let (summaries, samples, totals, last_test, test_history, shortages, worm_proj) =
             if let Ok(cat) = st_bg.catalog.lock() {
                 (
                     // Backups on an earlier target do not protect the databases on this one. The
@@ -48,6 +50,8 @@ pub(super) async fn dashboard_handler(
                         .unwrap_or_default()
                         .into_iter()
                         .next(),
+                    RestoreTestHistory::load(&cat),
+                    staging_shortages(&cfg_bg, Some(&cat)),
                     estimate_daemon_worm_locked_space(&cfg_bg, None, Some(&cat), &benchmarks),
                 )
             } else {
@@ -56,6 +60,8 @@ pub(super) async fn dashboard_handler(
                     Vec::new(),
                     (0, 0),
                     None,
+                    RestoreTestHistory::default(),
+                    Vec::new(),
                     estimate_daemon_worm_locked_space(&cfg_bg, None, None, &benchmarks),
                 )
             };
@@ -74,6 +80,8 @@ pub(super) async fn dashboard_handler(
             samples,
             totals,
             last_test,
+            test_history,
+            shortages,
             worm_proj,
             host,
             sb_state,
@@ -93,6 +101,8 @@ pub(super) async fn dashboard_handler(
             Vec::new(),
             (0, 0),
             None,
+            RestoreTestHistory::default(),
+            Vec::new(),
             estimate_daemon_worm_locked_space(&cfg, None, None, &[]),
             state.cached_host_health_snapshot(&cfg),
             StandbyStateStore::default(),
@@ -124,6 +134,8 @@ pub(super) async fn dashboard_handler(
             standby: &sb_state,
             known_databases: &known_databases,
             last_restore_test: last_test.as_ref(),
+            restore_tests: &test_history,
+            staging_shortages: &shortages,
             watcher: watcher_snap.as_ref(),
             pending_uploads,
             low_disk_gb: host.low_disk_gb(),
@@ -246,6 +258,11 @@ pub(super) async fn dashboard_handler(
     let last_restore_test_day = last_test
         .as_ref()
         .map(|t| clock.minute(t.tested_at_utc))
+        .unwrap_or_default();
+    let last_restore_test_duration = last_test
+        .as_ref()
+        .filter(|t| t.passed)
+        .map(|t| restore_duration_label(t.duration_secs, locale))
         .unwrap_or_default();
     let last_restore_test = restore_test_label(last_test.as_ref(), locale).to_string();
 
@@ -501,6 +518,7 @@ pub(super) async fn dashboard_handler(
         worm_lock_summary: format_worm_locked_space_summary(&worm_proj, locale),
         last_restore_test,
         last_restore_test_day,
+        last_restore_test_duration,
         heading_databases: heading_databases.to_string(),
         empty_databases: empty_databases.to_string(),
         heading_nas_guidance: heading_nas_guidance.to_string(),
@@ -578,6 +596,17 @@ fn forecast_label(days: Option<u64>, locale: Locale) -> String {
         (None, Locale::En) => "forecast after the first backups".to_string(),
         (None, Locale::De) => "Prognose nach den ersten Sicherungen".to_string(),
     }
+}
+
+/// How long a real restore would take, going by the last test.
+pub(super) fn restore_duration_label(secs: u64, locale: Locale) -> String {
+    let minutes = secs.div_ceil(60).max(1);
+    let duration = if minutes < 60 {
+        format!("{minutes} min")
+    } else {
+        format!("{} h {} min", minutes / 60, minutes % 60)
+    };
+    say!(locale, "dauerte {duration}", "took {duration}")
 }
 
 fn restore_test_label(

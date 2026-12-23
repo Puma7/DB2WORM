@@ -2705,6 +2705,7 @@ pub(super) fn record_standby_restore_test(
         checkdb_passed: passed,
         passed,
         summary: summary.to_string(),
+        source_id: None,
     };
     if let Ok(cat) = catalog.lock() {
         let _ = cat.record_restore_test(&rec);
