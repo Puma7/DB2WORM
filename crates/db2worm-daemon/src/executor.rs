@@ -23,12 +23,12 @@ use crate::jobs::{
     JobOptionsConfig, SqlServerCompressionMode,
 };
 use crate::pipeline::{
-    LiveRestoreVerifier, OfflineStorage, PendingReplayKindFilter, PipelineError,
-    PipelineExecutionOptions, check_network_gate,
+    LiveRestoreVerifier, NETWORK_PATH_INTERVAL, OfflineStorage, PendingReplayKindFilter,
+    PipelineError, PipelineExecutionOptions, check_network_gate,
     execute_automated_restore_test_with_timelines_and_progress,
-    execute_backup_pipeline_with_options, list_pending_uploads_for_source,
+    execute_backup_pipeline_with_options, list_pending_uploads_for_source, observe_network_path,
     open_configured_storage_with_s3_override, replay_pending_uploads_filtered,
-    replay_pending_uploads_with_options,
+    replay_pending_uploads_with_options, with_live_network_path,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -1614,24 +1614,51 @@ pub(crate) fn hydrated_notify_config(cfg: &DaemonConfig) -> db2worm_notify::Noti
     notify_cfg
 }
 
-/// Alerts about an expiring node key and a slow relay connection, and closes these alerts again
-/// once the check finds nothing.
+const RELAY_WARNING: &str = "routed through DERP relay";
+
+fn warnings_with(warnings: &[String], text: &str) -> Vec<String> {
+    let hits = warnings.iter().filter(|w| w.contains(text));
+    hits.cloned().collect()
+}
+
+/// Handles the warnings of the check before a run: alerts about an expiring node key and closes
+/// alerts that no longer apply.
+///
+/// A relay is no reason for an alert yet. After a pause Tailscale often starts on one and switches to
+/// a direct link once data flows, see [`report_relay_during_transfer`].
 async fn report_tailscale_warnings(cfg: &DaemonConfig, op_id: OperationId, warnings: &[String]) {
-    let matching = |text: &str| -> Vec<String> {
-        let hits = warnings.iter().filter(|w| w.contains(text));
-        hits.cloned().collect()
-    };
-    let expiring = matching("expires in");
+    let expiring = warnings_with(warnings, "expires in");
     if expiring.is_empty() {
         clear_preflight_warning_alert(cfg, op_id).await;
     } else {
         dispatch_preflight_warning_alert(cfg, op_id, &expiring).await;
     }
-    let relayed = matching("routed through DERP relay");
-    if relayed.is_empty() {
+    if warnings_with(warnings, RELAY_WARNING).is_empty() {
         clear_derp_relay_warning_alert(cfg, op_id).await;
-    } else {
-        dispatch_derp_relay_warning_alert(cfg, op_id, &relayed).await;
+    }
+}
+
+/// Alerts when a transfer that is under way still goes through a relay, and closes the alert once
+/// the link is direct.
+///
+/// The end of the transfer cancels the caller. The alert goes on in its own task, because a message
+/// that went out without a note in the alert state would be sent again with the next transfer.
+pub(crate) async fn report_relay_during_transfer(
+    cfg: &DaemonConfig,
+    op_id: OperationId,
+    warnings: &[String],
+) {
+    let relayed = warnings_with(warnings, RELAY_WARNING);
+    let cfg = cfg.clone();
+    let alert = tokio::spawn(async move {
+        if relayed.is_empty() {
+            clear_derp_relay_warning_alert(&cfg, op_id).await;
+        } else {
+            dispatch_derp_relay_warning_alert(&cfg, op_id, &relayed).await;
+        }
+    });
+    if let Err(err) = alert.await {
+        tracing::warn!(operation_id = %op_id, error = %err, "relay alert failed");
     }
 }
 
@@ -3510,7 +3537,12 @@ pub async fn execute_standby_mirror_task_with_progress(
     .await
     .unwrap_or(Err(PipelineError::Cancelled));
     match gate {
-        Ok(report) => report_tailscale_warnings(cfg, op_id, &report.warnings).await,
+        Ok(report) => {
+            if let (Some(p), Some(mode)) = (&progress, &report.target_link_mode) {
+                p.set_network_path(Some(mode.summary_label()), mode.is_relayed());
+            }
+            report_tailscale_warnings(cfg, op_id, &report.warnings).await;
+        }
         Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
             return finalize_standby_alerts(
@@ -3590,7 +3622,7 @@ pub async fn execute_standby_mirror_task_with_progress(
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone())
         .with_min_free_disk_gb(cfg.server.min_free_disk_gb)
         .with_progress(progress.clone());
-    let summary = Box::pin(execute_standby_task_with_executor_and_lzlab(
+    let run = Box::pin(execute_standby_task_with_executor_and_lzlab(
         &task,
         &target_conn,
         backend.as_ref(),
@@ -3604,8 +3636,17 @@ pub async fn execute_standby_mirror_task_with_progress(
         cfg.schedule_clock(),
         op_id,
         progress.as_ref(),
-    ))
-    .await;
+    ));
+    // Unpacking, the restore and CHECKDB take far longer than the download. An idle link says
+    // nothing about the transfer, so the path only counts while bytes move.
+    let observe = || async {
+        if !progress.as_ref()?.is_transferring() {
+            return None;
+        }
+        observe_network_path(cfg, op_id).await
+    };
+    let (summary, _) =
+        with_live_network_path(progress.as_ref(), NETWORK_PATH_INTERVAL, observe, run).await;
     let _ = backend.close().await;
 
     if summary.cancelled && summary.failed_dbs.is_empty() {
@@ -4618,10 +4659,11 @@ async fn open_configured_storage_with_outage_retry(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use db2worm_notify::{NotifyConfig, SmtpConfig, SmtpTlsMode, TelegramConfig};
 
-    use super::filter_notify_config_for_success_confirmation;
+    use super::*;
 
     fn sample_notify_config() -> NotifyConfig {
         NotifyConfig {
@@ -4654,7 +4696,7 @@ mod tests {
     ) -> Vec<String> {
         use super::{DaemonConfig, JobExecutionOptions, Mutex};
         use crate::config::OperatingMode;
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap();
         let blocked = dir.path().join("nas");
         std::fs::write(&blocked, b"file").expect("blocking file");
         let mut cfg = DaemonConfig {
@@ -4710,6 +4752,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_relay_only_raises_an_alert_while_data_flows() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let op_id = OperationId::new();
+        let has_alert = || {
+            AlertState::load(&dir.path().join("daemon_alert_state.json"))
+                .unwrap_or_default()
+                .scoped
+                .contains_key("tailscale.derp")
+        };
+        let relayed = [format!("Peer is currently {RELAY_WARNING} 'fra'")];
+        report_tailscale_warnings(&cfg, op_id, &relayed).await;
+        assert!(!has_alert());
+        report_relay_during_transfer(&cfg, op_id, &relayed).await;
+        assert!(has_alert());
+        // The next run starts on the relay again; that says nothing new.
+        report_tailscale_warnings(&cfg, op_id, &relayed).await;
+        assert!(has_alert());
+        report_relay_during_transfer(&cfg, op_id, &[]).await;
+        assert!(!has_alert());
+
+        report_relay_during_transfer(&cfg, op_id, &relayed).await;
+        report_tailscale_warnings(&cfg, op_id, &[]).await;
+        assert!(!has_alert());
+    }
+
+    #[tokio::test]
+    async fn a_relay_alert_is_finished_although_the_transfer_ends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.notify.allow_insecure_local_urls = true;
+        cfg.notify.webhook_urls = vec![format!("http://{}/", listener.local_addr().unwrap())];
+        let op_id = OperationId::new();
+        let relayed = [format!("Peer is currently {RELAY_WARNING} 'fra'")];
+        let mut receiver = tokio::select! {
+            () = report_relay_during_transfer(&cfg, op_id, &relayed) => panic!("nobody answered"),
+            receiver = listener.accept() => receiver.unwrap().0,
+        };
+        let mut request = [0_u8; 4096];
+        assert!(receiver.read(&mut request).await.unwrap() > 0);
+        receiver
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // The next alert waits for the one that is still under way.
+        let _guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
+        let state = AlertState::load(&dir.path().join("daemon_alert_state.json")).unwrap();
+        assert!(state.scoped.contains_key("tailscale.derp"));
+    }
+
+    #[tokio::test]
     async fn jobs_with_a_copy_folder_go_on_without_their_storage() {
         use super::ScheduledAction::{FullRegular, Log, RestoreTest};
         assert_eq!(run_without_storage(FullRegular, false).await, ["storage"]);
@@ -4722,7 +4823,7 @@ mod tests {
     #[test]
     #[allow(clippy::expect_used)]
     fn a_waiting_full_of_a_namesake_does_not_count() {
-        let dir = tempfile::tempdir().expect("temp dir");
+        let dir = tempfile::tempdir().unwrap();
         let pending = dir.path().join("pending_uploads");
         std::fs::create_dir_all(&pending).expect("journal dir");
         let record = serde_json::json!({

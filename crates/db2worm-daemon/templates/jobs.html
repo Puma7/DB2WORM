@@ -1807,6 +1807,14 @@
     return typeof window.db2wormFormatDuration === 'function' ? window.db2wormFormatDuration(totalSecs) : (totalSecs + 's');
   }
 
+  // `restore_test` is the action of every run that is not a backup, so the kind says more.
+  function jobKindLabel(j) {
+    const labels = JOB_IS_DE
+      ? { restore_test: 'Restore-Test', restore: 'Wiederherstellung', standby: 'Hotspare', takeover: 'Notfall-Übernahme', failover: 'Failover', benchmark: 'Test der Geschwindigkeit', catalog: 'Katalog neu aufbauen' }
+      : { restore_test: 'Restore test', restore: 'Restore', standby: 'Hotspare', takeover: 'Emergency takeover', failover: 'Failover', benchmark: 'Speed test', catalog: 'Rebuild the catalog' };
+    return labels[j.kind] || j.action;
+  }
+
   function formatPhaseLabel(phase) {
     return typeof window.db2wormFormatPhase === 'function' ? window.db2wormFormatPhase(phase) : (phase || '—');
   }
@@ -1990,7 +1998,7 @@
       tdJob.appendChild(title);
       const sub = document.createElement('div');
       sub.className = 'small muted';
-      sub.textContent = j.action + ' · ' + String(j.operation_id || '').slice(0, 12) + '…';
+      sub.textContent = jobKindLabel(j) + ' · ' + String(j.operation_id || '').slice(0, 12) + '…';
       tdJob.appendChild(sub);
       if (j.has_run_profile) {
         const runLink = document.createElement('a');

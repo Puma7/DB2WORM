@@ -202,13 +202,13 @@ pub(super) async fn with_live_transport_badge<T>(
     }
 }
 
-/// Pause between two looks at the network path during an upload.
-pub(super) const NETWORK_PATH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
+/// Pause between two looks at the network path during a transfer.
+pub(crate) const NETWORK_PATH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Runs `upload` and calls `observe` every `interval` while it runs. Tailscale often switches from a
 /// relay to a direct link only once data flows, long after the check at the start of the job.
 /// Updates the live view and returns the label of the last path that was seen.
-pub(super) async fn with_live_network_path<T, F, Fut>(
+pub(crate) async fn with_live_network_path<T, F, Fut>(
     progress: Option<&crate::JobProgressHandle>,
     interval: std::time::Duration,
     observe: F,
@@ -241,9 +241,13 @@ where
     )
 }
 
-/// Reads the current Tailscale path to the storage target for display. Never blocks an upload:
-/// problems are ignored here, the gate before the job already checked them.
-pub(super) async fn observe_network_path(cfg: &DaemonConfig) -> Option<TailscaleLinkMode> {
+/// Reads the current Tailscale path to the storage target while data flows, and raises or closes the
+/// relay alert. Never blocks a transfer: other problems are ignored here, the gate before the job
+/// already checked them.
+pub(crate) async fn observe_network_path(
+    cfg: &DaemonConfig,
+    op_id: OperationId,
+) -> Option<TailscaleLinkMode> {
     if cfg.network_profile != NetworkProfile::TailscaleStrict {
         return None;
     }
@@ -262,6 +266,7 @@ pub(super) async fn observe_network_path(cfg: &DaemonConfig) -> Option<Tailscale
         &cfg.data_dir,
         &ObservedTailscaleLinkState::from_preflight(&report, cfg.tailscale_require_direct),
     );
+    crate::executor::report_relay_during_transfer(cfg, op_id, &report.warnings).await;
     Some(mode)
 }
 

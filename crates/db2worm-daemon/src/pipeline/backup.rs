@@ -1244,7 +1244,7 @@ pub async fn execute_backup_pipeline_with_options(
         let uploaded = with_live_network_path(
             opts.progress.as_ref(),
             NETWORK_PATH_INTERVAL,
-            || observe_network_path(cfg),
+            || observe_network_path(cfg, op_id),
             with_live_transport_badge(
                 backend,
                 opts.progress.as_ref(),
