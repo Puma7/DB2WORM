@@ -16,6 +16,7 @@ pub mod lzl_health;
 pub mod metrics;
 pub mod pipeline;
 pub mod producers;
+pub mod real_benchmark;
 pub mod recovery_sheet;
 mod run_lock;
 pub mod run_profile;
@@ -739,9 +740,20 @@ pub struct JobProgressHandle {
     jobs: Arc<Mutex<HashMap<String, BackgroundJobStatus>>>,
     cancel: JobCancelHandle,
     log_deferral: Option<LogDeferral>,
+    real_sample: Option<Arc<real_benchmark::RealSampleSlot>>,
 }
 
 impl JobProgressHandle {
+    fn with_real_sample(mut self, slot: Option<Arc<real_benchmark::RealSampleSlot>>) -> Self {
+        self.real_sample = slot;
+        self
+    }
+
+    /// Set while a benchmark with real data waits for a sample from this backup.
+    pub(crate) fn real_sample(&self) -> Option<&Arc<real_benchmark::RealSampleSlot>> {
+        self.real_sample.as_ref()
+    }
+
     fn with_log_deferral(mut self, deferral: Option<LogDeferral>) -> Self {
         self.log_deferral = deferral;
         self
@@ -1184,6 +1196,7 @@ impl CommandRun {
             jobs: Arc::clone(&self.jobs),
             cancel: JobCancelHandle::new(),
             log_deferral: None,
+            real_sample: None,
         }
     }
 
@@ -1889,6 +1902,7 @@ impl JobCoordinator {
             jobs: Arc::clone(&self.jobs),
             cancel,
             log_deferral: None,
+            real_sample: None,
         }
     }
 
@@ -2337,6 +2351,14 @@ impl JobCoordinator {
                 .coordinator
                 .mark_running(op_id, &dedup_key, &state.catalog);
             let cfg_snap = state.config_snapshot();
+            let real_sample = matches!(
+                action,
+                ScheduledAction::FullCopyOnly | ScheduledAction::FullRegular
+            )
+            .then(|| real_benchmark::RealSampleSlot::for_job(&cfg_snap.data_dir, &job_id))
+            .flatten()
+            .map(Arc::new);
+            let progress = progress.with_real_sample(real_sample.clone());
             let summary = execute_named_backup_job_with_progress(
                 &cfg_snap,
                 &state.catalog,
@@ -2350,6 +2372,10 @@ impl JobCoordinator {
             let trigger_standby = !summary.succeeded_dbs.is_empty()
                 && summary.alert_decision != "cancelled"
                 && !matches!(action, ScheduledAction::RestoreTest);
+            // A cancelled backup keeps the request; the sample is deleted with the slot.
+            let real_sample = real_sample
+                .filter(|_| summary.alert_decision != "cancelled")
+                .and_then(|slot| slot.finish());
             state
                 .coordinator
                 .finish_job_entry(op_id, summary, &state.catalog);
@@ -2358,6 +2384,11 @@ impl JobCoordinator {
             drop(run_guard);
             if let Some(deferral) = deferral {
                 repeat_log_when_free(Arc::clone(&state), Some(job_id.clone()), deferral);
+            }
+            if let Some((request, sample)) = real_sample
+                && !state.coordinator.is_shutting_down()
+            {
+                web::spawn_real_benchmark(&state, &request, sample);
             }
             if trigger_standby && !state.coordinator.is_shutting_down() {
                 let fresh_cfg = state.config_snapshot();

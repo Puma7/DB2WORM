@@ -43,9 +43,9 @@ pub const MAX_UPLOAD_BENCHMARK_HISTORY: usize = 50;
 static UPLOAD_BENCHMARK_STORE_LOCK: Mutex<()> = Mutex::new(());
 /// Two benchmarks at once would measure each other, so they run one after the other.
 static UPLOAD_BENCHMARK_RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-/// Marks the test folders of this process. The cleanup at startup runs in the background and must
+/// Marks the test folders of this process, and samples of real backups. The cleanup at startup runs in the background and must
 /// not take a benchmark that has already begun for a leftover of an earlier process.
-pub(super) static UPLOAD_BENCHMARK_TMP_PREFIX: std::sync::LazyLock<String> =
+pub(crate) static UPLOAD_BENCHMARK_TMP_PREFIX: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| format!("upload_{}_", OperationId::new()));
 
 /// Parses an explicit `smb_transport_encryption` value strictly (`required` | `auto_in_tailscale`),

@@ -4317,6 +4317,7 @@ mod tests {
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
             matrix: None,
+            real_backup: None,
         };
         let proj_legacy_bench = estimate_daemon_worm_locked_space(
             &legacy_cfg,
@@ -4643,6 +4644,7 @@ mod tests {
             lzlab_sha256_prefix: Some("1234567890ab".to_string()),
             lzlab_simd_path: Some("avx2".to_string()),
             matrix: None,
+            real_backup: None,
         };
         assert_eq!(
             benchmark_compression_ratio_pct(ArchiveFormat::LzLab, 2, &[bench_rec]),

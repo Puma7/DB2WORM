@@ -5,6 +5,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Compression Benchmark With Your Own Data (`db2worm-daemon`):** On `/backup-jobs` the benchmark can now measure with the data of a backup job, either with a backup started right away or with the next full backup. DB2WORM copies pieces from all over the finished backup, 1 GiB by default, and measures once the backup is uploaded. With several databases it takes the largest one. The copy stays in the working folder on the server and is deleted after the measurement; a backup never fails because of it.
+- **Benchmark Compared With Real Backups (`db2worm-daemon`):** The result shows the savings and packing time of earlier full backups next to what the test expects for the same setting, and warns if they differ clearly.
+
+### Changed
+- **Quick Benchmark Measures the Common Settings (`db2worm-daemon`):** The quick test with your own data also finds the number of CPU threads and shows the matrix, but only measures the settings that matter in practice and the one the job uses. It is the new default on the page; generated sample data is still available as a rough estimate.
+
 ## [1.0.0-rc.31] - 2026-12-23
 
 ### Added

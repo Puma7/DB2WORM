@@ -1729,6 +1729,7 @@ mod tests {
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
             matrix: None,
+            real_backup: None,
         };
         let newer_ts = now - chrono::Duration::hours(1);
         let newer_rec = crate::benchmark::CompressionBenchmarkRecord {

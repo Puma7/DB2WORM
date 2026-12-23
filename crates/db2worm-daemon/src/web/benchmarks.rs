@@ -4,6 +4,9 @@ use crate::benchmark::{
     run_compression_benchmark_with_control,
 };
 use crate::benchmark_matrix::build_matrix_view;
+use crate::real_benchmark::{
+    DEFAULT_REAL_SAMPLE_MIB, RealBenchmarkRequest, RealSample, compare_with_backups, spec_of_job,
+};
 use crate::run_profile::PHASE_BENCHMARK;
 
 /// Deduplication key: only one compression benchmark runs at a time.
@@ -35,7 +38,11 @@ pub(super) fn build_benchmark_record_views(
                         "Synthetic DB pages".to_string()
                     }
                 }
-                BenchmarkSampleSource::ExistingFile { file_name } => file_name.clone(),
+                BenchmarkSampleSource::ExistingFile { file_name } => match &rec.real_backup {
+                    Some(backup) if is_de => format!("Echtes Backup von {}", backup.database),
+                    Some(backup) => format!("Real backup of {}", backup.database),
+                    None => file_name.clone(),
+                },
             };
             let chosen_label = rec
                 .chosen
@@ -155,6 +162,14 @@ pub(super) struct BenchmarkRunRequest {
     pub(super) full: Option<bool>,
     pub(super) upload_mbit_s: Option<f64>,
     pub(super) job_id: Option<String>,
+    /// Waits for the next full backup of `job_id` and measures blocks of it.
+    pub(super) real_data: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RealBenchmarkCancelRequest {
+    pub(super) csrf_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -172,9 +187,14 @@ pub(super) struct BenchmarkChooseRequest {
 
 pub(super) async fn benchmark_history_handler(State(state): State<Arc<AppState>>) -> Response {
     let data_dir = state.config_snapshot().data_dir.clone();
-    match tokio::task::spawn_blocking(move || CompressionBenchmarkStore::load(&data_dir)).await {
-        Ok(Ok(records)) => {
-            Json(serde_json::json!({ "ok": true, "records": records })).into_response()
+    let loaded = tokio::task::spawn_blocking(move || {
+        CompressionBenchmarkStore::load(&data_dir)
+            .map(|records| (records, RealBenchmarkRequest::load(&data_dir)))
+    });
+    match loaded.await {
+        Ok(Ok((records, waiting))) => {
+            Json(serde_json::json!({ "ok": true, "records": records, "waiting": waiting }))
+                .into_response()
         }
         Ok(Err(err)) => Json(serde_json::json!({ "ok": false, "error": err })).into_response(),
         Err(err) => {
@@ -207,7 +227,10 @@ pub(super) async fn benchmark_run_handler(
     let op_id = OperationId::new();
     let cfg = state.config_snapshot();
     let full = req.full.unwrap_or(false);
-    let sample_mib = req.sample_mib.unwrap_or(if full {
+    let real_data = req.real_data.unwrap_or(false);
+    let sample_mib = req.sample_mib.unwrap_or(if real_data {
+        DEFAULT_REAL_SAMPLE_MIB
+    } else if full {
         crate::benchmark::DEFAULT_FULL_SAMPLE_MIB
     } else {
         crate::benchmark::DEFAULT_SAMPLE_MIB
@@ -244,11 +267,16 @@ pub(super) async fn benchmark_run_handler(
         }
     };
     let job_id = clean_opt(req.job_id);
-    let job_name = job_id
+    let job = job_id
         .as_deref()
-        .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)))
-        .map(|j| j.name.clone());
-    let want_lzlab = req.include_lzlab.unwrap_or(full);
+        .and_then(|jid| cfg.jobs.iter().find(|j| j.id.eq_ignore_ascii_case(jid)));
+    let job_name = job.map(|j| j.name.clone());
+    // With real data, the job decides.
+    let encrypted = req.encrypted.unwrap_or_else(|| {
+        job.filter(|_| real_data)
+            .is_none_or(|j| j.compression.encrypt)
+    });
+    let want_lzlab = req.include_lzlab.unwrap_or(full || real_data);
     let lzlab_archiver = if want_lzlab {
         match resolve_lzlab_archiver(
             &cfg,
@@ -284,7 +312,7 @@ pub(super) async fn benchmark_run_handler(
         projected_db_gb,
         threads,
         priority,
-        encrypted: req.encrypted.unwrap_or(true),
+        encrypted,
         job_id,
         job_name,
         server_name: cfg.server.server_name.clone(),
@@ -295,6 +323,7 @@ pub(super) async fn benchmark_run_handler(
         full,
         auto_threads: req.threads.is_none(),
         upload_mbit_s: req.upload_mbit_s,
+        ..CompressionBenchmarkRequest::default()
     };
     if let Err(err) = validate_benchmark_request(&bench_req, crate::benchmark::MAX_SAMPLE_MIB) {
         return benchmark_error(
@@ -304,9 +333,143 @@ pub(super) async fn benchmark_run_handler(
             "Correct the value in the form and start the benchmark again.",
         );
     }
+    if real_data {
+        let (Some(job_id), Some(job_name)) = (bench_req.job_id, bench_req.job_name) else {
+            return benchmark_error(
+                op_id,
+                "E_BENCHMARK_INPUT",
+                "A measurement with real data needs a backup job",
+                "Choose the backup job whose next full backup is measured.",
+            );
+        };
+        let waiting = RealBenchmarkRequest {
+            id: op_id,
+            job_id,
+            job_name,
+            requested_at_utc: Utc::now(),
+            full,
+            sample_mib,
+            threads: req.threads,
+            priority,
+            encrypted: bench_req.encrypted,
+            include_lzlab: want_lzlab,
+            upload_mbit_s: req.upload_mbit_s,
+            problem: None,
+        };
+        if let Err(err) = waiting.save(&cfg.data_dir) {
+            return benchmark_error(
+                op_id,
+                "E_BENCHMARK_REAL",
+                &err,
+                "Check that DB2WORM can write to its data folder, then try again.",
+            );
+        }
+        return Json(serde_json::json!({
+            "ok": true,
+            "operation_id": op_id,
+            "waiting": waiting,
+        }))
+        .into_response();
+    }
+    let job_op_id = spawn_benchmark(&state, &cfg, bench_req, None);
+    Json(serde_json::json!({
+        "ok": true,
+        "job_id": job_op_id.to_string(),
+        "operation_id": job_op_id.to_string(),
+        "summary": format!("Compression benchmark started in background (job {job_op_id}).")
+    }))
+    .into_response()
+}
+
+/// Stops waiting for a full backup (`POST /api/benchmark/compression/real/cancel`).
+pub(super) async fn real_benchmark_cancel_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<RealBenchmarkCancelRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    match RealBenchmarkRequest::remove(&state.config_snapshot().data_dir) {
+        Ok(removed) => {
+            Json(serde_json::json!({ "ok": true, "operation_id": op_id, "removed": removed }))
+                .into_response()
+        }
+        Err(err) => benchmark_error(
+            op_id,
+            "E_BENCHMARK_REAL",
+            &err,
+            "Check that DB2WORM can write to its data folder, then try again.",
+        ),
+    }
+}
+
+/// Measures `sample`, once the backup it comes from is done. The sample is deleted afterwards, also
+/// when the measurement is cancelled or does not start.
+pub(crate) fn spawn_real_benchmark(
+    state: &Arc<AppState>,
+    request: &RealBenchmarkRequest,
+    sample: RealSample,
+) {
+    let cfg = state.config_snapshot();
+    let threads = request.threads.unwrap_or(2);
+    let is_low_priority = matches!(
+        request.priority,
+        CompressionPriority::Low | CompressionPriority::BelowNormal
+    );
+    let lzlab = request
+        .include_lzlab
+        .then(|| resolve_lzlab_archiver(&cfg, Some(threads), is_low_priority))
+        .transpose()
+        .unwrap_or_else(|err| {
+            tracing::warn!(error = %err, "Measuring without LZLab");
+            None
+        })
+        .flatten();
+    let current = cfg
+        .jobs
+        .iter()
+        .find(|j| j.id.eq_ignore_ascii_case(&request.job_id))
+        .and_then(|j| spec_of_job(&j.compression))
+        .filter(|spec| spec.format != ArchiveFormat::LzLab || lzlab.is_some());
+    let bench_req = CompressionBenchmarkRequest {
+        sample_mib: request.sample_mib,
+        projected_db_gb: sample
+            .backup
+            .size_bytes
+            .div_ceil(db2worm_core::GIB)
+            .clamp(MIN_PROJECTED_DB_GB, MAX_PROJECTED_DB_GB),
+        threads,
+        priority: request.priority,
+        encrypted: request.encrypted,
+        job_id: Some(request.job_id.clone()),
+        job_name: Some(request.job_name.clone()),
+        server_name: cfg.server.server_name.clone(),
+        sample_file: Some(sample.path.clone()),
+        profiles: Vec::new(),
+        include_lzlab: lzlab.is_some(),
+        lzlab,
+        full: true,
+        common_only: !request.full,
+        current,
+        real_backup: Some(sample.backup.clone()),
+        auto_threads: request.threads.is_none(),
+        upload_mbit_s: request.upload_mbit_s,
+    };
+    spawn_benchmark(state, &cfg, bench_req, Some(sample));
+}
+
+/// Starts the measurement in the background; it waits until no backup runs.
+fn spawn_benchmark(
+    state: &Arc<AppState>,
+    cfg: &DaemonConfig,
+    bench_req: CompressionBenchmarkRequest,
+    sample: Option<RealSample>,
+) -> OperationId {
     let bench_cfg = cfg.clone();
-    let job_op_id = state.coordinator.spawn_progress_task(
-        Arc::clone(&state),
+    state.coordinator.spawn_progress_task(
+        Arc::clone(state),
         ScheduledAction::RestoreTest,
         BENCHMARK_TASK.to_string(),
         "Compression benchmark".to_string(),
@@ -320,6 +483,7 @@ pub(super) async fn benchmark_run_handler(
             };
             let run =
                 run_compression_benchmark_with_control(&bench_cfg, &bench_req, &control).await;
+            drop(sample);
             match run {
                 Ok(rec) => {
                     let msg = format!(
@@ -375,14 +539,7 @@ pub(super) async fn benchmark_run_handler(
                 }
             }
         },
-    );
-    Json(serde_json::json!({
-        "ok": true,
-        "job_id": job_op_id.to_string(),
-        "operation_id": job_op_id.to_string(),
-        "summary": format!("Compression benchmark started in background (job {job_op_id}).")
-    }))
-    .into_response()
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -400,6 +557,7 @@ pub(super) async fn benchmark_matrix_handler(
 ) -> Response {
     let op_id = OperationId::new();
     let data_dir = state.config_snapshot().data_dir.clone();
+    let shared = Arc::clone(&state);
     let view = tokio::task::spawn_blocking(move || {
         let records = CompressionBenchmarkStore::load(&data_dir).map_err(|err| {
             (
@@ -437,7 +595,15 @@ pub(super) async fn benchmark_matrix_handler(
             })?),
             None => record.upload_speed.clone(),
         };
-        Ok(build_matrix_view(record, db_gb, speed.as_ref()))
+        // Only a help for the reader, so the matrix is shown without it if the catalog fails.
+        let backups = match shared.catalog.lock() {
+            Ok(catalog) => compare_with_backups(record, &catalog).unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "Cannot compare the benchmark with earlier backups");
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        };
+        Ok((build_matrix_view(record, db_gb, speed.as_ref()), backups))
     })
     .await
     .unwrap_or_else(|err| {
@@ -448,8 +614,13 @@ pub(super) async fn benchmark_matrix_handler(
         ))
     });
     match view {
-        Ok(view) => Json(serde_json::json!({ "ok": true, "operation_id": op_id, "view": view }))
-            .into_response(),
+        Ok((view, backups)) => Json(serde_json::json!({
+            "ok": true,
+            "operation_id": op_id,
+            "view": view,
+            "backups": backups,
+        }))
+        .into_response(),
         Err((code, problem, next_step)) => benchmark_error(op_id, code, &problem, next_step),
     }
 }

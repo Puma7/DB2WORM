@@ -4460,3 +4460,96 @@ async fn replay_makes_the_missing_second_copy() {
         assert_eq!(fx.copied_archives(), usize::from(!is_blocked));
     }
 }
+
+fn real_request(data_dir: &Path, job_id: &str) -> crate::real_benchmark::RealBenchmarkRequest {
+    let request = crate::real_benchmark::RealBenchmarkRequest {
+        id: OperationId::new(),
+        job_id: job_id.to_string(),
+        job_name: "Shop".to_string(),
+        requested_at_utc: Utc::now(),
+        full: false,
+        sample_mib: 4,
+        threads: Some(2),
+        priority: crate::jobs::CompressionPriority::BelowNormal,
+        encrypted: false,
+        include_lzlab: false,
+        upload_mbit_s: None,
+        problem: None,
+    };
+    std::fs::create_dir_all(data_dir).unwrap();
+    request.save(data_dir).unwrap();
+    request
+}
+
+#[tokio::test]
+async fn full_backup_hands_a_sample_to_the_waiting_benchmark() {
+    use crate::real_benchmark::{RealBenchmarkRequest, RealSampleSlot};
+    let mut fixture = CopyFixture::new();
+    fixture.options.local_copy = None;
+    let data_dir = fixture.cfg.data_dir.clone();
+    let request = real_request(&data_dir, "shop-job");
+    assert!(RealSampleSlot::for_job(&data_dir, "other-job").is_none());
+
+    let slot = Arc::new(RealSampleSlot::for_job(&data_dir, "SHOP-JOB").unwrap());
+    let coordinator = crate::JobCoordinator::default();
+    fixture.options.progress = Some(
+        coordinator
+            .uncancellable_progress(OperationId::new())
+            .with_real_sample(Some(Arc::clone(&slot))),
+    );
+    // Without a sample, the request stays for the next backup.
+    assert!(slot.finish().is_none());
+    fixture.run(&fixture.nas(), true).await.unwrap();
+
+    let (handed_over, sample) = slot.finish().unwrap();
+    assert_eq!(handed_over, request);
+    assert_eq!(sample.backup.database, "shop");
+    assert_eq!(sample.backup.size_bytes, 7);
+    assert_eq!(std::fs::read(&sample.path).unwrap(), b"payload");
+    assert!(RealBenchmarkRequest::load(&data_dir).is_none());
+
+    // The copy holds customer data and must not outlive the measurement.
+    let path = sample.path.clone();
+    drop(sample);
+    assert!(!path.parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn cancelled_or_failed_sample_never_starts_a_benchmark() {
+    use crate::real_benchmark::{RealBenchmarkRequest, RealSampleSlot};
+    let dir = tempdir().unwrap();
+    let backup = dir.path().join("shop_FULL.bak");
+    std::fs::write(&backup, b"payload").unwrap();
+
+    real_request(dir.path(), "job");
+    let slot = RealSampleSlot::for_job(dir.path(), "job").unwrap();
+    slot.offer(&backup, "shop", u64::MAX / 2);
+    assert!(slot.finish().is_none());
+    let waiting = RealBenchmarkRequest::load(dir.path()).unwrap();
+    assert!(waiting.problem.unwrap().contains("free disk space"));
+
+    let slot = RealSampleSlot::for_job(dir.path(), "job").unwrap();
+    slot.offer(&backup, "shop", 0);
+    assert!(RealBenchmarkRequest::remove(dir.path()).unwrap());
+    assert!(!RealBenchmarkRequest::remove(dir.path()).unwrap());
+    assert!(slot.finish().is_none());
+    let left = std::fs::read_dir(dir.path().join("benchmark_tmp")).unwrap();
+    assert_eq!(left.count(), 0);
+}
+
+#[tokio::test]
+async fn job_with_several_databases_measures_the_largest_one() {
+    use crate::real_benchmark::RealSampleSlot;
+    let dir = tempdir().unwrap();
+    real_request(dir.path(), "job");
+    let slot = RealSampleSlot::for_job(dir.path(), "job").unwrap();
+    for (name, size) in [("small", 100), ("large", 5_000), ("medium", 900)] {
+        let backup = dir.path().join(format!("{name}.bak"));
+        std::fs::write(&backup, vec![7u8; size]).unwrap();
+        slot.offer(&backup, name, 0);
+    }
+    let (_, sample) = slot.finish().unwrap();
+    assert_eq!(sample.backup.database, "large");
+    let left = std::fs::read_dir(dir.path().join("benchmark_tmp")).unwrap();
+    assert_eq!(left.count(), 1);
+}

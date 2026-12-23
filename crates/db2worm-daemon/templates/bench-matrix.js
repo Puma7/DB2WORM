@@ -83,6 +83,34 @@
     });
   }
 
+  // What earlier backups really needed, so that everyone can judge the estimate.
+  function drawBackups(root, state) {
+    if (!state.backups.length) return;
+    const isOff = state.backups.some(function (b) {
+      return Math.abs(b.savings_percent - b.expected_savings_percent) > 5
+        || (b.pack_minutes !== null && Math.max(b.pack_minutes / b.expected_pack_minutes, b.expected_pack_minutes / b.pack_minutes) > 1.3);
+    });
+    html('h3', '', root, t('Vergleich mit deinen Backups', 'Compared with your backups'));
+    html('p', isOff ? 'bench-off' : 'small muted', root, !isOff
+      ? t('Der Test passt gut zu dem, was echte Backups gebraucht haben.', 'The test fits what real backups needed.')
+      : state.record.real_backup
+        ? t('Echte Backups weichen deutlich vom Test ab. Das Backup lief vielleicht mit einer anderen Zahl von Threads, oder der Server war gerade beschäftigt.', 'Real backups differ clearly from the test. The backup may have used another number of threads, or the server was busy.')
+        : t('Vorsicht: Echte Backups weichen deutlich vom Test ab. Die Vorschläge oben passen deshalb vielleicht nicht zu deiner Datenbank. Miss oben mit deiner Datenbank.', 'Careful: real backups differ clearly from the test, so the suggestions above may not fit your database. Measure with your database above.'));
+    const table = html('table', 'bench-backups', html('div', 'table-wrap', root));
+    const head = html('tr', '', html('thead', '', table));
+    [t('Backup', 'Backup'), t('Gespart: echt', 'Saved: real'), t('laut Test', 'by the test'), t('Packen: echt', 'Packing: real'), t('laut Test', 'by the test')]
+      .forEach(function (name) { html('th', '', head, name); });
+    const body = html('tbody', '', table);
+    state.backups.forEach(function (b) {
+      const line = html('tr', '', body);
+      const name = html('td', '', line);
+      html('strong', '', name, b.label);
+      html('div', 'small muted', name, b.database + ' · ' + new Date(b.created_at_utc).toLocaleDateString(isDe ? 'de-DE' : 'en-US') + ' · ' + gib(b.size_gb));
+      [percent(b.savings_percent), percent(b.expected_savings_percent), b.pack_minutes === null ? '–' : minutes(b.pack_minutes), minutes(b.expected_pack_minutes)]
+        .forEach(function (value) { html('td', 'mono', line, value); });
+    });
+  }
+
   function drawTable(root, state) {
     const view = state.view;
     const metric = METRICS.find(function (m) { return m.key === state.metric; });
@@ -263,8 +291,7 @@
       skipped.forEach(function (s) { html('div', 'small muted', box, s.label + ': ' + s.reason); });
     }
     if (state.record.sample_source.kind === 'synthetic_db_pages') {
-      const note = html('p', 'small muted', root, t('Gemessen mit erzeugten Beispieldaten. Die Geschwindigkeit passt zu diesem Server, die Ersparnis hängt von deinen Daten ab. Mit einem echten Backup messen: ', 'Measured with generated sample data. The speed fits this server; the savings depend on your data. To measure a real backup: '));
-      html('code', '', note, 'db2wormd benchmark-compression --full --sample-file <' + t('pfad', 'path') + '.bak>');
+      html('p', 'small muted', root, t('Gemessen mit erzeugten Beispieldaten. Wie viel Platz du sparst und welches Verfahren vorn liegt, hängt von deinen Daten ab. Genauer ist oben die Messung mit deiner Datenbank.', 'Measured with generated sample data. How much space you save and which method wins depends on your data. The measurement with your database, above, is more accurate.'));
     }
     html('p', 'small muted', root, t('Die Zeit gilt für das Packen samt Prüfung und den Upload. Nicht enthalten: das Backup der Datenbank selbst, eine langsame Festplatte und das Zurücklesen vom Speicher. LZLab enthält immer Reparaturdaten.', 'The time covers packing with its check and the upload. Not included: the database backup itself, a slow disk, and reading back from the storage. LZLab always includes repair data.'));
   }
@@ -289,6 +316,7 @@
     const state = {
       record: record,
       view: null,
+      backups: [],
       metric: 'time',
       selected: null,
       applyButton: function (cell) { return applyButton(record.results[cell.result], cell.threads); }
@@ -296,7 +324,7 @@
     state.redraw = function () {
       const top = window.scrollY;
       output.textContent = '';
-      [drawPicks, drawTable, drawChart, drawThreads, drawNotes].forEach(function (draw) { draw(output, state); });
+      [drawPicks, drawBackups, drawTable, drawChart, drawThreads, drawNotes].forEach(function (draw) { draw(output, state); });
       window.scrollTo(window.scrollX, top);
     };
     const sources = {
@@ -319,6 +347,7 @@
           return;
         }
         state.view = data.view;
+        state.backups = data.backups || [];
         if (state.selected === null && data.view.picks) state.selected = data.view.picks.sweet_spot;
         note.textContent = data.view.upload_mbit_s === null
           ? t('Upload-Geschwindigkeit eintragen, sonst zählt nur das Packen.', 'Enter the upload speed, otherwise only packing counts.')

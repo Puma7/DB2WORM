@@ -917,6 +917,7 @@ impl LabSandbox {
                     lzlab_sha256_prefix: None,
                     lzlab_simd_path: None,
                     matrix: None,
+                    real_backup: None,
                 };
                 let mut new_results = vec![
                     compute_profile_metrics(
@@ -1028,6 +1029,7 @@ impl LabSandbox {
                     lzlab_sha256_prefix: None,
                     lzlab_simd_path: None,
                     matrix: None,
+                    real_backup: None,
                 };
                 let matrix_rec = sample_matrix_record(&old_rec, now - Duration::days(20));
                 CompressionBenchmarkStore::save(&data_dir, &[new_rec, matrix_rec, old_rec])

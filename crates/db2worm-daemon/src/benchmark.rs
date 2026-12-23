@@ -23,6 +23,7 @@ use crate::config::DaemonConfig;
 use crate::config::ensure_lzlab_self_tested;
 use crate::jobs::{ArchiveFormat, CompressionPriority};
 use crate::pipeline::{UploadSpeedEstimate, UploadSpeedSource, latest_upload_speed};
+use crate::real_benchmark::RealBackupInfo;
 
 /// Persistent JSON history file stored inside `<data_dir>/`.
 pub const COMPRESSION_BENCHMARKS_FILE: &str = "compression_benchmarks.json";
@@ -353,6 +354,9 @@ pub struct CompressionBenchmarkRecord {
     /// Set by the full benchmark.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix: Option<BenchmarkMatrix>,
+    /// The backup that the sample was taken from, for a measurement with real data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub real_backup: Option<RealBackupInfo>,
 }
 
 impl CompressionBenchmarkRecord {
@@ -402,6 +406,12 @@ pub struct CompressionBenchmarkRequest {
     pub include_lzlab: bool,
     /// Measures the matrix of methods and levels instead of `profiles`.
     pub full: bool,
+    /// Limits a full benchmark to the settings that are worth considering for most databases.
+    pub common_only: bool,
+    /// The setting of the job; always measured by a full benchmark.
+    pub current: Option<BenchmarkProfileSpec>,
+    /// Describes the backup behind `sample_file` when DB2WORM took the sample itself.
+    pub real_backup: Option<RealBackupInfo>,
     /// Finds the thread count itself instead of using `threads` (full benchmark only).
     pub auto_threads: bool,
     /// Upload speed entered by hand in Mbit/s; replaces a measured one.
@@ -452,6 +462,9 @@ impl Default for CompressionBenchmarkRequest {
             lzlab: None,
             include_lzlab: false,
             full: false,
+            common_only: false,
+            current: None,
+            real_backup: None,
             auto_threads: false,
             upload_mbit_s: None,
         }
@@ -1740,7 +1753,17 @@ pub async fn run_compression_benchmark_with_control(
     }
 
     let mut effective_profiles = if req.full {
-        crate::benchmark_matrix::seven_zip_specs()
+        let mut specs = crate::benchmark_matrix::seven_zip_specs();
+        if req.common_only {
+            specs.retain(crate::benchmark_matrix::is_common);
+        }
+        if let Some(current) = req.current
+            && current.format != ArchiveFormat::LzLab
+            && !specs.contains(&current)
+        {
+            specs.push(current);
+        }
+        specs
     } else {
         req.profiles.clone()
     };
@@ -1767,6 +1790,15 @@ pub async fn run_compression_benchmark_with_control(
             lzlab_can_encrypt = st.capabilities.supports_encryption();
             if req.full {
                 let mut specs = crate::benchmark_matrix::lzlab_specs(&st.capabilities);
+                if req.common_only {
+                    specs.retain(crate::benchmark_matrix::is_common);
+                }
+                if let Some(current) = req.current
+                    && current.format == ArchiveFormat::LzLab
+                    && !specs.contains(&current)
+                {
+                    specs.push(current);
+                }
                 specs.append(&mut effective_profiles);
                 effective_profiles = specs;
             } else if req.include_lzlab {
@@ -1822,10 +1854,11 @@ pub async fn run_compression_benchmark_with_control(
                 tokio::task::spawn_blocking(move || copy_sample_slice(&src, &dst, max_bytes))
                     .await
                     .map_err(|e| format!("sample slice task failed: {e}"))??;
-            (
-                copied,
-                BenchmarkSampleSource::ExistingFile { file_name: fname },
-            )
+            let file_name = req
+                .real_backup
+                .as_ref()
+                .map_or(fname, |b| b.database.clone());
+            (copied, BenchmarkSampleSource::ExistingFile { file_name })
         }
         None => {
             let dst = sample_path.clone();
@@ -1874,6 +1907,7 @@ pub async fn run_compression_benchmark_with_control(
             &tools,
             &effective_profiles,
             fixed_threads,
+            req.common_only,
             MATRIX_BUDGET,
             control,
         )
@@ -1942,6 +1976,7 @@ pub async fn run_compression_benchmark_with_control(
         lzlab_sha256_prefix,
         lzlab_simd_path,
         matrix,
+        real_backup: req.real_backup.clone(),
     };
 
     let dd = data_dir.to_path_buf();
@@ -2423,6 +2458,7 @@ mod tests {
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
             matrix: None,
+            real_backup: None,
         };
         let en = render_benchmark_text(&record, Locale::En);
         let de = render_benchmark_text(&record, Locale::De);
@@ -2602,6 +2638,7 @@ mod tests {
                 lzlab_sha256_prefix: None,
                 lzlab_simd_path: None,
                 matrix: None,
+                real_backup: None,
             };
             CompressionBenchmarkStore::append_record(tmp.path(), rec).unwrap();
         }
@@ -2800,6 +2837,9 @@ mod tests {
             lzlab: None,
             include_lzlab: false,
             full: false,
+            common_only: false,
+            current: None,
+            real_backup: None,
             auto_threads: false,
             upload_mbit_s: None,
         };
@@ -2877,7 +2917,7 @@ mod tests {
             ..BenchmarkControl::default()
         };
 
-        let run = run_matrix(&bench, &specs, None, MATRIX_BUDGET, &control)
+        let run = run_matrix(&bench, &specs, None, false, MATRIX_BUDGET, &control)
             .await
             .unwrap();
         assert_eq!(run.results.len(), 1);
@@ -2909,7 +2949,7 @@ mod tests {
         assert!(bench.startup_ms[0].1 > 0 && bench.startup_ms[1].1 > 0);
 
         steps.lock().unwrap().clear();
-        let err = run_matrix(&bench, &specs, None, Duration::ZERO, &control)
+        let err = run_matrix(&bench, &specs, None, false, Duration::ZERO, &control)
             .await
             .err()
             .unwrap();
@@ -3030,6 +3070,9 @@ mod tests {
             lzlab: Some(lzlab),
             include_lzlab: false,
             full: false,
+            common_only: false,
+            current: None,
+            real_backup: None,
             auto_threads: false,
             upload_mbit_s: None,
         };
@@ -3160,6 +3203,9 @@ mod tests {
             lzlab: Some(lzlab),
             include_lzlab: false,
             full: false,
+            common_only: false,
+            current: None,
+            real_backup: None,
             auto_threads: false,
             upload_mbit_s: None,
         };
