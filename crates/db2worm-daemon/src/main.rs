@@ -4738,6 +4738,8 @@ mod tests {
         assert!(html_de.contains("Backup jetzt starten (COPY_ONLY FULL)"));
         assert!(html_de.contains("Generieren &amp; Kopieren"));
         assert!(html_de.contains("Telegram-Push testen"));
+        assert!(html_de.contains("Diese Funktion ist neu und noch nicht voll unterstützt"));
+        assert!(html_en.contains("not fully supported yet"));
 
         // 2) doctor reports missing custom Telegram bot token as Fail before vault save,
         //    then clears it once stored in Secret Vault under the configured key.
@@ -4855,6 +4857,24 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(wh_ok["ok"], true, "webhook test failed: {wh_ok}");
+
+        // A Teams link that Microsoft switched off is named without sending anything.
+        let wh_retired: serde_json::Value = client
+            .post(format!("{base}/api/webhooks/test"))
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "webhook_urls": "https://firma.webhook.office.com/webhookb2/secret-path"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(wh_retired["ok"], false);
+        let retired_text = wh_retired["summary"].as_str().unwrap();
+        assert!(retired_text.contains("Workflows"), "{retired_text}");
+        assert!(!retired_text.contains("secret-path"));
 
         // 5) POST /settings/save:
         //    - encrypt_archives_present=1 with unchecked encrypt_archives sets encrypt_archives=false

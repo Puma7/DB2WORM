@@ -8,6 +8,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Added
 - **Page With All Servers (Beta) (`db2worm-daemon`):** **All Servers** (`/servers`) shows the main server, the standby server and the watcher on one page and whether each still reports. Open it on the standby server, because the servers still never connect to each other: the main server is recognised by its backups in the storage, the watcher by its report file. A main server from which no expected backup arrives any more raises an alert, as before. New is an alert when the watcher has not reported for three days or its report under `watcher_status_path` cannot be read for that long.
 - **Ping URL on the Standby Server (Beta) (`db2worm-daemon`):** A server with the role `hotspare` now also calls the dead-man's-switch URL, after every sync without an open alert. Before, the URL had no effect there. An external service such as Healthchecks.io can so notice when the standby server itself fails, which no other server can.
+- **Alerts to Microsoft Teams, Slack and Discord (Beta) (`db2worm-notify`, `db2worm-daemon`, `db2worm-watch`):** Enter the webhook link of a channel in the existing webhook field. DB2WORM recognizes the service by the link and sends a message in its format. Before, every webhook received the same general format, which Teams and Discord cannot show. The settings and the setup wizard explain how to get the link, the test names the services, and a rejected link gets a clear message with the next step. Old Teams links (`webhook.office.com`), which Microsoft switched off in May 2026, are named as such.
+- **Beta Label (`db2worm-daemon`):** Features that are built in but not fully supported yet carry a "Beta" label in the interface and are listed under "Beta Features" in the README.
+
+### Changed
+- **Webhooks to Slack and Power Automate (`db2worm-notify`):** Links to `hooks.slack.com` and `*.api.powerplatform.com` no longer receive the general JSON fields (`severity`, `title`, `body`, `operation_id`), but the message format of Slack and Teams. A Power Automate flow of your own that reads these fields must be adapted. All other webhooks stay as they were.
 
 ## [1.0.0-rc.31] - 2026-12-23
 
