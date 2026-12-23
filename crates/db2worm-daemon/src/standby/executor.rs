@@ -1903,16 +1903,14 @@ async fn execute_single_mssql_standby_db_with_progress(
             .await
             .map_err(PreCommitError::Failed)?;
 
+            // The steps of the copy are not those of the mirror.
+            if let Some(p) = progress {
+                p.switch_database(&check_db);
+            }
             // POINT OF NO RETURN for Spur 2 CHECKDB restore/drop!
             if !enter_restore_point_of_no_return(progress, "restoring_db", Some(check_db.clone())) {
                 return Err(PreCommitError::Cancelled);
             }
-            // The steps of the copy are not those of the mirror.
-            if let Some(p) = progress {
-                p.switch_database(&check_db);
-                p.set_phase("restoring_db", Some(check_db.clone()));
-            }
-
             check_db_touched.store(true, Ordering::Relaxed);
 
             // Clean any leftover check DB from a prior hard crash before restoring (propagating errors, #114).
