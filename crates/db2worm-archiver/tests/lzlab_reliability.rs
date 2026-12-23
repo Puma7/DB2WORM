@@ -405,6 +405,45 @@ async fn an_archive_that_does_not_open_again_fails_the_backup() {
     }
 }
 
+/// One part of a large backup fails while the others are still being unpacked.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_part_leaves_no_files_of_the_other_parts() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("lzlab-broken");
+    let real = program().canonicalize().unwrap();
+    // The last two arguments are the offset and the length.
+    let body = format!(
+        "#!/bin/sh\nif [ \"$1\" = unpack-range ]; then\n\
+         case \"$*\" in *' 0 8388608') echo broken >&2; exit 4 ;; esac\n\
+         '{real}' \"$@\" || exit $?\nsleep 0.3\nexit 0\nfi\nexec '{real}' \"$@\"\n",
+        real = real.display()
+    );
+    std::fs::write(&script, body).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let source = dir.path().join("db.bak");
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len(70 * MIB as u64)
+        .unwrap();
+    let err = LzLabArchiver::new(LzLabConfig::new(script).with_max_threads(4))
+        .unwrap()
+        .pack_verified(
+            &source,
+            &dir.path().join("db.lzl"),
+            &dir.path().join("db.lzr"),
+            LzLabProfile::Compact,
+            2,
+            32,
+            &ArchiveProgressHooks::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot be opened again"), "{err}");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
+
 /// Long run with random data. `LZLAB_SOAK_SECONDS` sets the time, `LZLAB_SOAK_SEED` repeats a run.
 #[tokio::test]
 #[ignore = "long; runs in the integration workflow"]
