@@ -70,15 +70,26 @@ fn mirrors_other_server(cfg: &DaemonConfig, task: &RestoreMirrorTaskConfig) -> b
         .is_some_and(|id| !id.trim().is_empty());
     !follows_own_job
         && (cfg.server.role == ServerRole::Hotspare
-            || folder_key(&task.source_worm_subdir) != folder_key(&cfg.storage.subdir))
+            || folder_key(cfg, &task.source_worm_subdir) != folder_key(cfg, &cfg.storage.subdir))
 }
 
-fn folder_key(folder: &str) -> String {
-    folder
+/// Names a folder in the storage. Only SMB shares ignore upper and lower case.
+fn folder_key(cfg: &DaemonConfig, folder: &str) -> String {
+    let key = folder
         .trim()
         .replace('\\', "/")
         .trim_matches('/')
-        .to_ascii_lowercase()
+        .to_string();
+    let has_s3 = cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .is_some_and(|e| !e.trim().is_empty());
+    if cfg.storage.local_path.is_some() || has_s3 {
+        key
+    } else {
+        key.to_lowercase()
+    }
 }
 
 /// The main servers that this server mirrors, in the order of the mirrors.
@@ -94,7 +105,7 @@ pub fn main_servers(
         .iter()
         .filter(|t| mirrors_other_server(cfg, t))
     {
-        let key = folder_key(&task.source_worm_subdir);
+        let key = folder_key(cfg, &task.source_worm_subdir);
         match groups.iter_mut().find(|(known, _)| *known == key) {
             Some((_, tasks)) => tasks.push(task),
             None => groups.push((key, vec![task])),
@@ -111,10 +122,7 @@ fn judge_main_server(
     standby: &StandbyStateStore,
     now: DateTime<Utc>,
 ) -> MainServer {
-    let all: Vec<&StandbyDbState> = tasks
-        .iter()
-        .flat_map(|t| standby.entries_for_task(&t.id))
-        .collect();
+    let all: Vec<&StandbyDbState> = tasks.iter().flat_map(|t| standby.mirrors_of(t)).collect();
     let active = || tasks.iter().filter(|t| t.enabled);
     let missing: Vec<&StandbyDbState> = active().flat_map(|t| standby.silent_sources(t)).collect();
     // A backup was due since the last look, so that look proves nothing any more.
@@ -256,7 +264,6 @@ pub(crate) async fn watch(state: Arc<AppState>, mut shutdown: tokio::sync::watch
 }
 
 async fn check_watcher(state: &AppState, cfg: &DaemonConfig, now: DateTime<Utc>) {
-    // The report may lie on a network drive that does not answer.
     let cfg_bg = cfg.clone();
     let view = tokio::task::spawn_blocking(move || {
         let view = look_at_watcher(&cfg_bg, now);
@@ -457,6 +464,14 @@ mod tests {
             judge(&cfg, vec![promoted]).state,
             MainServerState::TakenOver
         );
+        // The mirror now follows another database than the one that took over.
+        let mut promoted = mirror("a", "erp", now, 0, -1);
+        promoted.promoted_at_utc = Some(now);
+        cfg.restore_tasks[0].source_database = "shop".to_string();
+        let switched = judge(&cfg, vec![promoted]);
+        assert_eq!(switched.state, MainServerState::NoBackupYet);
+        assert_eq!(switched.last_backup_utc, None);
+        cfg.restore_tasks[0].source_database = "*".to_string();
         cfg.restore_tasks[0].enabled = false;
         assert_eq!(
             judge(&cfg, vec![mirror("a", "erp", now, 0, 5)]).state,
@@ -476,6 +491,13 @@ mod tests {
         assert_eq!(found.len(), 2);
         assert_eq!(found[0].mirrors, ["Mirror a", "Mirror b"]);
         assert_eq!(found[1].folder, "berlin/sql1");
+        // Other storages tell upper from lower case.
+        cfg.storage.local_path = Some(PathBuf::from("/srv/worm"));
+        assert_eq!(main_servers(&cfg, &store, Utc::now()).len(), 3);
+        cfg.storage.local_path = None;
+        cfg.storage.s3_endpoint = Some("https://s3.example".to_string());
+        assert_eq!(main_servers(&cfg, &store, Utc::now()).len(), 3);
+        cfg.storage.s3_endpoint = None;
 
         // A server that also makes backups mirrors itself from its own folder or its own job.
         cfg.server.role = ServerRole::Combined;

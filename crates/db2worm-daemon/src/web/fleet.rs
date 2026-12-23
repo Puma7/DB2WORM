@@ -369,11 +369,19 @@ fn watcher_card(watcher: Option<&WatcherView>, clock: &DisplayClock, locale: Loc
             ("badge-warn", say!(locale, "Unklar", "Unclear"))
         }
         Some(report) if report.healthy => {
-            facts.push(say!(
-                locale,
-                "Die gespeicherten Sicherungen sind in Ordnung.",
-                "The stored backups are fine."
-            ));
+            facts.push(if report.contents_not_checked {
+                say!(
+                    locale,
+                    "Er findet keine Fehler, prüft aber die Inhalte der Sicherungen nicht.",
+                    "It finds no errors, but does not check the contents of the backups."
+                )
+            } else {
+                say!(
+                    locale,
+                    "Die gespeicherten Sicherungen sind in Ordnung.",
+                    "The stored backups are fine."
+                )
+            });
             ("badge-ok", say!(locale, "Meldet sich", "Reporting"))
         }
         Some(report) => {

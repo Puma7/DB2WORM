@@ -4580,6 +4580,19 @@ async fn servers_page_shows_what_each_server_can_know() {
     set_due(5);
     report(Utc::now(), &[]);
     assert!(get("en").await.contains("The stored backups are fine."));
+    std::fs::write(
+        data_dir.join("watcher_status.json"),
+        serde_json::json!({
+            "checked_at_utc": Utc::now(),
+            "healthy": true,
+            "contents_not_checked": true,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let unchecked = get("en").await;
+    assert!(unchecked.contains("does not check the contents"));
+    assert!(!unchecked.contains("The stored backups are fine."));
     report(Utc::now(), &["broken archive"]);
     assert!(get("en").await.contains("It reports 1 problem(s)"));
     report(Utc::now() - chrono::Duration::days(4), &[]);
