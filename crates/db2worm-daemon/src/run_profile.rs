@@ -40,6 +40,8 @@ pub const PHASE_RESTORE_DIFF: &str = "restore_diff";
 pub const PHASE_RESTORE_LOG: &str = "restore_log";
 /// All pages of a full backup are written; SQL Server still completes the restore.
 pub const PHASE_RESTORE_FINISH: &str = "restore_finish";
+/// Restore of a database whose steps are not known, or not known yet.
+pub const PHASE_RESTORING_DB: &str = "restoring_db";
 pub const PHASE_CHECKDB: &str = "checkdb";
 pub const PHASE_UPLOADING: &str = "uploading";
 pub const PHASE_VERIFYING_REMOTE: &str = "verifying_remote";
@@ -272,7 +274,7 @@ impl RunProfile {
                         PHASE_RESTORE_FULL,
                         PHASE_RESTORE_DIFF,
                         PHASE_CHECKDB,
-                        "restoring_db",
+                        PHASE_RESTORING_DB,
                     ]
                     .contains(&step.phase.as_str())
                 }))
@@ -340,6 +342,13 @@ impl Recording {
     fn enter(&mut self, phase: &str, now_ms: u64) {
         if let Some(step) = self.profile.steps.get_mut(self.current) {
             if step.phase == phase && step.database == self.database {
+                return;
+            }
+            let is_named_now = step.phase == PHASE_RESTORING_DB
+                && step.database == self.database
+                && [PHASE_RESTORE_FULL, PHASE_RESTORE_DIFF, PHASE_RESTORE_LOG].contains(&phase);
+            if is_named_now {
+                step.phase = phase.to_string();
                 return;
             }
             // `end_step` may have closed it already.
@@ -866,6 +875,8 @@ mod tests {
         );
 
         let mut sync = Recording::new(test, RunKind::Standby, None, Utc::now());
+        // The restore is announced before its first backup is known.
+        sync.enter(PHASE_RESTORING_DB, 5);
         sync.enter(PHASE_RESTORE_LOG, 10);
         sync.finish("completed", 20);
         assert!(sync.profile.is_minor());
@@ -874,6 +885,12 @@ mod tests {
         sync.profile.state = "completed".to_string();
         sync.enter(PHASE_CHECKDB, 30);
         assert!(!sync.profile.is_minor());
+
+        // PostgreSQL restores the whole database without reporting steps.
+        let mut dump = Recording::new(test, RunKind::Standby, None, Utc::now());
+        dump.enter(PHASE_RESTORING_DB, 5);
+        dump.finish("completed", 20);
+        assert!(!dump.profile.is_minor());
     }
 
     #[test]
