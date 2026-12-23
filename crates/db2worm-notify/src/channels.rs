@@ -10,6 +10,7 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use crate::chat::{WebhookTarget, with_delivery_confirmation};
 use crate::dedup::DEFAULT_REMINDER_HOURS;
 use crate::error::NotifyError;
 
@@ -400,6 +401,36 @@ fn classify_reqwest_error(safe_host: String, err: reqwest::Error) -> NotifyError
     }
 }
 
+async fn post_webhook(
+    http: &reqwest::Client,
+    url: reqwest::Url,
+    target: WebhookTarget,
+    safe_host: String,
+    msg: &NotificationMessage,
+) -> Result<(), NotifyError> {
+    let url = with_delivery_confirmation(url, target);
+    let resp = match http.post(url).json(&target.payload(msg)).send().await {
+        Ok(resp) => resp,
+        Err(err) => return Err(classify_reqwest_error(safe_host, err)),
+    };
+    if resp.status().is_success() {
+        info!(operation_id = %msg.operation_id, host = %safe_host, "Webhook alert delivered");
+        return Ok(());
+    }
+    let status = resp.status().as_u16();
+    warn!(operation_id = %msg.operation_id, host = %safe_host, status, "Webhook returned non-2xx status");
+    Err(match target.service_name() {
+        // 408 and 429 say nothing about the link; the next run tries again.
+        Some(service) if resp.status().is_client_error() && !matches!(status, 408 | 429) => {
+            NotifyError::ChatRejected { service, status }
+        }
+        _ => NotifyError::HttpStatus {
+            host: safe_host,
+            status,
+        },
+    })
+}
+
 pub struct Notifier {
     config: NotifyConfig,
 }
@@ -455,36 +486,18 @@ impl Notifier {
                             continue;
                         }
                     };
-                let payload = serde_json::json!({
-                    "text": format!("[{}] {} (operation_id={})\n{}", msg.severity, msg.title, msg.operation_id, msg.body),
-                    "severity": msg.severity,
-                    "title": msg.title,
-                    "body": msg.body,
-                    "operation_id": msg.operation_id.to_string(),
-                });
-                let http = match shared_http_client(self.config.allow_insecure_local_urls) {
-                    Ok(c) => c,
-                    Err(err) => {
-                        errors.push(err);
-                        continue;
-                    }
+                let target = WebhookTarget::of(&url);
+                if target == WebhookTarget::RetiredTeamsConnector {
+                    errors.push(NotifyError::RetiredTeamsConnector);
+                    continue;
+                }
+                let sent = match shared_http_client(self.config.allow_insecure_local_urls) {
+                    Ok(http) => post_webhook(http, url, target, safe_host, msg).await,
+                    Err(err) => Err(err),
                 };
-                match http.post(url).json(&payload).send().await {
-                    Ok(resp) if resp.status().is_success() => {
-                        delivered += 1;
-                        info!(operation_id = %msg.operation_id, host = %safe_host, "Webhook alert delivered");
-                    }
-                    Ok(resp) => {
-                        let status = resp.status().as_u16();
-                        warn!(operation_id = %msg.operation_id, host = %safe_host, status, "Webhook returned non-2xx status");
-                        errors.push(NotifyError::HttpStatus {
-                            host: safe_host,
-                            status,
-                        });
-                    }
-                    Err(err) => {
-                        errors.push(classify_reqwest_error(safe_host, err));
-                    }
+                match sent {
+                    Ok(()) => delivered += 1,
+                    Err(err) => errors.push(err),
                 }
             }
             (delivered, errors)
@@ -857,5 +870,89 @@ async fn send_telegram(
             let classified = classify_reqwest_error(safe_host, err);
             (0, vec![NotifyError::Telegram(classified.to_string())])
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod chat_delivery_tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    fn message() -> NotificationMessage {
+        NotificationMessage {
+            operation_id: OperationId::new(),
+            severity: "CRITICAL".to_string(),
+            title: "Alert".to_string(),
+            body: "Detail".to_string(),
+        }
+    }
+
+    /// Answers one request with `status` and returns the delivery result and the request line.
+    async fn deliver(target: WebhookTarget, status: u16) -> (Result<(), NotifyError>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 8192];
+            let read = sock.read(&mut buf).await.unwrap();
+            let resp =
+                format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&buf[..read])
+                .lines()
+                .next()
+                .unwrap()
+                .to_string()
+        });
+        let url = reqwest::Url::parse(&format!("http://{addr}/hook")).unwrap();
+        let http = shared_http_client(true).unwrap();
+        let result = post_webhook(http, url, target, "host".to_string(), &message()).await;
+        (result, server.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn chat_services_name_a_rejected_link_but_not_a_temporary_error() {
+        let (result, request) = deliver(WebhookTarget::Discord, 204).await;
+        assert!(result.is_ok());
+        assert!(request.starts_with("POST /hook?wait=true "), "{request}");
+
+        let (result, _) = deliver(WebhookTarget::Slack, 404).await;
+        assert!(matches!(
+            result,
+            Err(NotifyError::ChatRejected {
+                service: "Slack",
+                status: 404
+            })
+        ));
+        for (target, status) in [
+            (WebhookTarget::Slack, 429),
+            (WebhookTarget::Slack, 408),
+            (WebhookTarget::Teams, 503),
+            (WebhookTarget::Generic, 404),
+        ] {
+            let (result, _) = deliver(target, status).await;
+            assert!(
+                matches!(result, Err(NotifyError::HttpStatus { status: s, .. }) if s == status),
+                "{target:?} {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_teams_links_are_reported_without_a_request() {
+        let notifier = Notifier::new(NotifyConfig {
+            webhook_urls: vec!["https://firma.webhook.office.com/webhookb2/secret".to_string()],
+            ..Default::default()
+        })
+        .unwrap();
+        let report = notifier.dispatch_report(&message()).await;
+        assert_eq!(report.delivered_count, 0);
+        assert!(matches!(
+            report.errors[..],
+            [NotifyError::RetiredTeamsConnector]
+        ));
     }
 }

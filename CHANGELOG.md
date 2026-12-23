@@ -5,7 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Alerts to Microsoft Teams, Slack and Discord (Beta) (`db2worm-notify`, `db2worm-daemon`, `db2worm-watch`):** Enter the webhook link of a channel in the existing webhook field. DB2WORM recognizes the service by the link and sends a message in its format. Before, every webhook received the same general format, which Teams and Discord cannot show. The settings and the setup wizard explain how to get the link, the test names the services, and a rejected link gets a clear message with the next step. Old Teams links (`webhook.office.com`), which Microsoft switched off in May 2026, are named as such.
+- **Beta Label (`db2worm-daemon`):** Features that are built in but not fully supported yet carry a "Beta" label in the interface and are listed under "Beta Features" in the README.
+
 ### Changed
+- **Webhooks to Slack and Power Automate (`db2worm-notify`):** Links to `hooks.slack.com` and `*.api.powerplatform.com` no longer receive the general JSON fields (`severity`, `title`, `body`, `operation_id`), but the message format of Slack and Teams. A Power Automate flow of your own that reads these fields must be adapted. All other webhooks stay as they were.
 - **Faster `.lzl` Backups (`db2worm-archiver`):** DB2WORM read the whole backup once for its checksum before LZLab started to pack it. With more than one CPU thread the checksum is now calculated while LZLab packs. Afterwards LZLab reads the finished archive back and compares every byte of its content with that checksum, as before. Hashing the archive and its repair data and opening the archive again also run at the same time. No check was removed, and the archives stay the same byte for byte. On a test machine with 4 cores this took 20 % less time for 2 GiB and 30 % less for 256 MiB. With one thread everything still runs one after the other. In the history the steps are now called "Compress" and "Check the archive".
 - **Fixed Checks No Longer Projected (`db2worm-daemon`):** After packing, DB2WORM opens a large `.lzl` archive in eight places, which takes the same time for any size. The compression benchmark multiplied that time by the size of the database, so LZLab looked too slow, most of all with many threads. Results from earlier versions are not comparable.
 
