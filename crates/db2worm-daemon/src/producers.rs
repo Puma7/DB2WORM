@@ -1365,11 +1365,21 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
 
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
         let (mut client, _) = self.take_or_connect_mssql().await?;
-        let res = client.run_checkdb(db_name).await.map_err(|e| e.to_string());
-        if res.is_ok() {
-            self.return_mssql(client).await;
+        match client.run_checkdb(db_name).await {
+            Ok(report) => {
+                self.return_mssql(client).await;
+                Ok(report)
+            }
+            Err(err) => {
+                let login = client.server_banner().await.map(|(_, login, _)| login);
+                let login =
+                    login.unwrap_or_else(|_| self.conn.username.clone().unwrap_or_default());
+                Err(db2worm_db_mssql::explain_checkdb_error(
+                    &err.to_string(),
+                    &login,
+                ))
+            }
         }
-        res
     }
 
     async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String> {

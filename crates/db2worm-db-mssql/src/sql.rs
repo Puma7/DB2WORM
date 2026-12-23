@@ -208,14 +208,48 @@ pub const VOLUME_FREE_SPACE_QUERY: &str = "SELECT DISTINCT \
     FROM sys.master_files AS mf \
     CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS vs;";
 
-/// Statement for an administrator that allows `login` to restore databases.
+/// Statement for an administrator that gives `login` all rights of a standby or restore login.
+///
+/// The role `dbcreator` is enough for `RESTORE`, but not for `DBCC CHECKDB` afterwards: a restored
+/// database only knows the users of the source server (SQL error 916).
 #[must_use]
 pub fn grant_restore_role_sql(login: &str) -> String {
     format!(
-        "ALTER SERVER ROLE [dbcreator] ADD MEMBER [{}];",
+        "ALTER SERVER ROLE [sysadmin] ADD MEMBER [{}];",
         login.replace(']', "]]")
     )
 }
+
+/// Adds the fix to a `DBCC CHECKDB` error caused by missing rights (SQL errors 916 and 7983).
+#[must_use]
+pub fn explain_checkdb_error(error: &str, login: &str) -> String {
+    if !error.contains("code: 916,") && !error.contains("code: 7983,") {
+        return error.to_string();
+    }
+    format!(
+        "The backup was restored, but the SQL Server login '{login}' may not check it. Next step: run as administrator on this SQL Server: {} [raw: {error}]",
+        grant_restore_role_sql(login)
+    )
+}
+
+/// Script for an administrator that creates the login of a standby server. It can run again: an
+/// existing login gets the new password and the missing rights.
+///
+/// Only names that start with `db2worm` are allowed, so no other application loses its password.
+pub fn standby_login_script(login: &str, password: &str) -> Result<String, MsSqlError> {
+    let plain = login
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !plain || login.len() > 128 || !login.to_ascii_lowercase().starts_with("db2worm") {
+        return Err(MsSqlError::InvalidInput(login.to_string()));
+    }
+    Ok(include_str!("standby_login.sql")
+        .replace("{login}", login)
+        .replace("{password}", &password.replace('\'', "''")))
+}
+
+/// Whether the login can open and check every restored database.
+pub const FULL_CONTROL_QUERY: &str = "SELECT CAST(ISNULL(HAS_PERMS_BY_NAME(NULL, NULL, 'CONTROL SERVER'), 0) AS int) AS full_control;";
 
 /// Free space of the local Windows drives, also of those without a database file, which
 /// [`VOLUME_FREE_SPACE_QUERY`] cannot see.

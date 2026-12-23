@@ -347,6 +347,29 @@ class StandbyTests(PageChecks, LabTestCase):
         page.evaluate("applyHotspareWizard()")
         self.assertEqual([body["checkdb_hour_utc"] for body in sent], [None, 0])
 
+    def test_wizard_sets_up_the_login_without_keeping_the_administrator_password(self):
+        page = self.open("/setup?wizard=hotspare", "de")
+        sent = []
+
+        def answer(route):
+            sent.append(route.request.post_data_json)
+            route.fulfill(json={"ok": True, "summary": "eingerichtet.", "details": [], "operation_id": "op"})
+
+        page.route("**/api/databases/create-standby-login", answer)
+        page.route("**/api/secrets/save", answer)
+        page.evaluate("setW2Step(2)")
+        page.locator("#w2_win_auth").check()
+        page.locator("#w2_admin_pw").fill("admin-secret")
+        page.get_by_role("button", name="Zugang automatisch einrichten").click()
+        expect(page.locator("#w2-db-res")).to_contain_text("eingerichtet. Das Passwort liegt verschlüsselt im Tresor.")
+        created, stored = sent
+        self.assertEqual((created["username"], created["password_once"]), ("sa", "admin-secret"))
+        self.assertEqual(created["new_login"], "db2worm_standby")
+        self.assertEqual(stored["value"], created["new_password"])
+        expect(page.locator("#w2_db_user")).to_have_value("db2worm_standby")
+        expect(page.locator("#w2_admin_pw")).to_have_value("")
+        expect(page.locator("#w2_win_auth")).not_to_be_checked()
+
 
 class SecondServerGuideTests(LabTestCase):
     scenario = "windows-prod-safe-onboarding"

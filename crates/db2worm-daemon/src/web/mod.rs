@@ -1095,6 +1095,15 @@ pub struct DbConnectionRequest {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct CreateStandbyLoginRequest {
+    /// SQL Server and administrator login. Its password is used once and never stored.
+    #[serde(flatten)]
+    pub admin: DbConnectionRequest,
+    pub new_login: String,
+    pub new_password: String,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct SmtpTestRequest {
     pub csrf_token: Option<String>,
     pub host: Option<String>,
@@ -2154,6 +2163,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/databases/test",
             post(test_database_connection_handler),
+        )
+        .route(
+            "/api/databases/create-standby-login",
+            post(create_standby_login_handler),
         )
         .route("/api/databases/discover", post(discover_databases_handler))
         .route("/api/worm/estimate", post(worm_estimate_api_handler))

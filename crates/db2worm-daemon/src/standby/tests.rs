@@ -8302,7 +8302,7 @@ async fn failing_rebuild_neither_downloads_in_a_loop_nor_blocks_a_manual_retry()
     let (action, err) = sync(&wrong).await;
     assert_eq!(action, "full_reseed");
     assert!(
-        err.contains(r"ALTER SERVER ROLE [dbcreator] ADD MEMBER [NT AUTHORITY\SYSTEM];"),
+        err.contains(r"ALTER SERVER ROLE [sysadmin] ADD MEMBER [NT AUTHORITY\SYSTEM];"),
         "{err}"
     );
     assert_eq!(failures(), None);

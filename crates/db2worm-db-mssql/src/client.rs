@@ -13,7 +13,7 @@ use crate::config::{DEFAULT_MSSQL_PORT, MsSqlAuth, MsSqlConfig};
 use crate::error::MsSqlError;
 use crate::sql::{
     CheckDbIssue, CheckDbReport, DB_FILE_ALLOCATIONS_QUERY, DatabaseInfo, FIXED_DRIVES_QUERY,
-    ForeignBackupRecord, MSDB_BACKUP_FILELIST_QUERY, MSDB_BACKUP_HEADER_QUERY,
+    FULL_CONTROL_QUERY, ForeignBackupRecord, MSDB_BACKUP_FILELIST_QUERY, MSDB_BACKUP_HEADER_QUERY,
     MSDB_METADATA_PERMS_QUERY, MsSqlBackupOptions, MsSqlDbFileAllocation, MsSqlMetadataPermissions,
     MsSqlVolumeInfo, SERVER_UTC_OFFSET_COLUMN, SERVER_UTC_OFFSET_QUERY, SqlCompressionArg,
     SqlServiceInfo, TargetDbState, VOLUME_FREE_SPACE_QUERY, build_foreign_backups_query,
@@ -21,7 +21,7 @@ use crate::sql::{
     build_mssql_kick_sessions_sql, build_mssql_mark_restore_test_sql, build_mssql_promote_sql,
     build_sql_like_prefix_pattern, convert_backup_window_to_utc, decode_backup_type_code,
     decode_msdb_backup_type_char, derive_linux_volume_dir, evaluate_checkdb_rows,
-    is_checkdb_corruption_row, quote_ident, quote_literal,
+    grant_restore_role_sql, is_checkdb_corruption_row, quote_ident, quote_literal,
 };
 
 /// How sure it is that SQL Server finished a `BACKUP` when the commit hook runs.
@@ -1090,6 +1090,33 @@ impl MsSqlClient {
         }
         let (_, login, _) = self.server_banner().await?;
         Ok(Some(login))
+    }
+
+    /// Statement that an administrator must run before the current login can restore databases and
+    /// check them, or `None` when nothing is missing.
+    pub async fn missing_restore_grant(&mut self) -> Result<Option<String>, MsSqlError> {
+        let (_, login, _) = self.server_banner().await?;
+        let timeout_secs = self.metadata_timeout.as_secs();
+        let query = async {
+            self.inner
+                .simple_query(FULL_CONTROL_QUERY)
+                .await?
+                .into_row()
+                .await
+        };
+        let row = match tokio::time::timeout(self.metadata_timeout, query).await {
+            Ok(row) => row?,
+            Err(_) => {
+                self.cancel_timed_out_query().await;
+                return Err(MsSqlError::Timeout {
+                    operation: "missing_restore_grant".to_string(),
+                    timeout_secs,
+                });
+            }
+        }
+        .ok_or_else(|| MsSqlError::MissingBackupHeader("missing_restore_grant".to_string()))?;
+        let full_control = row.try_get::<i32, _>("full_control")? == Some(1);
+        Ok((!full_control).then(|| grant_restore_role_sql(&login)))
     }
 
     /// Queries free and total bytes on SQL Server database volumes via `sys.dm_os_volume_stats`.

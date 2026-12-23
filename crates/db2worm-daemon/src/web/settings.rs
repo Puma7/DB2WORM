@@ -3615,16 +3615,15 @@ pub(super) async fn test_database_connection_handler(
                 say!(ui_locale, "Sichtbare Datenbanken: {}", "Visible databases: {}", dbs.len()),
             ];
             if req.for_restore == Some(true)
-                && let Some(login) = client
-                    .login_without_restore_rights()
+                && let Some(sql) = client
+                    .missing_restore_grant()
                     .await
                     .map_err(|e| e.to_string())?
             {
-                let sql = db2worm_db_mssql::grant_restore_role_sql(&login);
                 return Err(say!(
                     ui_locale,
-                    "Die Verbindung klappt, aber der Benutzer '{login}' darf keine Datenbanken wiederherstellen: Ihm fehlt die Serverrolle dbcreator. Führe auf diesem SQL Server als Administrator aus: {sql}",
-                    "The connection works, but the login '{login}' may not restore databases: it lacks the server role dbcreator. Run as administrator on this SQL Server: {sql}"
+                    "Die Verbindung klappt, aber dem Benutzer '{login}' fehlen Rechte: Er kann Datenbanken nicht einspielen und danach prüfen. Klicke auf „Zugang automatisch einrichten“ oder führe auf diesem SQL Server als Administrator aus: {sql}",
+                    "The connection works, but the login '{login}' lacks rights: it cannot restore databases and check them afterwards. Click \"Set up access automatically\" or run as administrator on this SQL Server: {sql}"
                 ));
             }
             if let Some(db_name) = &conn.database_name {
@@ -3802,6 +3801,121 @@ pub(super) async fn test_database_connection_handler(
             })
             .into_response()
         }
+    }
+}
+
+/// Creates the login of a standby server with an administrator login that is used once and not stored.
+pub(super) async fn create_standby_login_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateStandbyLoginRequest>,
+) -> Response {
+    if let Err(err) = verify_mutating_request(&state, &headers, req.admin.csrf_token.as_deref()) {
+        return err.into_response();
+    }
+    let op_id = OperationId::new();
+    let cfg = state.config_snapshot();
+    let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+    let login = req.new_login.trim();
+    let result = create_standby_login(&cfg, &req, login, ui_locale).await;
+    let redact = |text: &str| {
+        let text = redact_secret(text, Some(&SecretString::new(req.new_password.clone())));
+        let admin_password = req.admin.password_once.clone().map(SecretString::new);
+        redact_secret(&text, admin_password.as_ref())
+    };
+    let (event, ok, summary) = match result {
+        Ok(()) => {
+            let summary = say!(
+                ui_locale,
+                "Der Benutzer '{login}' ist eingerichtet und hat alle nötigen Rechte.",
+                "The login '{login}' is set up and has all rights it needs."
+            );
+            let event = AuditEvent::success(op_id, "databases.create_login", summary.clone());
+            (event, true, summary)
+        }
+        Err(err) => {
+            let summary = redact(&err);
+            let event = AuditEvent::failure(
+                op_id,
+                "databases.create_login",
+                "E_DB_CREATE_LOGIN",
+                summary.clone(),
+            );
+            (event, false, summary)
+        }
+    };
+    {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cat.record_audit_event(&event);
+    }
+    Json(DbTestResponse {
+        ok,
+        summary,
+        details: Vec::new(),
+        operation_id: op_id.to_string(),
+    })
+    .into_response()
+}
+
+async fn create_standby_login(
+    cfg: &DaemonConfig,
+    req: &CreateStandbyLoginRequest,
+    login: &str,
+    ui_locale: Locale,
+) -> Result<(), String> {
+    let script = db2worm_db_mssql::standby_login_script(login, &req.new_password)
+        .map_err(|_| {
+            say!(
+                ui_locale,
+                "Der Name '{login}' geht nicht: Er muss mit db2worm beginnen und darf nur Buchstaben, Ziffern, _ und - enthalten.",
+                "The name '{login}' is not allowed: it must start with db2worm and contain only letters, digits, _ and -."
+            )
+        })?;
+    let mut conn = resolve_db_connection_request(cfg, &req.admin, ui_locale)?;
+    if conn.engine != DatabaseEngine::MsSql || conn.password.is_none() {
+        return Err(say!(
+            ui_locale,
+            "Bitte Benutzer und Passwort eines Administrators des SQL Servers angeben.",
+            "Enter the user name and password of an administrator of the SQL Server."
+        ));
+    }
+    let mut admin = MsSqlClient::connect(&build_mssql_ui_config(&conn, ui_locale)?)
+        .await
+        .map_err(|e| match e.to_string() {
+            // SQL Server error 18456: login failed.
+            err if err.contains("18456") => say!(
+                ui_locale,
+                "Die Anmeldung als Administrator wurde abgelehnt: Das Passwort ist falsch, oder der Benutzer ist auf diesem SQL Server deaktiviert.",
+                "The administrator sign-in was rejected: the password is wrong, or the login is disabled on this SQL Server."
+            ),
+            err => err,
+        })?;
+    let (_, admin_login, is_admin) = admin.server_banner().await.map_err(|e| e.to_string())?;
+    if !is_admin {
+        return Err(say!(
+            ui_locale,
+            "'{admin_login}' ist kein Administrator dieses SQL Servers (Serverrolle sysadmin). Nimm zum Beispiel den Benutzer sa.",
+            "'{admin_login}' is not an administrator of this SQL Server (server role sysadmin). Use the login sa, for example."
+        ));
+    }
+    admin
+        .execute_sql_batch(&script)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    conn.username = Some(login.to_string());
+    conn.password = Some(SecretString::new(req.new_password.clone()));
+    let mut created = MsSqlClient::connect(&build_mssql_ui_config(&conn, ui_locale)?)
+        .await
+        .map_err(|e| e.to_string())?;
+    match created.missing_restore_grant().await {
+        Ok(None) => Ok(()),
+        Ok(Some(sql)) => Err(say!(
+            ui_locale,
+            "Dem Benutzer '{login}' fehlen noch Rechte: {sql}",
+            "The login '{login}' still lacks rights: {sql}"
+        )),
+        Err(err) => Err(err.to_string()),
     }
 }
 

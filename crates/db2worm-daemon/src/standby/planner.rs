@@ -605,7 +605,7 @@ pub(super) async fn ensure_mssql_restore_rights(
 
 fn missing_restore_rights_error(login: &str) -> String {
     format!(
-        "SQL Server login '{login}' may not restore databases: the server role dbcreator is missing. Next step: run as administrator on this SQL Server: {}",
+        "SQL Server login '{login}' may not restore databases. Next step: run as administrator on this SQL Server: {}",
         db2worm_db_mssql::grant_restore_role_sql(login)
     )
 }
@@ -979,7 +979,7 @@ pub fn validate_mssql_restore_volume_space_with_existing(
         };
         let Some(vol) = match_mssql_volume(target_dir, volumes) else {
             return Err(format!(
-                "Cannot verify SQL Server free space for restore target directory '{target_dir}': SQL Server reports no matching volume (check that the directory exists on this server and that the login has the server role dbcreator) — aborting before RESTORE"
+                "Cannot verify SQL Server free space for restore target directory '{target_dir}': SQL Server reports no matching volume (check that the directory exists on this server and that the login has the server role sysadmin) — aborting before RESTORE"
             ));
         };
         // On Linux SQL Server (`is_linux_path_fallback = true`), `sys.dm_os_volume_stats` returns

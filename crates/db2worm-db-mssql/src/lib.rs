@@ -29,9 +29,9 @@ pub use sql::{
     build_mssql_restore_step_sql, build_mssql_restore_step_sql_with_checksum,
     build_relocate_dest_path, build_relocate_file_stem, build_sql_like_prefix_pattern,
     convert_backup_window_to_utc, decode_backup_type_code, decode_msdb_backup_type_char,
-    derive_linux_volume_dir, evaluate_checkdb_rows, format_mssql_actionable_error,
-    grant_restore_role_sql, is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident,
-    quote_literal,
+    derive_linux_volume_dir, evaluate_checkdb_rows, explain_checkdb_error,
+    format_mssql_actionable_error, grant_restore_role_sql, is_checkdb_corruption_row,
+    naive_server_local_to_utc, quote_ident, quote_literal, standby_login_script,
 };
 
 #[cfg(test)]
@@ -41,6 +41,27 @@ mod tests {
     use db2worm_core::BackupKind;
 
     use super::*;
+
+    #[test]
+    fn checkdb_errors_from_missing_rights_name_the_fix() {
+        let denied = "Token error: 'no access' (code: 916, state: 2, class: 14)";
+        let explained = explain_checkdb_error(denied, "a]b");
+        assert!(explained.contains("ALTER SERVER ROLE [sysadmin] ADD MEMBER [a]]b];"));
+        assert!(explained.contains(denied));
+        let other = "Token error: 'disk' (code: 9160, state: 1, class: 16)";
+        assert_eq!(explain_checkdb_error(other, "x"), other);
+    }
+
+    #[test]
+    fn standby_login_script_quotes_the_password_and_spares_foreign_logins() {
+        let sql = standby_login_script("db2worm_standby2", "a'b").unwrap();
+        assert!(sql.starts_with("USE [master];"));
+        assert!(sql.contains("CREATE LOGIN [db2worm_standby2] WITH PASSWORD = N'a''b';"));
+        assert!(!sql.contains('{'));
+        for login in ["sa", "", "erp", "db2worm]; DROP LOGIN [sa", "db2worm'"] {
+            assert!(standby_login_script(login, "x").is_err(), "{login}");
+        }
+    }
 
     #[test]
     fn quotes_sql_identifiers_literals_and_validates_tls_and_header_decoders() {
