@@ -5,7 +5,8 @@ use std::path::PathBuf;
 
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
-    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, available_space_bytes, required_staging_bytes,
+    BackupKind, DatabaseEngine, DiskGuardConfig, GIB, available_space_bytes, is_system_database,
+    required_staging_bytes,
 };
 
 use crate::config::DaemonConfig;
@@ -13,7 +14,7 @@ use crate::jobs::{
     ArchiveFormat, BackupJobConfig, DatabaseSelectionMode, DbmsConnectionConfig,
     estimate_daemon_worm_locked_space,
 };
-use crate::pipeline::cloud_sync_service;
+use crate::pipeline::{CopyDatabase, cloud_sync_service, databases_in_copy_folder};
 use crate::producers::build_source_id;
 
 /// Working space as a percentage of the database size: the native backup plus its archive.
@@ -195,9 +196,12 @@ pub struct CopyFolderNeed {
     pub days: u32,
     pub required_bytes: u64,
     pub available_bytes: Option<u64>,
+    /// The limit of the job in GB, if the copies need more than that.
+    pub exceeded_max_gb: Option<u32>,
 }
 
-/// `None` without a copy folder, without a limit in days or before any size is known.
+/// `None` without a copy folder, without a limit in days or before any size is known, and for an
+/// emergency folder, which stays empty as long as the uploads work.
 #[must_use]
 pub fn copy_folder_need(
     cfg: &DaemonConfig,
@@ -205,24 +209,87 @@ pub fn copy_folder_need(
     catalog: Option<&CatalogStore>,
     benchmarks: &[crate::CompressionBenchmarkRecord],
 ) -> Option<CopyFolderNeed> {
-    let target = job.options.local_copy_target()?;
+    let target = job
+        .options
+        .local_copy_target()
+        .filter(|target| !target.only_on_failure)?;
     let days = target.retention_days.filter(|d| *d > 0)?;
-    // The same arithmetic as for files locked on the NAS: everything of the last `days` days.
-    let mut only_job = cfg.clone();
-    only_job.databases.clear();
-    only_job.jobs = vec![BackupJobConfig {
-        enabled: true,
-        ..job.clone()
-    }];
-    only_job.storage.worm_lock_days = days;
-    let required_bytes = estimate_daemon_worm_locked_space(&only_job, None, catalog, benchmarks)
-        .estimate
-        .estimated_locked_bytes;
+    let diff_log_days = target
+        .diff_log_retention_days
+        .filter(|d| *d > 0)
+        .map_or(days, |d| d.min(days));
+    // The same arithmetic as for files locked on the NAS: everything of the last days.
+    let bytes_of = |days: u32, has_diff_and_log: bool| {
+        let mut only_job = cfg.clone();
+        only_job.databases.clear();
+        let mut copied = BackupJobConfig {
+            enabled: true,
+            ..job.clone()
+        };
+        copied.schedule.diff_enabled &= has_diff_and_log && target.takes(BackupKind::Diff);
+        copied.schedule.log_enabled &= has_diff_and_log && target.takes(BackupKind::Log);
+        only_job.jobs = vec![copied];
+        only_job.storage.worm_lock_days = days;
+        estimate_daemon_worm_locked_space(&only_job, None, catalog, benchmarks)
+            .estimate
+            .estimated_locked_bytes
+    };
+    let mut required_bytes = bytes_of(diff_log_days, true);
+    if diff_log_days < days {
+        required_bytes = required_bytes
+            .saturating_sub(bytes_of(diff_log_days, false))
+            .saturating_add(bytes_of(days, false));
+    }
     (required_bytes > 0).then(|| CopyFolderNeed {
         days,
         required_bytes,
         available_bytes: available_space_bytes(&target.root).ok(),
+        exceeded_max_gb: target
+            .max_gb
+            .filter(|gb| *gb > 0 && u64::from(*gb) * GIB < required_bytes),
     })
+}
+
+/// The databases of a job, as their copies name them.
+#[must_use]
+pub(crate) fn copied_databases(cfg: &DaemonConfig, job: &BackupJobConfig) -> Vec<CopyDatabase> {
+    let Some(conn) = cfg
+        .connections
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(&job.connection_id))
+    else {
+        return Vec::new();
+    };
+    let names = match job.selection_mode {
+        DatabaseSelectionMode::Selected => job.selected_databases.clone(),
+        // The catalog does not know databases whose backups never reached the storage.
+        DatabaseSelectionMode::AllNonSystem => {
+            let Some(target) = job.options.local_copy_target() else {
+                return Vec::new();
+            };
+            let server = conn.to_database_target("", &job.options);
+            let mut found = databases_in_copy_folder(&target);
+            found.retain(|db| {
+                db.engine == server.engine
+                    && !is_system_database(db.engine, &db.name)
+                    && db.source_id.as_deref().is_some_and(|source| {
+                        source.eq_ignore_ascii_case(&build_source_id(&server, &db.name))
+                    })
+            });
+            return found;
+        }
+    };
+    names
+        .into_iter()
+        .map(|name| {
+            let target = conn.to_database_target(&name, &job.options);
+            CopyDatabase {
+                engine: target.engine,
+                source_id: Some(build_source_id(&target, &name)),
+                name,
+            }
+        })
+        .collect()
 }
 
 /// The cloud service that gets readable database contents, because the copy is not encrypted.
@@ -238,6 +305,7 @@ pub fn unencrypted_cloud_copy(job: &BackupJobConfig) -> Option<&'static str> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+    use crate::pipeline::LocalCopyContent;
 
     fn setup(selected: &[&str]) -> (tempfile::TempDir, DaemonConfig) {
         let dir = tempfile::tempdir().unwrap();
@@ -354,6 +422,60 @@ mod tests {
     }
 
     #[test]
+    fn a_job_for_all_databases_finds_copies_that_the_catalog_does_not_know() {
+        let (dir, mut cfg) = setup(&["shop"]);
+        let root = dir.path().join("copies");
+        cfg.jobs[0].options.local_backup_copy_dir = Some(root.clone());
+        let target = cfg.connections[0].to_database_target("shop", &cfg.jobs[0].options);
+        let add = |name: &str, source_id: String| {
+            let created = chrono::Utc::now();
+            let backup_id = db2worm_core::BackupId::new();
+            let base = db2worm_core::BackupManifest::build_base_name(
+                name,
+                BackupKind::Full,
+                created,
+                backup_id,
+            );
+            let manifest: db2worm_core::BackupManifest =
+                serde_json::from_value(serde_json::json!({
+                    "schema_version": db2worm_core::MANIFEST_SCHEMA_VERSION,
+                    "backup_id": backup_id,
+                    "engine": "mssql",
+                    "database_name": name,
+                    "backup_kind": BackupKind::Full,
+                    "is_copy_only": true,
+                    "created_at_utc": created,
+                    "created_at_epoch": created.timestamp(),
+                    "archive_file_name": format!("{base}.7z"),
+                    "archive_size_bytes": 1,
+                    "archive_sha256": "0".repeat(64),
+                    "original_file_name": "x.bak",
+                    "original_size_bytes": 1,
+                    "encrypted": false,
+                    "header_encrypted": false,
+                    "compression_level": 1,
+                    "server_free_bytes": 1,
+                    "worm_level_at_upload": db2worm_core::WormProtectionLevel::Standard,
+                    "tool_version": "1.0.0",
+                    "source_id": source_id,
+                }))
+                .unwrap();
+            let folder = root.join(name).join("FULL");
+            std::fs::create_dir_all(&folder).unwrap();
+            let json = manifest.to_pretty_json().unwrap();
+            std::fs::write(folder.join(manifest.manifest_file_name()), json).unwrap();
+        };
+        add("shop", build_source_id(&target, "shop"));
+        // Copied by another job that selects it.
+        add("master", build_source_id(&target, "master"));
+        add("erp", "mssql:other:default:-:erp".to_string());
+        let selected = copied_databases(&cfg, &cfg.jobs[0]);
+        assert_eq!(selected.len(), 1);
+        cfg.jobs[0].selection_mode = DatabaseSelectionMode::AllNonSystem;
+        assert_eq!(copied_databases(&cfg, &cfg.jobs[0]), selected);
+    }
+
+    #[test]
     fn copy_folder_needs_a_limit_and_encryption_for_the_cloud() {
         let (dir, mut cfg) = setup(&["shop"]);
         let root = dir.path().join("OneDrive");
@@ -374,6 +496,28 @@ mod tests {
         assert_eq!(both.days, 14);
         assert!(both.required_bytes > week.required_bytes);
         assert!(both.available_bytes.is_some());
+
+        // Test mode makes full backups only.
+        cfg.mode = crate::config::OperatingMode::Production;
+        let both = need(&cfg).unwrap();
+        cfg.jobs[0].options.local_copy_retention_days = Some(7);
+        let week = need(&cfg).unwrap();
+        cfg.jobs[0].options.local_copy_retention_days = Some(14);
+        let with = |change: &dyn Fn(&mut crate::jobs::JobOptionsConfig)| {
+            let mut changed = cfg.clone();
+            change(&mut changed.jobs[0].options);
+            need(&changed)
+        };
+        let shorter_logs = with(&|o| o.local_copy_diff_log_retention_days = Some(7)).unwrap();
+        assert!(shorter_logs.required_bytes < both.required_bytes);
+        assert!(shorter_logs.required_bytes > week.required_bytes);
+        let only_full = with(&|o| o.local_copy_content = LocalCopyContent::FullOnly).unwrap();
+        assert!(only_full.required_bytes < shorter_logs.required_bytes);
+        assert_eq!(both.exceeded_max_gb, None);
+        let limited = with(&|o| o.local_copy_max_gb = Some(1)).unwrap();
+        assert_eq!(limited.exceeded_max_gb, Some(1));
+        assert_eq!(with(&|o| o.local_copy_only_on_failure = true), None);
+
         cfg.jobs[0].compression.encrypt = true;
         assert_eq!(unencrypted_cloud_copy(&cfg.jobs[0]), None);
     }

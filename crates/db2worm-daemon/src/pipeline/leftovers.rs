@@ -210,7 +210,10 @@ pub(super) async fn adopt_leftovers(
             lzlab_threads: lzlab.and_then(|lz| lz.config().max_threads),
             recovery_parity_k: opts.recovery_parity_k,
             manifest: None,
-            local_copy: opts.local_copy.clone(),
+            local_copy: opts
+                .local_copy
+                .clone()
+                .filter(|t| t.takes(left.marker.backup_kind)),
             server_free_bytes: check_available_space(&left.dir, 0)
                 .map(|disk| disk.available_bytes)
                 .unwrap_or_default(),
@@ -340,6 +343,8 @@ mod tests {
         position: AtomicI64,
         full_position: AtomicI64,
         is_readable: bool,
+        /// Signalled once a backup that never returns has written its file.
+        hangs: tokio::sync::Notify,
     }
 
     impl FakeServer {
@@ -348,6 +353,7 @@ mod tests {
                 source_id: "mssql:sql1:default:-:shop",
                 next: Mutex::new(Outcome::Works),
                 position: AtomicI64::new(1),
+                hangs: tokio::sync::Notify::new(),
                 full_position: AtomicI64::new(0),
                 is_readable: true,
             }
@@ -425,6 +431,7 @@ mod tests {
             std::fs::write(&path, format!("{} {position} {full}", kind.as_str()))?;
             let outcome = std::mem::replace(&mut *self.next.lock().unwrap(), Outcome::Works);
             if outcome == Outcome::NeverReturns {
+                self.hangs.notify_one();
                 std::future::pending::<()>().await;
             }
             on_committed(path.clone());
@@ -503,6 +510,7 @@ mod tests {
                     root,
                     subfolder_per_database: true,
                     retention_days: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             };
@@ -522,9 +530,10 @@ mod tests {
                 &opts,
             );
             if outcome == Outcome::NeverReturns {
-                let limit = std::time::Duration::from_millis(500);
-                assert!(tokio::time::timeout(limit, run).await.is_err());
-                return Ok(());
+                tokio::select! {
+                    _ = run => panic!("the backup returned"),
+                    () = self.server.hangs.notified() => return Ok(()),
+                }
             }
             run.await.map(|_| ())
         }

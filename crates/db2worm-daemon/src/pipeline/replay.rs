@@ -1565,7 +1565,8 @@ pub async fn replay_pending_uploads_filtered(
             ));
         }
 
-        if let Some(target) = rec.local_copy.take()
+        // The upload just worked, so an emergency folder has nothing to do.
+        if let Some(target) = rec.local_copy.take().filter(|t| !t.only_on_failure)
             && let Err(detail) = write_local_copy(
                 cfg,
                 rec.staging_dir.parent(),
