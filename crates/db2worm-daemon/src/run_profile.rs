@@ -759,12 +759,18 @@ mod tests {
 
     #[test]
     fn the_meter_sees_work_of_this_process() {
+        let work = |ms| {
+            let until = Instant::now() + Duration::from_millis(ms);
+            let mut x = 0u64;
+            while Instant::now() < until {
+                x = std::hint::black_box(x.wrapping_add(1));
+            }
+        };
+        // sysinfo reports 0 % once for a process that had no CPU time yet, such as a test process
+        // that has just started.
+        work(100);
         let mut meter = LoadMeter::new();
-        let until = Instant::now() + Duration::from_millis(400);
-        let mut x = 0u64;
-        while Instant::now() < until {
-            x = std::hint::black_box(x.wrapping_add(1));
-        }
+        work(400);
         let sample = meter.measure();
         assert!(sample.cpu > 0.0 && sample.own.cpu > 0.0);
         assert!(sample.own.mem > 0 && sample.mem > sample.own.mem);
