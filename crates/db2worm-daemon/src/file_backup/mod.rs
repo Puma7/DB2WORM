@@ -47,7 +47,7 @@ use crate::pipeline::{
 use crate::run_profile::PHASE_SCANNING_FILES;
 use crate::scheduler::ScheduledAction;
 use crate::web::AppState;
-use crate::{JobProgressHandle, write_json_atomic};
+use crate::{JobProgressHandle, Lane, write_json_atomic};
 
 const CATALOG_FILE: &str = "files-catalog.db";
 /// Holds the file list of the last FULL of each job.
@@ -214,10 +214,12 @@ pub(crate) fn spawn_file_backup(state: &Arc<AppState>, job_id: &str) -> Operatio
         .find(|job| job.id == job_id)
         .map_or_else(|| job_id.to_string(), |job| job.name.clone());
     let job_id = job_id.to_string();
-    state.coordinator.spawn_progress_task(
+    state.coordinator.spawn_progress_task_in(
+        Lane::Heavy,
         Arc::clone(state),
         ScheduledAction::FullRegular,
         format!("{}{job_id}", crate::file_jobs::FILE_JOB_SCOPE),
+        true,
         name,
         true,
         move |state, op_id, progress| async move {

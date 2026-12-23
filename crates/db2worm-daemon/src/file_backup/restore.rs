@@ -54,6 +54,7 @@ pub(crate) fn spawn_file_restore(state: &Arc<AppState>, restore: FileRestore) ->
         Arc::clone(state),
         ScheduledAction::RestoreTest,
         format!("file-restore:{}", restore.target_dir.display()),
+        true,
         restore.job_name.clone(),
         true,
         move |state, op_id, progress| async move {
@@ -259,6 +260,7 @@ pub(crate) fn spawn_file_catalog_scan(state: &Arc<AppState>, title: String) -> O
         Arc::clone(state),
         ScheduledAction::RestoreTest,
         FILE_SCAN_KEY.to_string(),
+        true,
         title.clone(),
         true,
         move |state, op_id, progress| async move {

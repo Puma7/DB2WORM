@@ -602,6 +602,7 @@ pub(super) async fn takeover_from_point_handler(
         Arc::clone(&state),
         ScheduledAction::RestoreTest,
         format!("takeover:{}", task_id.to_ascii_lowercase()),
+        false,
         format!("{TAKEOVER_JOB_PREFIX}{task_id}"),
         true,
         move |bg_state, bg_op_id, progress| async move {
