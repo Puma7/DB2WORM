@@ -1,4 +1,5 @@
 pub mod channels;
+pub mod chat;
 pub mod dedup;
 pub mod error;
 
@@ -7,6 +8,7 @@ pub use channels::{
     Notifier, NotifyConfig, SmtpConfig, SmtpTlsMode, TelegramConfig, redact_url_for_log,
     resolve_smtp_tls_mode, validate_notification_url, validate_telegram_chat_id,
 };
+pub use chat::WebhookTarget;
 pub use dedup::{
     AlertDecision, AlertState, DEFAULT_REMINDER_HOURS, MAX_REMINDER_HOURS, ProblemKey,
     ScopedIncident, diff_max_age_minutes, diff_max_age_minutes_in_window, evaluate_alert_state,

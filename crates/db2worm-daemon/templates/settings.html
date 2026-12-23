@@ -1007,7 +1007,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div>
         <h2>{% if is_de %}Alarme aufs Handy oder in den Chat{% else %}Alerts to Your Phone or Chat{% endif %}</h2>
         <div class="card-subtitle">
-          {% if is_de %}Sofortige Push-Benachrichtigungen per Telegram Bot oder Webhooks (z. B. ntfy, Discord, Teams, Slack) sowie externer Dead-Man's-Switch.{% else %}Instant push notifications via native Telegram Bot or Webhooks (ntfy, Discord, Teams, Slack) and an external Dead-Man's-Switch heartbeat.{% endif %}
+          {% if is_de %}Sofortige Push-Benachrichtigungen per Telegram-Bot, Microsoft Teams, Slack, Discord oder andere Webhooks (z. B. ntfy) sowie externer Dead-Man's-Switch.{% else %}Instant push notifications via Telegram bot, Microsoft Teams, Slack, Discord or other webhooks (e.g. ntfy) and an external Dead-Man's-Switch heartbeat.{% endif %}
         </div>
       </div>
       <span id="badge-secret-telegram" class="badge {% if telegram_token_env_set %}badge-ok{% else %}badge-warn{% endif %}">
@@ -1067,6 +1067,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           </button>
         </div>
         <div id="webhooks-test-result" class="inline-result" role="status" aria-live="polite"></div>
+        {% include "chat_webhooks_help.html" %}
       </div>
       <div class="field">
         <label class="field-label" for="dead_man_switch_url">

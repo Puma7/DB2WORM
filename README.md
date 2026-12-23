@@ -349,6 +349,8 @@ GRANT pg_read_all_stats TO db2worm_backup;
 
 A feature marked **Beta** in the interface is built in and tested automatically, but not fully supported yet. It has little or no use on real systems so far, and its settings may still change. Test it before you rely on it, and keep your proven setup until then. Please report problems as a GitHub issue. Currently in beta:
 
+- **Alerts to Microsoft Teams, Slack and Discord:** Enter the webhook link of the channel under *Settings → Alerts to Your Phone or Chat* or in the setup wizard. DB2WORM recognizes the service by the link and sends the format it needs; `db2worm-watch` does the same with `DB2WORM_WEBHOOK_URL`. Teams needs a link from the *Workflows* app (template "Send webhook alerts to a channel"), because Microsoft switched off links with `webhook.office.com` in May 2026. Teams only confirms that it received a message, so check once in the channel that the test message arrived. A workflow belongs to the person who created it; add a second owner so that alerts do not stop when that person leaves. Tested against the documented formats, not yet with real channels.
+
 ---
 
 ## Interactive Dev & QA Laboratory (`db2worm-lab`)

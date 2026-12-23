@@ -1,0 +1,16 @@
+<details class="guide-box" style="margin-top:8px;">
+  <summary>Microsoft Teams, Slack, Discord {% include "beta_badge.html" %}</summary>
+  <p class="small muted" style="margin:6px 0 0 0;">{% if is_de %}Trage den Webhook-Link des Kanals einfach in das Feld ein. DB2WORM erkennt den Dienst am Link und schickt die Nachricht im passenden Format. So bekommst du den Link:{% else %}Just enter the webhook link of the channel in the field. DB2WORM recognizes the service by the link and sends the message in the right format. How to get the link:{% endif %}</p>
+  <ul class="small">
+    {% if is_de %}
+    <li><strong>Teams:</strong> Beim Kanal auf <em>Weitere Optionen (…) → Workflows</em>, dann die Vorlage „Senden von Webhookwarnungen an einen Kanal“ wählen und den Link kopieren. Die Vorlagen „von Personen in einer Organisation“ und „von bestimmten Personen“ funktionieren nicht, weil DB2WORM sich dort nicht anmelden kann. Links mit <code>webhook.office.com</code> hat Microsoft abgeschaltet.</li>
+    <li><strong>Slack:</strong> Auf <code>api.slack.com/apps</code> eine App anlegen, <em>Incoming Webhooks</em> einschalten und einen Webhook für den Kanal hinzufügen.</li>
+    <li><strong>Discord:</strong> <em>Kanal bearbeiten → Integrationen → Webhooks</em>, neuen Webhook anlegen und die URL kopieren.</li>
+    {% else %}
+    <li><strong>Teams:</strong> On the channel, open <em>More options (…) → Workflows</em>, choose the template "Send webhook alerts to a channel" and copy the link. The templates for people in an organization or specific people do not work, because DB2WORM cannot sign in there. Microsoft switched off links with <code>webhook.office.com</code>.</li>
+    <li><strong>Slack:</strong> Create an app at <code>api.slack.com/apps</code>, turn on <em>Incoming Webhooks</em> and add a webhook for the channel.</li>
+    <li><strong>Discord:</strong> <em>Edit Channel → Integrations → Webhooks</em>, create a webhook and copy its URL.</li>
+    {% endif %}
+  </ul>
+  <p class="small muted" style="margin:0;">{% if is_de %}Wer den Link kennt, kann in den Kanal schreiben. Behandle ihn wie ein Passwort.{% else %}Anyone who knows the link can post to the channel. Treat it like a password.{% endif %}</p>
+</details>
