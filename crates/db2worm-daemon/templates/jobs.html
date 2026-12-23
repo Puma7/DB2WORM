@@ -1,10 +1,131 @@
 {% extends "base.html" %}
 {% block content %}
-{% if !status_message.is_empty() %}
+{% if !status_message.is_empty() && !show_editor %}
 <div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}">
   <strong>{{ status_message }}</strong>
 </div>
 {% endif %}
+
+<!-- LIVE ACTIVITY & RECENT RUNS -->
+<div class="card" id="live-activity">
+  <div class="card-header">
+    <div>
+      <h2 id="live-jobs-heading">
+        {% if is_de %}Laufende &amp; Letzte Jobs{% else %}Live Activity &amp; Recent Runs{% endif %}
+        <span id="live-jobs-active-badge" class="badge badge-info hidden" style="margin-left:8px;"></span>
+      </h2>
+      <div class="card-subtitle">
+        {% if is_de %}Live-Fortschritt aktiver Backups (Phase, Datenbank, PID, geschriebene Staging-Bytes) und sicheres Abbrechen. Läuft ein 7-Zip- oder SQL-Backup, siehst du hier sofort, ob die Staging-Datei noch wächst.{% else %}Live status of running, queued, and recent background jobs (phase, active DB, subprocess PID, live staging bytes written) plus safe cancellation.{% endif %}
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+      <label class="check-row" style="margin:0; font-size:0.84rem;">
+        <input type="checkbox" id="live-jobs-only-active" onchange="showLiveJobsPage(0)" />
+        <span>{% if is_de %}Nur aktive Jobs{% else %}Active only{% endif %}</span>
+      </label>
+      <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-live-jobs" onclick="refreshLiveJobs(true)">
+        {% if is_de %}Aktualisieren{% else %}Refresh{% endif %}
+      </button>
+    </div>
+  </div>
+
+  <div id="live-jobs-feedback" class="inline-result" role="status" aria-live="polite" style="margin-bottom:10px;"></div>
+
+  <div id="live-jobs-container" tabindex="0" role="region" aria-labelledby="live-jobs-heading" class="table-wrap">
+    <p class="muted small" id="live-jobs-placeholder">
+      {% if is_de %}Lade aktuellen Job-Status…{% else %}Loading live job status…{% endif %}
+    </p>
+  </div>
+  <nav id="live-jobs-pager" class="pager hidden" aria-label="{% if is_de %}Seiten der letzten Läufe{% else %}Pages of recent runs{% endif %}">
+    <button type="button" class="btn btn-secondary btn-sm" id="live-jobs-newer" onclick="showLiveJobsPage(LIVE_JOBS_PAGE - 1)">{% if is_de %}← Neuere{% else %}← Newer{% endif %}</button>
+    <span class="small muted" id="live-jobs-range" role="status"></span>
+    <button type="button" class="btn btn-secondary btn-sm" id="live-jobs-older" onclick="showLiveJobsPage(LIVE_JOBS_PAGE + 1)">{% if is_de %}Ältere →{% else %}Older →{% endif %}</button>
+    <a class="small" href="/history?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Alle Läufe im Verlauf{% else %}All runs in the history{% endif %}</a>
+  </nav>
+</div>
+
+<!-- BACKUP JOBS LIST -->
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Backup-Jobs{% else %}Backup Jobs{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Was wann wohin gesichert wird.{% else %}What is backed up, when and where to.{% endif %}
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
+        {% if is_de %}DBMS-Verbindungen verwalten{% else %}Manage DBMS Connections{% endif %}
+      </a>
+      <a class="btn btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}#job-editor">
+        {% if is_de %}+ Neuer Backup-Job{% else %}+ New Backup Job{% endif %}
+      </a>
+    </div>
+  </div>
+
+  {% if !jobs.is_empty() && schedule_clock == "UTC" %}
+  {% include "utc_schedule_hint.html" %}
+  {% endif %}
+  {% if jobs.is_empty() %}
+    <p class="muted">
+      {% if is_de %}Noch keine Backup-Jobs vorhanden. Lege unten deinen ersten Backup-Job an.{% else %}No backup jobs configured yet. Create your first backup job below.{% endif %}
+    </p>
+  {% else %}
+  <div class="table-wrap">
+    <table>
+      <thead>
+        <tr>
+          <th>Job &amp; DBMS</th>
+          <th>{% if is_de %}Datenbanken &amp; Ziele{% else %}Databases &amp; Destinations{% endif %}</th>
+          <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
+          <th>{% if is_de %}Kompression &amp; Optionen{% else %}Compression &amp; Options{% endif %}</th>
+          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr>
+          <td class="cell-wrap">
+            <strong>{{ j.name }}</strong>
+            <div class="small muted">{{ j.connection_name }} · <span class="mono">{{ j.id }}</span></div>
+            <div style="margin-top:3px;"><span class="badge {% if j.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if j.enabled %}{% if is_de %}Aktiv{% else %}Enabled{% endif %}{% else %}{% if is_de %}Deaktiviert{% else %}Disabled{% endif %}{% endif %}</span></div>
+          </td>
+          <td class="cell-wrap">
+            <div>{{ j.databases_label }}</div>
+            <div class="small muted">→ {{ j.destination_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <div class="small">{{ j.schedule_label }}</div>
+            <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
+          </td>
+          <td class="cell-wrap">
+            <span class="badge badge-info">{{ j.compression_label }}</span>
+            <div class="small muted" style="margin-top:4px;">{{ j.options_label }}</div>
+          </td>
+          <td class="cell-nowrap">
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <form method="post" action="/backup-jobs/run" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Job sofort im Hintergrund starten{% else %}Start this job immediately in background{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
+              </form>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
+              <form method="post" action="/backup-jobs/delete" style="margin:0;"
+                    data-confirm-title="{% if is_de %}Backup-Job löschen?{% else %}Delete Backup Job?{% endif %}"
+                    data-confirm-message="{% if is_de %}Backup-Job „{{ j.name }}“ dauerhaft aus der Konfiguration entfernen? Bereits gesicherte WORM-Archive auf dem NAS bleiben unberührt.{% else %}Permanently remove backup job '{{ j.name }}' from configuration? Existing WORM archives on storage stay untouched.{% endif %}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Löschen{% else %}Delete{% endif %}</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
 
 <!-- BACKUP JOB EDITOR -->
 {% if show_editor %}
@@ -24,6 +145,12 @@
     </div>
     <a class="btn btn-secondary btn-sm" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Schließen{% else %}Close{% endif %}</a>
   </div>
+
+  {% if !status_message.is_empty() %}
+  <div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}" id="job-editor-message" role="alert">
+    <strong>{{ status_message }}</strong>
+  </div>
+  {% endif %}
 
   <form id="job-editor-form" method="post" action="/backup-jobs/save" onsubmit="syncJobChecklistToCsv()">
     <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
@@ -627,122 +754,11 @@
     </div>
   </form>
 </div>
+{% else %}
+<a class="card card-link" id="job-editor" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}#job-editor">
+  {% if is_de %}Neuen Backup-Job einrichten{% else %}Create New Backup Job{% endif %}
+</a>
 {% endif %}
-
-<!-- BACKUP JOBS LIST -->
-<div class="card">
-  <div class="card-header">
-    <div>
-      <h2>{% if is_de %}Backup-Jobs{% else %}Backup Jobs{% endif %}</h2>
-      <div class="card-subtitle">
-        {% if is_de %}Was wann wohin gesichert wird.{% else %}What is backed up, when and where to.{% endif %}
-      </div>
-    </div>
-    <div style="display:flex; gap:8px; flex-wrap:wrap;">
-      <a class="btn btn-secondary btn-sm" href="/settings?lang={{ lang }}&theme={{ theme }}#section-connections">
-        {% if is_de %}DBMS-Verbindungen verwalten{% else %}Manage DBMS Connections{% endif %}
-      </a>
-      <a class="btn btn-sm" href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}#job-editor">
-        {% if is_de %}+ Neuer Backup-Job{% else %}+ New Backup Job{% endif %}
-      </a>
-    </div>
-  </div>
-
-  {% if !jobs.is_empty() && schedule_clock == "UTC" %}
-  {% include "utc_schedule_hint.html" %}
-  {% endif %}
-  {% if jobs.is_empty() %}
-    <p class="muted">
-      {% if is_de %}Noch keine Backup-Jobs vorhanden. Lege oben deinen ersten Backup-Job an.{% else %}No backup jobs configured yet. Create your first backup job above.{% endif %}
-    </p>
-  {% else %}
-  <div class="table-wrap">
-    <table>
-      <thead>
-        <tr>
-          <th>Job &amp; DBMS</th>
-          <th>{% if is_de %}Datenbanken &amp; Ziele{% else %}Databases &amp; Destinations{% endif %}</th>
-          <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
-          <th>{% if is_de %}Kompression &amp; Optionen{% else %}Compression &amp; Options{% endif %}</th>
-          <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
-        </tr>
-      </thead>
-      <tbody>
-        {% for j in jobs %}
-        <tr>
-          <td class="cell-wrap">
-            <strong>{{ j.name }}</strong>
-            <div class="small muted">{{ j.connection_name }} · <span class="mono">{{ j.id }}</span></div>
-            <div style="margin-top:3px;"><span class="badge {% if j.enabled %}badge-ok{% else %}badge-warn{% endif %}">{% if j.enabled %}{% if is_de %}Aktiv{% else %}Enabled{% endif %}{% else %}{% if is_de %}Deaktiviert{% else %}Disabled{% endif %}{% endif %}</span></div>
-          </td>
-          <td class="cell-wrap">
-            <div>{{ j.databases_label }}</div>
-            <div class="small muted">→ {{ j.destination_label }}</div>
-          </td>
-          <td class="cell-wrap">
-            <div class="small">{{ j.schedule_label }}</div>
-            <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
-          </td>
-          <td class="cell-wrap">
-            <span class="badge badge-info">{{ j.compression_label }}</span>
-            <div class="small muted" style="margin-top:4px;">{{ j.options_label }}</div>
-          </td>
-          <td class="cell-nowrap">
-            <div style="display:flex; gap:6px; flex-wrap:wrap;">
-              <form method="post" action="/backup-jobs/run" style="margin:0;">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                <input type="hidden" name="id" value="{{ j.id }}" />
-                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Job sofort im Hintergrund starten{% else %}Start this job immediately in background{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
-              </form>
-              <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
-              <form method="post" action="/backup-jobs/delete" style="margin:0;"
-                    data-confirm-title="{% if is_de %}Backup-Job löschen?{% else %}Delete Backup Job?{% endif %}"
-                    data-confirm-message="{% if is_de %}Backup-Job „{{ j.name }}“ dauerhaft aus der Konfiguration entfernen? Bereits gesicherte WORM-Archive auf dem NAS bleiben unberührt.{% else %}Permanently remove backup job '{{ j.name }}' from configuration? Existing WORM archives on storage stay untouched.{% endif %}">
-                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
-                <input type="hidden" name="id" value="{{ j.id }}" />
-                <button type="submit" class="btn btn-danger btn-sm">{% if is_de %}Löschen{% else %}Delete{% endif %}</button>
-              </form>
-            </div>
-          </td>
-        </tr>
-        {% endfor %}
-      </tbody>
-    </table>
-  </div>
-  {% endif %}
-</div>
-
-<!-- LIVE ACTIVITY & RECENT RUNS -->
-<div class="card" id="live-activity">
-  <div class="card-header">
-    <div>
-      <h2 id="live-jobs-heading">
-        {% if is_de %}Laufende &amp; Letzte Jobs{% else %}Live Activity &amp; Recent Runs{% endif %}
-        <span id="live-jobs-active-badge" class="badge badge-info hidden" style="margin-left:8px;"></span>
-      </h2>
-      <div class="card-subtitle">
-        {% if is_de %}Live-Fortschritt aktiver Backups (Phase, Datenbank, PID, geschriebene Staging-Bytes) und sicheres Abbrechen. Läuft ein 7-Zip- oder SQL-Backup, siehst du hier sofort, ob die Staging-Datei noch wächst.{% else %}Live status of running, queued, and recent background jobs (phase, active DB, subprocess PID, live staging bytes written) plus safe cancellation.{% endif %}
-      </div>
-    </div>
-    <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
-      <label class="check-row" style="margin:0; font-size:0.84rem;">
-        <input type="checkbox" id="live-jobs-only-active" onchange="renderLiveJobsCache()" />
-        <span>{% if is_de %}Nur aktive Jobs{% else %}Active only{% endif %}</span>
-      </label>
-      <button type="button" class="btn btn-secondary btn-sm" id="btn-refresh-live-jobs" onclick="refreshLiveJobs(true)">
-        {% if is_de %}Aktualisieren{% else %}Refresh{% endif %}
-      </button>
-    </div>
-  </div>
-
-  <div id="live-jobs-feedback" class="inline-result" role="status" aria-live="polite" style="margin-bottom:10px;"></div>
-
-  <div id="live-jobs-container" tabindex="0" role="region" aria-labelledby="live-jobs-heading" class="table-wrap">
-    <p class="muted small" id="live-jobs-placeholder">
-      {% if is_de %}Lade aktuellen Job-Status…{% else %}Loading live job status…{% endif %}
-    </p>
-  </div>
-</div>
 
 <!-- Native accessible confirmation modal for safe job cancellation -->
 <dialog id="cancel-job-dialog" class="confirm-dialog" aria-labelledby="cancel-job-title">
@@ -1667,6 +1683,24 @@
   let LIVE_JOBS_SERVER_NOW_MS = Date.now();
   let LIVE_JOBS_TIMER = null;
   let PENDING_CANCEL_JOB = null;
+  const LIVE_JOBS_PAGE_SIZE = 10;
+  let LIVE_JOBS_PAGE = 0;
+
+  function showLiveJobsPage(page) {
+    LIVE_JOBS_PAGE = page;
+    renderLiveJobsCache();
+  }
+
+  // The form sits below the runs. Keep it in view while the runs above it are still loading.
+  let KEEP_EDITOR_IN_VIEW = !!document.getElementById('job-editor-form')
+    && (!location.hash || location.hash === '#job-editor');
+  ['wheel', 'touchstart', 'pointerdown', 'keydown'].forEach(function (type) {
+    window.addEventListener(type, function () { KEEP_EDITOR_IN_VIEW = false; }, { once: true, passive: true });
+  });
+  function keepEditorInView() {
+    if (KEEP_EDITOR_IN_VIEW) document.getElementById('job-editor').scrollIntoView();
+  }
+  keepEditorInView();
 
   function formatBytesHuman(bytes) {
     return typeof window.db2wormFormatBytes === 'function' ? window.db2wormFormatBytes(bytes) : String(bytes);
@@ -1804,7 +1838,17 @@
       window.db2wormSetHeaderRunningCount(activeTotal);
     }
 
-    const rows = onlyActive ? LIVE_JOBS_CACHE.filter(isActiveState) : LIVE_JOBS_CACHE;
+    const matching = onlyActive ? LIVE_JOBS_CACHE.filter(isActiveState) : LIVE_JOBS_CACHE;
+    const lastPage = Math.max(0, Math.ceil(matching.length / LIVE_JOBS_PAGE_SIZE) - 1);
+    LIVE_JOBS_PAGE = Math.min(Math.max(LIVE_JOBS_PAGE, 0), lastPage);
+    const firstRow = LIVE_JOBS_PAGE * LIVE_JOBS_PAGE_SIZE;
+    const rows = matching.slice(firstRow, firstRow + LIVE_JOBS_PAGE_SIZE);
+    document.getElementById('live-jobs-pager').classList.toggle('hidden', lastPage === 0);
+    document.getElementById('live-jobs-newer').disabled = LIVE_JOBS_PAGE === 0;
+    document.getElementById('live-jobs-older').disabled = LIVE_JOBS_PAGE === lastPage;
+    const range = (firstRow + 1) + '–' + (firstRow + rows.length) + (JOB_IS_DE ? ' von ' : ' of ') + matching.length;
+    const rangeEl = document.getElementById('live-jobs-range');
+    if (rangeEl.textContent !== range) rangeEl.textContent = range;
     wrap.textContent = '';
     if (!rows.length) {
       const p = document.createElement('p');
@@ -2090,6 +2134,8 @@
         }
       }
     } catch (_) {}
+    keepEditorInView();
+    KEEP_EDITOR_IN_VIEW = false;
     if (!document.hidden) {
       LIVE_JOBS_TIMER = setTimeout(function () { refreshLiveJobs(false); }, nextDelay);
     }

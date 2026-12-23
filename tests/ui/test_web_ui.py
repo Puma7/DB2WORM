@@ -188,6 +188,77 @@ class HealthyBackupTests(PageChecks, LabTestCase):
         expect(page.get_by_text("Nachtsicherung").first).to_be_visible()
         self.assert_clean(page)
 
+    def test_backup_jobs_page_starts_with_the_runs_ten_per_page(self):
+        def run(number, state="completed"):
+            done = None if state == "running" else "2026-12-23T01:05:00Z"
+            return {
+                "operation_id": f"op-{number}",
+                "job_name": f"Run {number}",
+                "action": "FULL",
+                "state": state,
+                "started_at_utc": "2026-12-23T01:00:00Z",
+                "finished_at_utc": done,
+                "completed_dbs_count": 0,
+                "total_dbs_count": 0,
+            }
+
+        runs = [run(1, "running")] + [run(n) for n in range(2, 24)]
+        reply = {"ok": True, "running_count": 1, "queued_count": 0, "jobs": runs}
+        for lang, ranges in [
+            ("en", ["1–10 of 23", "11–20 of 23", "21–23 of 23"]),
+            ("de", ["1–10 von 23", "11–20 von 23", "21–23 von 23"]),
+        ]:
+            with self.subTest(lang=lang):
+                page = self.open("/restore", lang)
+                page.route("**/api/jobs", lambda route: route.fulfill(json=reply))
+                page.goto(f"{self.base}/backup-jobs?lang={lang}")
+                rows = page.locator("#live-jobs-container tbody tr")
+                position = page.locator("#live-jobs-range")
+                for index, text in enumerate(ranges):
+                    expect(position).to_have_text(text)
+                    expect(rows).to_have_count([10, 10, 3][index])
+                    if index < 2:
+                        page.locator("#live-jobs-older").click()
+                expect(page.locator("#live-jobs-older")).to_be_disabled()
+                # A refresh stays on the page that is being read.
+                page.evaluate("refreshLiveJobs(true)")
+                expect(position).to_have_text(ranges[2])
+                page.locator("#live-jobs-only-active").check()
+                expect(rows).to_have_count(1)
+                expect(page.locator("#live-jobs-pager")).to_be_hidden()
+
+                tops = [
+                    page.locator(selector).first.bounding_box()["y"]
+                    for selector in ["#live-activity", "a[href*='edit=']", "#job-editor"]
+                ]
+                self.assertEqual(tops, sorted(tops))
+                self.assert_clean(page)
+
+    def test_new_job_form_opens_in_view_and_can_be_closed(self):
+        for viewport in [DESKTOP, PHONE]:
+            with self.subTest(width=viewport["width"]):
+                page = self.open("/backup-jobs", "en", viewport)
+                expect(page.locator("#job-editor-form")).to_have_count(0)
+                page.locator("a#job-editor").click()
+                expect(page.locator("#job_name")).to_be_in_viewport()
+                page.locator("#job-editor .card-header a").click()
+                expect(page.locator("#job-editor-form")).to_have_count(0)
+                # The overview and the settings link to the form without an anchor.
+                page = self.open("/backup-jobs?new=1", "en", viewport)
+                expect(page.locator("#live-jobs-placeholder")).to_have_count(0)
+                expect(page.locator("#job_name")).to_be_in_viewport()
+                self.assert_clean(page)
+
+    def test_rejected_job_shows_the_reason_at_the_form(self):
+        page = self.open("/backup-jobs?new=1", "en")
+        page.locator("#job_name").fill("Broken")
+        page.locator("#job-editor-form").evaluate("form => { form.noValidate = true; }")
+        page.locator("#full_interval_hours").fill("9999")
+        page.locator("#job-editor-form button[type=submit]").click()
+        expect(page.locator("#job-editor-message")).to_be_in_viewport()
+        expect(page.locator("#job_name")).to_have_value("Broken")
+        self.assert_clean(page)
+
     def test_job_form_shows_the_space_on_this_server(self):
         page = self.open("/backup-jobs", "de")
         page.locator("a[href*='edit=']").first.click()

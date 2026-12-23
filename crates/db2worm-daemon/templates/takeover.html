@@ -148,7 +148,7 @@
           <button type="submit" class="btn btn-sm">{% if is_de %}Backups erlauben{% else %}Allow backups{% endif %}</button>
         </form>{% endif %}</li>
       <li>{% if is_de %}Der Benutzer für das NAS oder S3 darf hier meist nur lesen. Gib ihm Schreibrecht oder trage einen anderen ein.{% else %}The NAS or S3 user usually may only read here. Give it write access or enter another one.{% endif %} <a href="/settings?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Einstellungen{% else %}Settings{% endif %}</a></li>
-      <li>{% if after.has_backup_job %}✓ {% if is_de %}Ein Backup-Job ist angelegt.{% else %}A backup job is set up.{% endif %}{% else %}<a href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Backup-Job anlegen{% else %}Create a backup job{% endif %}</a>{% endif %}</li>
+      <li>{% if after.has_backup_job %}✓ {% if is_de %}Ein Backup-Job ist angelegt.{% else %}A backup job is set up.{% endif %}{% else %}<a href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Backup-Job anlegen{% else %}Create a backup job{% endif %}</a>{% endif %}</li>
       <li>{% if after.is_production %}✓ {% if is_de %}Produktivbetrieb ist an.{% else %}Production mode is on.{% endif %}{% else %}<a href="/settings?lang={{ lang }}&theme={{ theme }}#section-cutover">{% if is_de %}Zum Produktivbetrieb wechseln{% else %}Switch to production{% endif %}</a>{% endif %}</li>
     </ol>
   </div>

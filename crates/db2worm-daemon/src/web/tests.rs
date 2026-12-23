@@ -454,6 +454,13 @@ async fn live_jobs_api_cancel_no_overlap_and_compression_controls() {
             enabled: true,
         });
     }
+    // Without any job the form stays closed until it is asked for, so "Close" works.
+    for (path, open) in [("/backup-jobs", false), ("/backup-jobs?new=1", true)] {
+        let page = client.get(format!("{base}{path}")).send().await.unwrap();
+        let page = page.text().await.unwrap();
+        assert_eq!(page.contains("id=\"job-editor-form\""), open, "{path}");
+        assert!(page.contains("id=\"job-editor\""), "{path}");
+    }
     let form = format!(
         "csrf_token={csrf}&id=&editing_id=&name=Fast+136G+Job&enabled=true&connection_id=sql-main&selection_mode=selected&selected_databases_csv=eazybusiness&destination_label=WORM&full_interval_hours=24&full_hour_utc=1&full_minute_utc=5&diff_interval_hours=4&diff_start_hour_utc=5&diff_end_hour_utc=21&diff_minute_utc=5&log_interval_minutes=10&log_offset_minute=5&run_weekdays=1&restore_test_weekday=7&restore_test_hour_utc=6&restore_test_minute_utc=5&archive_format=seven_zip&compression_level=2&compression_threads=4&compression_priority=below_normal&filename_template=%7Bdb%7D_%7Bkind%7D_%7Btimestamp%7D&password_env=DB2WORM_7Z_PASSWORD&script_timeout_secs=300&sql_compression=compress&broken_chain_behavior=generate_error&one_db_at_a_time=true&subfolder_per_database=true&checksum=true&notify_on_failure=true"
     );

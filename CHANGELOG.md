@@ -15,8 +15,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 - **Takeover Never Rebuilds the Copy by Itself (`db2worm-daemon`):** While a takeover waits, a sync only applies what fits onto the copy. If a newer full backup would need a rebuild, the copy stays as it is and the page offers the choice.
 - **Overview After a Takeover (`db2worm-daemon`):** The overview is red until a server that took over makes backups of its own, and it names a stopped mirror instead of a missing backup job.
+- **Order of the Backup Jobs Page (`db2worm-daemon`):** Running and recent runs come first, 10 per page, then the backup jobs, then the form for a new job. The form is closed until you open it.
 
 ### Fixed
+- **Form for a New Job Could Not Be Closed (`db2worm-daemon`):** Without any backup job, "Close" opened the same form again.
 - **Integrity Check With the Standby Login of the Guide (`db2worm-daemon`, `db2worm-db-mssql`):** The guide gave the login of a standby server the role `dbcreator`. That is enough to restore, but `DBCC CHECKDB` then failed with SQL error 916, because a restored database only knows the users of the main server. The guide now uses `sysadmin` for the login of a standby or recovery server. The backup login on the main server keeps its few rights. **Existing standby servers:** run `ALTER SERVER ROLE [sysadmin] ADD MEMBER [db2worm_standby];` with the name of your login; the error message shows the statement as well.
 - **Standby Login That May Not Restore (`db2worm-daemon`, `db2worm-db-mssql`):** The first sync stopped with "Cannot verify SQL Server free space" and named the wrong permission. It now names the login and the statement that fixes it, before anything is downloaded.
 - **Restore to an Empty Drive (`db2worm-daemon`, `db2worm-db-mssql`):** On Windows, a target folder on a drive without any database was refused, because SQL Server reports free space only for volumes that hold databases. DB2WORM now also reads the list of drives.

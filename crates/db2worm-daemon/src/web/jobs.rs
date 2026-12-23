@@ -942,7 +942,7 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         } else {
             (default_job, true)
         }
-    } else if force_new || cfg.jobs.is_empty() {
+    } else if force_new {
         default_job.id = String::new();
         (default_job, true)
     } else {
