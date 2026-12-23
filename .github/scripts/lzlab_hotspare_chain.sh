@@ -74,7 +74,7 @@ as_service() {
 }
 
 write_config() {
-  local role="$1" port="$2"
+  local role="$1" port="$2" login="$3"
   cat > "${WORKDIR}/${role}.toml" <<EOF
 bind_addr = "127.0.0.1:8742"
 locale = "en"
@@ -104,7 +104,7 @@ name = "${role}"
 engine = "mssql"
 host = "127.0.0.1"
 port = ${port}
-username = "sa"
+username = "${login}"
 password_env = "DB2WORM_MSSQL_PASSWORD"
 trust_server_certificate = true
 sql_server_staging_dir = "${WORKDIR}/${role}/staging"
@@ -130,8 +130,8 @@ EOF
 
 start_server primary 14331
 start_server hotspare 14332
-write_config primary 14331
-write_config hotspare 14332
+write_config primary 14331 sa
+write_config hotspare 14332 db2worm_standby
 cat >> "${WORKDIR}/primary.toml" <<EOF
 
 [[jobs]]
@@ -181,6 +181,14 @@ for role in primary hotspare; do
     sleep 2
   done
 done
+
+echo "== Hotspare: login of the wizard instead of sa"
+login_sql="$(<"${REPO_DIR}/crates/db2worm-db-mssql/src/standby_login.sql")"
+login_sql="${login_sql//\{login\}/db2worm_standby}"
+login_sql="${login_sql//\{password\}/${DB2WORM_MSSQL_PASSWORD}}"
+# The script can run twice, from any database.
+sql hotspare -d msdb -Q "${login_sql}"
+sql hotspare -d msdb -Q "${login_sql}"
 
 backup() {
   as_service "${WORKDIR}/bin/db2wormd" run-once --config "${WORKDIR}/primary.toml" --job lzl --action "$1"

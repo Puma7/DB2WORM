@@ -369,6 +369,11 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 ));
             }
 
+            if let Err(err) = ensure_mssql_restore_rights(executor).await {
+                let _ = std::fs::remove_dir_all(&work_dir);
+                return fail(err);
+            }
+
             // Resolve SQL Server relocation dirs and run preliminary collision + target volume
             // free-space checks from manifest `logical_files` BEFORE downloading 100+ GiB.
             let (data_d, log_d) = if let Some(ref reloc) = req.relocate_data_dir {
