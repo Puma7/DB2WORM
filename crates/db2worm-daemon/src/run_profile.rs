@@ -288,6 +288,16 @@ impl RunProfile {
         self.action != ScheduledAction::RestoreTest
     }
 
+    /// Standby tasks have IDs of their own, so one can have the ID of a backup job.
+    #[must_use]
+    pub fn is_backup_of(&self, job_id: &str) -> bool {
+        self.is_backup()
+            && self
+                .job_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(job_id))
+    }
+
     /// Runs that come many times a day and are hidden in the history at first: LOG backups, and
     /// syncs that found nothing or only LOG backups.
     #[must_use]
@@ -866,6 +876,20 @@ mod tests {
             None,
             Utc::now(),
         )
+    }
+
+    #[test]
+    fn a_standby_task_with_the_id_of_a_job_is_not_its_backup() {
+        let mut backup = recording().profile;
+        backup.job_id = Some("shop".to_string());
+        assert!(backup.is_backup_of("Shop"));
+        assert!(!backup.is_backup_of("erp"));
+        let sync = RunProfile {
+            action: ScheduledAction::RestoreTest,
+            kind: Some(RunKind::Standby),
+            ..backup
+        };
+        assert!(!sync.is_backup_of("shop"));
     }
 
     fn sample(t: u64, cpu: f64) -> LoadSample {

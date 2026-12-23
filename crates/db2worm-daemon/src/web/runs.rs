@@ -432,11 +432,7 @@ pub(super) fn last_run_of_job(
         .coordinator
         .live_run_profiles()
         .into_iter()
-        .find(|(_, run)| {
-            run.job_id
-                .as_deref()
-                .is_some_and(|id| id.eq_ignore_ascii_case(job_id))
-        });
+        .find(|(_, run)| run.is_backup_of(job_id));
     let (id, profile) = live.or_else(|| {
         let catalog = state.catalog.lock().ok()?;
         let (id, summary) = catalog.last_backup_run(job_id, old_name).ok()??;
