@@ -2372,9 +2372,11 @@ impl JobCoordinator {
             let trigger_standby = !summary.succeeded_dbs.is_empty()
                 && summary.alert_decision != "cancelled"
                 && !matches!(action, ScheduledAction::RestoreTest);
-            // A cancelled backup keeps the request; the sample is deleted with the slot.
+            // A cancelled backup or a stop of the service keeps the request; the sample is deleted with the slot.
             let real_sample = real_sample
-                .filter(|_| summary.alert_decision != "cancelled")
+                .filter(|_| {
+                    summary.alert_decision != "cancelled" && !state.coordinator.is_shutting_down()
+                })
                 .and_then(|slot| slot.finish());
             state
                 .coordinator
@@ -2385,9 +2387,7 @@ impl JobCoordinator {
             if let Some(deferral) = deferral {
                 repeat_log_when_free(Arc::clone(&state), Some(job_id.clone()), deferral);
             }
-            if let Some((request, sample)) = real_sample
-                && !state.coordinator.is_shutting_down()
-            {
+            if let Some((request, sample)) = real_sample {
                 web::spawn_real_benchmark(&state, &request, sample);
             }
             if trigger_standby && !state.coordinator.is_shutting_down() {

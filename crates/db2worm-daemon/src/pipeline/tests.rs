@@ -4514,6 +4514,15 @@ async fn full_backup_hands_a_sample_to_the_waiting_benchmark() {
     assert!(!path.parent().unwrap().exists());
 }
 
+fn real_backup(database: &str, size_bytes: u64) -> crate::real_benchmark::RealBackupInfo {
+    crate::real_benchmark::RealBackupInfo {
+        database: database.to_string(),
+        engine: DatabaseEngine::MsSql,
+        source_id: None,
+        size_bytes,
+    }
+}
+
 #[tokio::test]
 async fn cancelled_or_failed_sample_never_starts_a_benchmark() {
     use crate::real_benchmark::{RealBenchmarkRequest, RealSampleSlot};
@@ -4523,18 +4532,52 @@ async fn cancelled_or_failed_sample_never_starts_a_benchmark() {
 
     real_request(dir.path(), "job");
     let slot = RealSampleSlot::for_job(dir.path(), "job").unwrap();
-    slot.offer(&backup, "shop", u64::MAX / 2);
+    slot.offer(&backup, real_backup("shop", 7), u64::MAX / 2);
     assert!(slot.finish().is_none());
     let waiting = RealBenchmarkRequest::load(dir.path()).unwrap();
     assert!(waiting.problem.unwrap().contains("free disk space"));
 
     let slot = RealSampleSlot::for_job(dir.path(), "job").unwrap();
-    slot.offer(&backup, "shop", 0);
+    slot.offer(&backup, real_backup("shop", 7), 0);
     assert!(RealBenchmarkRequest::remove(dir.path()).unwrap());
     assert!(!RealBenchmarkRequest::remove(dir.path()).unwrap());
     assert!(slot.finish().is_none());
     let left = std::fs::read_dir(dir.path().join("benchmark_tmp")).unwrap();
     assert_eq!(left.count(), 0);
+}
+
+#[tokio::test]
+async fn real_measurement_queues_behind_another_benchmark() {
+    use crate::real_benchmark::RealSampleSlot;
+    let dir = tempdir().unwrap();
+    let cfg = DaemonConfig {
+        data_dir: dir.path().join("data"),
+        ..Default::default()
+    };
+    real_request(&cfg.data_dir, "job");
+    let slot = RealSampleSlot::for_job(&cfg.data_dir, "job").unwrap();
+    let backup = dir.path().join("shop_FULL.bak");
+    std::fs::write(&backup, b"payload").unwrap();
+    slot.offer(&backup, real_backup("shop", 7), 0);
+    let (request, sample) = slot.finish().unwrap();
+    let path = sample.path.clone();
+    let state = Arc::new(crate::AppState::new_with_token(
+        cfg,
+        CatalogStore::open_in_memory().unwrap(),
+        dir.path().join("db2worm.toml"),
+        None,
+    ));
+    state.coordinator.spawn_progress_task(
+        Arc::clone(&state),
+        crate::ScheduledAction::RestoreTest,
+        "benchmark:compression".to_string(),
+        "Compression benchmark".to_string(),
+        true,
+        |_, _, _| std::future::pending(),
+    );
+    crate::web::spawn_real_benchmark(&state, &request, sample);
+    assert_eq!(state.coordinator.running_jobs_count(), 2);
+    assert!(path.exists());
 }
 
 #[tokio::test]
@@ -4546,7 +4589,7 @@ async fn job_with_several_databases_measures_the_largest_one() {
     for (name, size) in [("small", 100), ("large", 5_000), ("medium", 900)] {
         let backup = dir.path().join(format!("{name}.bak"));
         std::fs::write(&backup, vec![7u8; size]).unwrap();
-        slot.offer(&backup, name, 0);
+        slot.offer(&backup, real_backup(name, size as u64), 0);
     }
     let (_, sample) = slot.finish().unwrap();
     assert_eq!(sample.backup.database, "large");

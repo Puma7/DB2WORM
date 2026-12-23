@@ -1198,12 +1198,16 @@ pub async fn execute_backup_pipeline_with_options(
     if manifest.backup_kind == BackupKind::Full
         && let Some(slot) = opts.progress.as_ref().and_then(|p| p.real_sample())
     {
+        // A step of its own, so that the copy does not count as packing time.
+        if let Some(ref p) = opts.progress {
+            p.set_phase("copying_sample", Some(manifest.database_name.clone()));
+        }
         let slot = Arc::clone(slot);
         let native = produced.local_file_path.clone();
-        let database = manifest.database_name.clone();
+        let backup = crate::real_benchmark::RealBackupInfo::of(&manifest);
         let floor_bytes = disk_guard.emergency_floor_bytes();
         let copied =
-            tokio::task::spawn_blocking(move || slot.offer(&native, &database, floor_bytes)).await;
+            tokio::task::spawn_blocking(move || slot.offer(&native, backup, floor_bytes)).await;
         if let Err(err) = copied {
             warn!(operation_id = %op_id, error = %err, "Copying the benchmark sample stopped");
         }

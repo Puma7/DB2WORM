@@ -672,6 +672,8 @@ class BenchmarkTests(LabTestCase):
         ]:
             page = self.open("/backup-jobs", lang)
             page.locator("#compression-benchmark-card > summary").click()
+            # The runner has no LZLab.
+            page.locator("#bench_include_lzlab").uncheck()
             page.locator("#btn-real-next").click()
             expect(page.locator("#bench-waiting")).to_contain_text(text)
             page.reload()
@@ -683,6 +685,36 @@ class BenchmarkTests(LabTestCase):
             page.evaluate("refreshBenchmarkHistory()")
             expect(page.locator("#bench-waiting")).to_have_class(re.compile("hidden"))
             self.assert_clean(page)
+
+    def test_waiting_benchmark_is_followed_once_it_starts(self):
+        page = self.open("/backup-jobs", "en")
+        page.locator("#compression-benchmark-card > summary").click()
+        page.locator("#bench_include_lzlab").uncheck()
+        page.locator("#btn-real-next").click()
+        expect(page.locator("#bench-waiting")).to_be_visible()
+
+        def history(route):
+            response = route.fetch()
+            route.fulfill(response=response, json={**response.json(), "waiting": None})
+
+        def jobs(route):
+            response = route.fetch()
+            body = response.json()
+            started = {
+                "operation_id": "bench-1",
+                "job_name": "Compression benchmark",
+                "action": "restore_test",
+                "state": "running",
+            }
+            route.fulfill(response=response, json={**body, "jobs": [started]})
+
+        page.route("**/api/benchmark/compression/history", history)
+        page.route("**/api/jobs", jobs)
+        page.route("**/jobs/bench-1", lambda r: r.fulfill(json={"state": "completed"}))
+        page.evaluate("refreshLiveJobs(true)")
+        expect(page.locator("#bench-waiting")).to_be_hidden()
+        expect(page.locator("#bench-status")).to_contain_text("completed")
+        self.assert_clean(page)
 
     def test_matrix_warns_if_real_backups_differ_from_the_test(self):
         backup = {

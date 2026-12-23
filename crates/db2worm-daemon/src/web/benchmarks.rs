@@ -468,10 +468,17 @@ fn spawn_benchmark(
     sample: Option<RealSample>,
 ) -> OperationId {
     let bench_cfg = cfg.clone();
+    // A second click joins the queued run. A measurement with real data always gets its own: joining
+    // would lose the sample.
+    let task = if sample.is_some() {
+        format!("{BENCHMARK_TASK}:{}", OperationId::new())
+    } else {
+        BENCHMARK_TASK.to_string()
+    };
     state.coordinator.spawn_progress_task(
         Arc::clone(state),
         ScheduledAction::RestoreTest,
-        BENCHMARK_TASK.to_string(),
+        task,
         "Compression benchmark".to_string(),
         true,
         move |st, op_id, progress| async move {

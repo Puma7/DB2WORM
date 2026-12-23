@@ -11,8 +11,8 @@ use std::sync::{Mutex, PoisonError};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::CatalogStore;
 use db2worm_core::{
-    ArchiveCodec, BackupKind, BackupManifest, GIB, LZLAB_DEFAULT_PARITY_K, LzLabCodec, OperationId,
-    atomic_replace_file, available_space_bytes,
+    ArchiveCodec, BackupKind, BackupManifest, DatabaseEngine, GIB, LZLAB_DEFAULT_PARITY_K,
+    LzLabCodec, OperationId, atomic_replace_file, available_space_bytes,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -48,7 +48,27 @@ static REQUEST_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RealBackupInfo {
     pub database: String,
+    pub engine: DatabaseEngine,
+    /// Tells databases of the same name on different servers apart.
+    pub source_id: Option<String>,
     pub size_bytes: u64,
+}
+
+impl RealBackupInfo {
+    pub(crate) fn of(manifest: &BackupManifest) -> Self {
+        Self {
+            database: manifest.database_name.clone(),
+            engine: manifest.engine,
+            source_id: manifest.source_id.clone(),
+            size_bytes: manifest.original_size_bytes,
+        }
+    }
+
+    fn is_same_database(&self, other: &Self) -> bool {
+        self.database == other.database
+            && self.engine == other.engine
+            && self.source_id == other.source_id
+    }
 }
 
 /// A measurement that waits for the next full backup of a job.
@@ -222,27 +242,23 @@ impl RealSampleSlot {
 
     /// Copies the sample from a finished backup file. A job with several databases keeps the sample
     /// of the largest one. Problems never fail the backup.
-    pub(crate) fn offer(&self, backup_file: &Path, database: &str, floor_bytes: u64) {
-        let size_bytes = std::fs::metadata(backup_file).map_or(0, |m| m.len());
+    pub(crate) fn offer(&self, backup_file: &Path, backup: RealBackupInfo, floor_bytes: u64) {
         let mut slot = self.sample.lock().unwrap_or_else(PoisonError::into_inner);
         if slot
             .as_ref()
-            .is_some_and(|s| s.backup.size_bytes >= size_bytes)
+            .is_some_and(|s| s.backup.size_bytes >= backup.size_bytes)
         {
             return;
         }
-        let backup = RealBackupInfo {
-            database: database.to_string(),
-            size_bytes,
-        };
+        let database = backup.database.clone();
         let max_bytes = self.request.sample_mib.saturating_mul(MIB);
         match RealSample::copy(&self.data_dir, backup_file, backup, max_bytes, floor_bytes) {
             Ok(sample) => {
-                info!(db = database, "Copied a benchmark sample from the backup");
+                info!(db = %database, "Copied a benchmark sample from the backup");
                 *slot = Some(sample);
             }
             Err(err) => {
-                warn!(db = database, error = %err, "No benchmark sample from this backup");
+                warn!(db = %database, error = %err, "No benchmark sample from this backup");
                 *self.problem.lock().unwrap_or_else(PoisonError::into_inner) = Some(err);
             }
         }
@@ -411,7 +427,7 @@ pub fn compare_with_backups(
                 && record
                     .real_backup
                     .as_ref()
-                    .is_none_or(|b| b.database == m.database_name)
+                    .is_none_or(|b| b.is_same_database(&RealBackupInfo::of(m)))
         })
         .collect();
     fulls.sort_by_key(|m| std::cmp::Reverse(m.created_at_utc));
@@ -427,15 +443,18 @@ pub fn compare_with_backups(
         let Some(spec) = spec_of_backup(&manifest) else {
             continue;
         };
-        let key = (manifest.database_name.clone(), spec);
-        if seen.contains(&key) {
+        let source = RealBackupInfo::of(&manifest);
+        if seen
+            .iter()
+            .any(|(s, other): &(RealBackupInfo, _)| *other == spec && s.is_same_database(&source))
+        {
             continue;
         }
         let Some(row) = record.results.iter().find(|r| r.matches_spec(&spec)) else {
             continue;
         };
         found.push(compare(&manifest, row, pack_ms(&manifest, &runs)));
-        seen.push(key);
+        seen.push((source, spec));
         if found.len() == MAX_COMPARED_BACKUPS {
             break;
         }
@@ -448,8 +467,7 @@ pub fn compare_with_backups(
 mod tests {
     use db2worm_catalog::RunProfileRow;
     use db2worm_core::{
-        BackupId, DatabaseEngine, LzLabArchiveVariant, LzLabProfile, MANIFEST_SCHEMA_VERSION,
-        WormProtectionLevel,
+        BackupId, LzLabArchiveVariant, LzLabProfile, MANIFEST_SCHEMA_VERSION, WormProtectionLevel,
     };
 
     use super::*;
@@ -532,6 +550,8 @@ mod tests {
             matrix: None,
             real_backup: real.map(|database| RealBackupInfo {
                 database: database.to_string(),
+                engine: DatabaseEngine::MsSql,
+                source_id: None,
                 size_bytes: 100 * GIB,
             }),
         }
@@ -559,6 +579,10 @@ mod tests {
             archive_size_bytes: MIB,
             ..backup("shop", "small.7z", packed_at)
         };
+        let other_server = BackupManifest {
+            source_id: Some("other".to_string()),
+            ..backup("crm", "crm2.7z", start - day * 4)
+        };
         for (path, manifest) in [
             ("a", &lzl),
             ("b", &backup("shop", "seven.7z", start - day)),
@@ -566,6 +590,7 @@ mod tests {
             ("d", &backup("crm", "crm.7z", start - day * 3)),
             ("e", &backup("shop", "raw.bak", start)),
             ("f", &small),
+            ("g", &other_server),
         ] {
             catalog
                 .record_backup("nas", &format!("shop/FULL/{path}"), manifest)
@@ -617,6 +642,12 @@ mod tests {
         // A measurement of one database is only compared with backups of that database.
         let found = compare_with_backups(&record(Some("crm")), &catalog).unwrap();
         assert_eq!(found.len(), 1);
+        assert_eq!(found[0].created_at_utc, start - day * 3);
+        let mut other = record(Some("crm"));
+        other.real_backup.as_mut().unwrap().source_id = Some("other".to_string());
+        let found = compare_with_backups(&other, &catalog).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].created_at_utc, start - day * 4);
     }
 
     #[test]

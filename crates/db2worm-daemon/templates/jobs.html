@@ -1638,6 +1638,7 @@
   async function followBenchmark(jobId) {
     const run = document.getElementById('btn-run-bench');
     const cancel = document.getElementById('btn-cancel-bench');
+    FOLLOWED_BENCHMARK = jobId;
     run.disabled = true;
     cancel.classList.remove('hidden');
     cancel.onclick = function () { executeCancelJob({ operation_id: jobId }); };
@@ -1667,6 +1668,7 @@
     } catch (e) {
       setBenchStatus('err', String(e));
     } finally {
+      FOLLOWED_BENCHMARK = null;
       run.disabled = false;
       cancel.classList.add('hidden');
     }
@@ -1715,13 +1717,27 @@
     }
   }
 
+  let FOLLOWED_BENCHMARK = null;
+  let SEEN_JOB_STATES = '';
+
+  // Called after each look at the running jobs, once the benchmark card was opened: a waiting
+  // measurement starts by itself when its backup is done.
+  function watchBenchmark() {
+    if (!document.getElementById('compression-benchmark-card').dataset.loaded) return;
+    const running = LIVE_JOBS_CACHE.find(function (j) { return j.job_name === 'Compression benchmark' && isActiveState(j); });
+    if (running && !FOLLOWED_BENCHMARK) followBenchmark(running.operation_id);
+    const states = LIVE_JOBS_CACHE.map(function (j) { return j.operation_id + isActiveState(j); }).join();
+    const isWaiting = !document.getElementById('bench-waiting').classList.contains('hidden');
+    if (isWaiting && states !== SEEN_JOB_STATES) refreshBenchmarkHistory();
+    SEEN_JOB_STATES = states;
+  }
+
   // The last result, and a benchmark that is still running, are there when the card opens.
   document.getElementById('compression-benchmark-card').addEventListener('toggle', async function () {
     if (!this.open || this.dataset.loaded) return;
     this.dataset.loaded = 'true';
     refreshBenchmarkHistory();
-    const running = LIVE_JOBS_CACHE.find(function (j) { return j.job_name === 'Compression benchmark' && isActiveState(j); });
-    if (running) followBenchmark(running.operation_id);
+    watchBenchmark();
   });
 
   let JOB_WORM_EST_TIMER = null;
@@ -2325,6 +2341,7 @@
           const srvNow = Date.parse(data.server_now_utc || '');
           LIVE_JOBS_SERVER_NOW_MS = Number.isFinite(srvNow) ? srvNow : Date.now();
           renderLiveJobsCache();
+          watchBenchmark();
           if ((data.running_count || 0) > 0 || (data.queued_count || 0) > 0) {
             nextDelay = 3000;
           }

@@ -164,6 +164,10 @@ fn phase_label(phase: &str, encrypted: bool, locale: Locale) -> String {
         ("verifying", _) => ("Archiv prüfen", "Check the archive"),
         ("protecting", _) => ("Reparaturdaten erzeugen", "Create repair data"),
         ("auditing_parity", _) => ("Reparaturdaten prüfen", "Check repair data"),
+        ("copying_sample", _) => (
+            "Probe für den Kompressionstest kopieren",
+            "Copy a sample for the compression test",
+        ),
         ("uploading", _) => ("Hochladen", "Upload"),
         ("verifying_remote", _) => ("Zur Kontrolle zurücklesen", "Read back to check"),
         ("local_copy", _) => ("Zweite Kopie schreiben", "Write the second copy"),
