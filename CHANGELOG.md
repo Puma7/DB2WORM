@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.29] - 2026-12-23
+
 ### Added
 - **Encrypted LZLab Archives (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, `db2worm-restore`):** A job with the format `LZLab (.lzl)` can now be encrypted, with the password it would use for 7-Zip. LZLab encrypts every 4 MiB block with AES-256-GCM under a random key per archive and derives the wrapping key with Argon2id. Recovery key check, recovery sheet, previous passwords, restore test, hotspare and `db2worm-restore` work as with 7-Zip, and repair needs no password. **Update hotspare, restore and watcher machines first:** older versions reject the manifest of an encrypted `.lzl` backup. 7-Zip stays the default. The LZLab format has not had an external cryptographic review yet.
 - **Minimum Lock Period in the Watcher (`db2worm-watch`):** `--min-worm-lock-days` / `DB2WORM_MIN_WORM_LOCK_DAYS` sets the shortest acceptable WORM lock on the watcher itself. On S3 it compares the live lock with the upload time recorded by the storage and raises an alarm if new backups are locked for a shorter time, even if the manifest says the same. On a NAS, backups must stay locked until the minimum and the date in the manifest have passed; the watcher cannot read the end date there. Existing S3 backups with a shorter lock are reported until they are older than the minimum.
