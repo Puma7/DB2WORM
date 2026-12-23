@@ -753,9 +753,9 @@ fn remove_copies<'a>(
 }
 
 /// Whether the service can write into the folder. Leaves nothing behind, also no new folder.
-pub(crate) fn check_copy_folder_writable(root: &Path, op_id: OperationId) -> std::io::Result<()> {
+pub(crate) fn check_copy_folder_writable(root: &Path) -> std::io::Result<()> {
     let missing: Vec<&Path> = root.ancestors().take_while(|dir| !dir.exists()).collect();
-    let probe = root.join(format!(".db2worm_test.{op_id}.tmp"));
+    let probe = root.join(format!(".db2worm_test.{}.tmp", OperationId::new()));
     let written = std::fs::create_dir_all(root).and_then(|()| std::fs::write(&probe, b"ok"));
     let removed = std::fs::remove_file(&probe);
     for dir in missing {
@@ -1170,14 +1170,14 @@ mod tests {
     fn folder_test_leaves_nothing_behind() {
         let dir = tempdir().unwrap();
         let root = dir.path().join("a/b");
-        check_copy_folder_writable(&root, OperationId::new()).unwrap();
+        check_copy_folder_writable(&root).unwrap();
         assert!(!dir.path().join("a").exists());
         std::fs::create_dir_all(&root).unwrap();
-        check_copy_folder_writable(&root, OperationId::new()).unwrap();
+        check_copy_folder_writable(&root).unwrap();
         assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
         std::fs::write(dir.path().join("file"), b"").unwrap();
         let blocked = dir.path().join("file/sub");
-        assert!(check_copy_folder_writable(&blocked, OperationId::new()).is_err());
+        assert!(check_copy_folder_writable(&blocked).is_err());
     }
 
     #[test]

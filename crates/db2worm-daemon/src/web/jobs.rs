@@ -335,7 +335,7 @@ fn copy_folder_notes(
         );
         return vec![note(text, true)];
     }
-    if let Err(err) = check_copy_folder_writable(&target.root, op_id) {
+    if let Err(err) = check_copy_folder_writable(&target.root) {
         let text = say!(
             locale,
             "DB2WORM kann in {root} nicht schreiben: {err}. Bitte Laufwerk und Rechte des Dienstes prüfen (op={op_id}).",
