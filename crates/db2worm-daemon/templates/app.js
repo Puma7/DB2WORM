@@ -167,7 +167,7 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       cleanup: 'Staging aufräumen',
       reconstructing: 'WORM-Kette prüfen',
       downloading: 'Download vom WORM-Speicher',
-      extracting: '7-Zip Entpacken & Entschlüsseln',
+      extracting: 'Archiv entpacken',
       restoring_db: 'Datenbank-Restore läuft (Point of No Return)',
       checkdb: 'Integritätsprüfung (DBCC CHECKDB)',
       restore_test: 'Restore-Test / Disaster Recovery',
@@ -194,7 +194,7 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       cleanup: 'Cleaning Staging',
       reconstructing: 'Scanning WORM Chain',
       downloading: 'Downloading from WORM Storage',
-      extracting: '7-Zip Extracting & Decrypting',
+      extracting: 'Unpacking the Archive',
       restoring_db: 'Restoring Database (Point of No Return)',
       checkdb: 'Integrity Check (DBCC CHECKDB)',
       restore_test: 'Restore Test / Disaster Recovery',
@@ -221,6 +221,23 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
     return txt;
   }
   window.db2wormFormatTransferPlan = formatTransferPlan;
+  // How long a job has been running, by the clock of the server that answered with `resp`, else "".
+  function formatJobElapsed(job, resp) {
+    const ms = Date.parse(resp.headers.get('date') || '') - Date.parse(job.started_at_utc || '');
+    if (!Number.isFinite(ms)) return '';
+    return (isDe ? 'läuft seit ' : 'running for ') + formatDurationSecs(ms / 1000);
+  }
+  window.db2wormFormatJobElapsed = formatJobElapsed;
+  // Why the database server does not show the database yet while a restore prepares it, else "".
+  // Every restore runs as `restore_test`: standby syncs, recoveries and tests.
+  function restoreWaitHint(job) {
+    if (job.action !== 'restore_test') return '';
+    if (!['reconstructing', 'downloading', 'verifying', 'extracting'].includes(job.phase)) return '';
+    return isDe
+      ? 'Eine neue Datenbank erscheint erst auf dem Datenbankserver, wenn die Backups heruntergeladen, geprüft und entpackt sind.'
+      : 'A new database appears on the database server only after the backups are downloaded, checked and unpacked.';
+  }
+  window.db2wormRestoreWaitHint = restoreWaitHint;
   async function parseJsonResponse(resp) {
     const text = await resp.text();
     if (!resp.ok) {

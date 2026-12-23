@@ -21,6 +21,10 @@ pub trait StandbyTargetExecutor: Send + Sync {
         &self,
         server_backup_path: &str,
     ) -> Result<Vec<MsSqlLogicalFile>, String>;
+    /// The login of the target server, if it lacks the right to restore databases.
+    async fn mssql_login_without_restore_rights(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
         Err("SQL Server volume free-space check unavailable on this executor".to_string())
     }

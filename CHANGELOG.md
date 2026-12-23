@@ -7,10 +7,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Full Compression Benchmark (`db2worm-daemon`):** The compression benchmark has a second mode that measures 7-Zip, ZIP and every LZLab profile at their levels, up to level 5, with a sample of 256 MiB (up to 1024). It first finds out how many CPU threads pay off on this server and records the CPU load of each run. The result is a matrix of method and level with total time (packing, check and upload), savings and CPU load for the size of your database. It names the sweet spot, the smallest archive that takes at most 10% longer than the fastest method, plus the fastest and the smallest one. Database size and upload speed can be changed afterwards without measuring again. The run can be cancelled. On the command line: `db2wormd benchmark-compression --full --upload-mbit 300`, with `--sample-file` for a real backup.
+- **Standby Login Set Up by DB2WORM (`db2worm-daemon`, `db2worm-db-mssql`):** In the standby wizard you sign in once as an administrator of the SQL Server, usually with `sa`. DB2WORM then creates its own login and stores the generated password in the vault. The administrator password is not stored. The connection test names missing rights with the statement that adds them. The SQL script for doing it by hand now works from any database and can run again.
+- **Progress of the First Sync (`db2worm-daemon`):** The setup wizard stopped following a sync after 20 minutes and only showed an operation number. It now shows the current step, the progress and the running time until the sync ends. The wizard and `/standby` also say that a new database appears on the database server only after the backups are downloaded, checked and unpacked.
+- **Relay Warning on the Standby Server (`db2worm-daemon`):** If Tailscale sends the downloads through a slow relay instead of a direct connection, the standby server now sends the same alert as the main server.
 
 ### Changed
 - **Program Start No Longer Projected (`db2worm-daemon`):** The compression benchmark multiplied the start-up time of 7-Zip and LZLab by the size of the database, which made LZLab look much slower than it is, most of all with small samples. The start is now measured on its own and counted once. Results from earlier versions are not comparable.
 - **Benchmark Samples From the Whole File (`db2worm-daemon`):** With `--sample-file`, the sample is taken from blocks spread over the whole backup.
+
+### Fixed
+- **Integrity Check With the Standby Login of the Guide (`db2worm-daemon`, `db2worm-db-mssql`):** The guide gave the login of a standby server the role `dbcreator`. That is enough to restore, but `DBCC CHECKDB` then failed with SQL error 916, because a restored database only knows the users of the main server. The guide now uses `sysadmin` for the login of a standby or recovery server. The backup login on the main server keeps its few rights. **Existing standby servers:** run `ALTER SERVER ROLE [sysadmin] ADD MEMBER [db2worm_standby];` with the name of your login; the error message shows the statement as well.
+- **Standby Login That May Not Restore (`db2worm-daemon`, `db2worm-db-mssql`):** The first sync stopped with "Cannot verify SQL Server free space" and named the wrong permission. It now names the login and the statement that fixes it, before anything is downloaded.
+- **Restore to an Empty Drive (`db2worm-daemon`, `db2worm-db-mssql`):** On Windows, a target folder on a drive without any database was refused, because SQL Server reports free space only for volumes that hold databases. DB2WORM now also reads the list of drives.
 
 ## [1.0.0-rc.30] - 2026-12-23
 
