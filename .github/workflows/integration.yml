@@ -1344,6 +1344,32 @@ jobs:
           MSSQL_IMAGE: ${{ matrix.image }}
         run: .github/scripts/lzlab_hotspare_chain.sh target/debug
 
+  lzlab-soak:
+    name: LZLab Soak (random backups packed, unpacked and compared, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+
+      - name: Restore Cargo registry and build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lzlab-soak
+
+      # The log shows LZLAB_SOAK_SEED. Set it to repeat a failed run.
+      - name: Pack, unpack and compare random data for five minutes
+        env:
+          LZLAB_SOAK_SECONDS: "300"
+        run: cargo test --release -p db2worm-archiver --test lzlab_reliability -- --ignored --nocapture
+
   windows-msi-service-sql2019-gate:
     name: Native Windows MSI + DB2WORM Service + SQL Server 2019 Gate
     runs-on: windows-latest

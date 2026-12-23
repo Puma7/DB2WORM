@@ -113,6 +113,17 @@
     </div>
     <div class="kpi-sub">{% if is_de %}Du bestätigst jede Datenbank einzeln{% else %}You confirm each database{% endif %}</div>
   </div>
+  {% if let Some(lzl) = lzl_tile %}
+  <div class="kpi-card" id="lzl-tile">
+    <div class="kpi-label">
+      {% if is_de %}LZL-Archive{% else %}LZL archives{% endif %}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Jedes neue Archiv wird vor dem Hochladen vollständig geprüft. Einmal am Tag packt, beschädigt, repariert und entpackt DB2WORM außerdem Testdaten mit den Einstellungen deiner Jobs.{% else %}Every new archive is checked completely before the upload. Once a day DB2WORM also packs, damages, repairs and unpacks test data with the settings of your jobs.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ lzl.value }}</div>
+    <div class="kpi-sub">{{ lzl.counts }}</div>
+    {% if !lzl.checked.is_empty() %}<div class="kpi-sub">{{ lzl.checked }}</div>{% endif %}
+  </div>
+  {% endif %}
 </div>
 {% else %}
 <div class="kpi-grid">
@@ -139,6 +150,17 @@
     <div class="kpi-value">{{ last_restore_test }}</div>
     {% if !last_restore_test_day.is_empty() %}<div class="kpi-sub">{{ last_restore_test_day }}{% if !last_restore_test_duration.is_empty() %}, {{ last_restore_test_duration }}{% endif %}</div>{% endif %}
   </div>
+  {% if let Some(lzl) = lzl_tile %}
+  <div class="kpi-card" id="lzl-tile">
+    <div class="kpi-label">
+      {% if is_de %}LZL-Archive{% else %}LZL archives{% endif %}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Jedes neue Archiv wird vor dem Hochladen vollständig geprüft. Einmal am Tag packt, beschädigt, repariert und entpackt DB2WORM außerdem Testdaten mit den Einstellungen deiner Jobs.{% else %}Every new archive is checked completely before the upload. Once a day DB2WORM also packs, damages, repairs and unpacks test data with the settings of your jobs.{% endif %}">?</span>
+    </div>
+    <div class="kpi-value">{{ lzl.value }}</div>
+    <div class="kpi-sub">{{ lzl.counts }}</div>
+    {% if !lzl.checked.is_empty() %}<div class="kpi-sub">{{ lzl.checked }}</div>{% endif %}
+  </div>
+  {% endif %}
 </div>
 {% endif %}
 

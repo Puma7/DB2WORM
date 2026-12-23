@@ -6,3 +6,5 @@
 vendor/lzlab/** -text
 vendor/lzlab/README.md text eol=lf
 vendor/lzlab/SHA256SUMS text eol=lf
+# Archives of released LZLab versions must keep their exact bytes.
+*.lzl binary

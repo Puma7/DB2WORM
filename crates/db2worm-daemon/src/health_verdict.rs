@@ -19,6 +19,7 @@ use crate::disk_need::StagingNeed;
 use crate::executor::WormProbeState;
 use crate::jobs::{DatabaseSelectionMode, ServerRole};
 use crate::local_time::DisplayClock;
+use crate::lzl_health::{DamageKind, LzlHealth, is_checked};
 use crate::pipeline::ObservedTailscaleLinkState;
 use crate::producers::build_source_id;
 use crate::schedule_clock::{next_job_run, next_run};
@@ -72,6 +73,7 @@ pub struct HealthFacts<'a> {
     pub alerts: &'a AlertState,
     pub standby: &'a StandbyStateStore,
     pub known_databases: &'a crate::coverage::KnownDatabases,
+    pub lzl: &'a LzlHealth,
     pub last_restore_test: Option<&'a RestoreTestRecord>,
     pub restore_tests: &'a RestoreTestHistory,
     /// Jobs whose next full backup does not fit on the drive.
@@ -211,6 +213,7 @@ pub fn judge_health(
     let mirrored_until = judge_standby(cfg, facts, &mut found);
     judge_incidents(cfg, facts, &clock, &mut found);
     judge_storage(facts, now_utc, &clock, &mut found);
+    judge_archives(cfg, facts.lzl, now_utc, &clock, &mut found);
     if !cfg.is_unused()
         && !Notifier::new(cfg.notify.clone()).is_ok_and(|notifier| notifier.has_alert_channels())
     {
@@ -1046,6 +1049,8 @@ fn judge_incidents(
                 )
             }
             None if scope.starts_with("standby:") => continue,
+            // Judged in `judge_archives`.
+            None if scope == crate::lzl_health::CHECK_SCOPE => continue,
             None => (None, scope.as_str()),
         };
         let (what_de, what_en) = match action.to_ascii_lowercase().as_str() {
@@ -1076,6 +1081,81 @@ fn judge_incidents(
             SHOW_CAUSE,
             FAILURES,
         );
+    }
+}
+
+/// Whether `.lzl` archives can still be unpacked.
+fn judge_archives(
+    cfg: &DaemonConfig,
+    lzl: &LzlHealth,
+    now_utc: DateTime<Utc>,
+    clock: &DisplayClock,
+    found: &mut Findings,
+) {
+    if is_checked(cfg) && lzl.has_failed_check() {
+        found.add(
+            HealthLevel::Problem,
+            (
+                "Die tägliche Prüfung von LZLab ist fehlgeschlagen. Stelle Jobs mit .lzl auf 7-Zip um, bis die Ursache gefunden ist.".to_string(),
+                "The daily LZLab check failed. Switch jobs with .lzl to 7-Zip until the cause is found.".to_string(),
+            ),
+            SHOW_CAUSE,
+            FAILURES,
+        );
+    } else if is_checked(cfg) && lzl.is_check_overdue(now_utc) {
+        found.add(
+            HealthLevel::Warning,
+            (
+                "Die tägliche Prüfung von LZLab ist seit Tagen nicht gelaufen. Die Ursache steht im Protokoll des Dienstes.".to_string(),
+                "The daily LZLab check has not run for days. The log of the service names the cause.".to_string(),
+            ),
+            ("LZLab prüfen", "Check LZLab"),
+            "/settings#section-lzlab",
+        );
+    }
+    let damages = lzl.recent_damages(now_utc);
+    for kind in [DamageKind::Lost, DamageKind::Repaired, DamageKind::BadPack] {
+        let mut of_kind = damages.iter().filter(|d| d.kind == kind);
+        let Some(newest) = of_kind.next() else {
+            continue;
+        };
+        let (name, day) = (&newest.file_name, clock.day(newest.seen_at_utc));
+        let (level, de, en) = match kind {
+            DamageKind::Lost => (
+                HealthLevel::Problem,
+                format!(
+                    "Das Archiv {name} ist beschädigt und ließ sich am {day} nicht reparieren. Mache eine neue Vollsicherung."
+                ),
+                format!(
+                    "The archive {name} is damaged and could not be repaired on {day}. Make a new full backup."
+                ),
+            ),
+            DamageKind::Repaired => (
+                HealthLevel::Warning,
+                format!(
+                    "Das Archiv {name} war am {day} beschädigt und wurde repariert. Prüfe den Speicher und mache eine neue Vollsicherung."
+                ),
+                format!(
+                    "The archive {name} was damaged on {day} and has been repaired. Check the storage and make a new full backup."
+                ),
+            ),
+            DamageKind::BadPack => (
+                HealthLevel::Warning,
+                format!(
+                    "Ein neues Archiv war am {day} fehlerhaft und wurde verworfen. Prüfe Arbeitsspeicher und Festplatte dieses Servers."
+                ),
+                format!(
+                    "A new archive was faulty on {day} and was thrown away. Check the memory and the disk of this server."
+                ),
+            ),
+        };
+        let more = of_kind.count();
+        let (more_de, more_en) = if more > 0 {
+            (format!(" Weitere: {more}."), format!(" Others: {more}."))
+        } else {
+            Default::default()
+        };
+        found.add(level, (de + &more_de, en + &more_en), SHOW_CAUSE, FAILURES);
     }
 }
 
@@ -1308,6 +1388,7 @@ mod tests {
         watcher: Option<WatcherStatusSnapshot>,
         history: RestoreTestHistory,
         shortages: Vec<StagingNeed>,
+        lzl: LzlHealth,
     }
 
     impl Fixture {
@@ -1327,6 +1408,7 @@ mod tests {
                 alerts: &self.alerts,
                 standby: &self.standby,
                 known_databases: &self.known,
+                lzl: &self.lzl,
                 last_restore_test: self.test.as_ref(),
                 restore_tests: &self.history,
                 staging_shortages: &self.shortages,
@@ -1506,6 +1588,73 @@ mod tests {
         let empty = Fixture::default().judge(&config(&[]));
         assert_eq!(empty.level, HealthLevel::Warning);
         assert!(empty.headline.contains("„Nachts“"));
+    }
+
+    #[test]
+    fn damaged_archives_and_failed_checks_are_never_green() {
+        use crate::lzl_health::{CheckOutcome, Damage, LzlCheck};
+        let mut cfg = config(&["shop"]);
+        cfg.jobs[0].compression.format = crate::jobs::ArchiveFormat::LzLab;
+        let judge = |cfg: &DaemonConfig, lzl: LzlHealth| {
+            let mut fx = Fixture::healthy(&["shop"]);
+            fx.lzl = lzl;
+            fx.judge(cfg)
+        };
+        let checked = |outcome| LzlHealth {
+            last_check: Some(LzlCheck {
+                at_utc: noon(),
+                outcome,
+                program_sha256: String::new(),
+                detail: String::new(),
+            }),
+            ..LzlHealth::default()
+        };
+        assert_eq!(
+            judge(&cfg, checked(CheckOutcome::Passed)).level,
+            HealthLevel::Ok
+        );
+        let failed = judge(&cfg, checked(CheckOutcome::Failed));
+        assert_eq!(failed.level, HealthLevel::Problem);
+        assert!(
+            failed
+                .headline
+                .contains("Prüfung von LZLab ist fehlgeschlagen")
+        );
+        let overdue = LzlHealth {
+            watched_since_utc: Some(at(1, 12, 0)),
+            ..checked(CheckOutcome::NotRun)
+        };
+        assert_eq!(judge(&cfg, overdue.clone()).level, HealthLevel::Warning);
+        // Without any use of LZLab the old state says nothing.
+        assert_eq!(judge(&config(&["shop"]), overdue).level, HealthLevel::Ok);
+
+        for (kind, level, text) in [
+            (DamageKind::Lost, HealthLevel::Problem, "ließ sich am"),
+            (
+                DamageKind::Repaired,
+                HealthLevel::Warning,
+                "wurde repariert",
+            ),
+            (DamageKind::BadPack, HealthLevel::Warning, "wurde verworfen"),
+        ] {
+            let damage = |name: &str| Damage {
+                file_name: name.to_string(),
+                kind,
+                seen_at_utc: at(9, 12, 0),
+                detail: String::new(),
+                is_reported: true,
+                is_logged: true,
+            };
+            let lzl = LzlHealth {
+                damages: vec![damage("a.lzl"), damage("b.lzl")],
+                ..LzlHealth::default()
+            };
+            let verdict = judge(&cfg, lzl);
+            assert_eq!(verdict.level, level);
+            assert_eq!(verdict.findings.len(), 1);
+            assert!(verdict.headline.contains(text), "{}", verdict.headline);
+            assert!(verdict.headline.ends_with("Weitere: 1."));
+        }
     }
 
     #[test]

@@ -750,6 +750,7 @@ where
                 .unwrap_or_default(),
             standby: &sb_state,
             known_databases: &crate::coverage::KnownDatabases::load(&cfg.data_dir),
+            lzl: &crate::lzl_health::LzlHealth::load(&cfg.data_dir),
             last_restore_test: last_restore_test.as_ref(),
             restore_tests: &catalog_store
                 .map(RestoreTestHistory::load)

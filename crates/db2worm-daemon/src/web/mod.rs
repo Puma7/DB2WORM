@@ -92,6 +92,7 @@ use crate::jobs::{
     parse_and_validate_7z_switches, slugify_id, validate_db_password_env_name,
 };
 use crate::local_time::{DisplayClock, parse_time_zone};
+use crate::lzl_health::LzlHealth;
 use crate::metrics::{PROMETHEUS_CONTENT_TYPE, render_prometheus_metrics};
 use crate::pipeline::{
     PipelineError, UPLOAD_AB_BENCHMARK_AUTO_MIB, UploadAbBenchmarkReport, UploadBenchmarkStore,
@@ -1570,6 +1571,7 @@ struct DashboardTemplate {
     last_restore_test: String,
     last_restore_test_day: String,
     last_restore_test_duration: String,
+    lzl_tile: Option<LzlTileView>,
     heading_databases: String,
     empty_databases: String,
     heading_nas_guidance: String,
@@ -1600,6 +1602,12 @@ struct DashboardTemplate {
     watcher_summary_detail: String,
     csrf_token: String,
     auth_active: bool,
+}
+
+struct LzlTileView {
+    value: String,
+    counts: String,
+    checked: String,
 }
 
 struct BenchmarkResultRowView {

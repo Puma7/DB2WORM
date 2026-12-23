@@ -298,7 +298,8 @@ async fn the_password_is_not_on_the_command_line() {
         .await
         .unwrap();
     let log = std::fs::read_to_string(log).unwrap();
-    assert_eq!(log.matches("--passphrase-stdin").count(), 2, "{log}");
+    // Packing, opening the new archive again, and unpacking.
+    assert_eq!(log.matches("--passphrase-stdin").count(), 3, "{log}");
     assert!(!log.contains("4711"), "{log}");
 }
 
