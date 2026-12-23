@@ -79,7 +79,9 @@ struct TakeoverTemplate {
     task_name: String,
     is_mirroring: bool,
     is_mssql: bool,
+    /// The copy can take over as it is. An online copy can only be rebuilt from the storage.
     can_promote: bool,
+    can_go_back: bool,
     databases: Vec<TakeoverDbView>,
     /// Mirrored databases that did not take over yet.
     open_databases: Vec<String>,
@@ -387,6 +389,7 @@ pub(super) async fn takeover_page_handler(
             status_is_error,
             is_mirroring: task.enabled,
             is_mssql,
+            can_go_back: conn.is_some(),
             can_promote: conn.is_some()
                 && (!is_mssql || task.restore_mode != RestoreMirrorMode::Recovery),
             databases,

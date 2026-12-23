@@ -1030,18 +1030,12 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
             let conn_name = conn
                 .map(|c| c.name.clone())
                 .unwrap_or_else(|| t.target_connection_id.clone());
-            let is_mssql = conn.is_some_and(|c| c.engine == DatabaseEngine::MsSql);
             let mode = match t.restore_mode {
                 RestoreMirrorMode::Recovery => "recovery",
                 RestoreMirrorMode::NoRecovery => "no_recovery",
                 RestoreMirrorMode::Standby => "standby",
             }
             .to_string();
-            let can_promote = !is_mssql
-                || matches!(
-                    t.restore_mode,
-                    RestoreMirrorMode::NoRecovery | RestoreMirrorMode::Standby
-                );
             let checkdb_hour_label = if !t.verify_checkdb {
                 match locale {
                     Locale::De => "Aus".to_string(),
@@ -1167,7 +1161,7 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
                     .collect::<std::collections::BTreeSet<_>>()
                     .into_iter()
                     .collect(),
-                can_promote: can_promote && conn.is_some(),
+                can_take_over: conn.is_some(),
             }
         })
         .collect()

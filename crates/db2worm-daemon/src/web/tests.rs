@@ -3910,6 +3910,28 @@ async fn emergency_page_stops_and_resumes_a_mirror_and_guides_after_the_takeover
             .contains("section-standby")
     );
 
+    // An online copy cannot take over as it is, but can go back to a point in time.
+    let set_mode = |mode| {
+        let mut cfg = state.config_snapshot();
+        cfg.restore_tasks[0].restore_mode = mode;
+        state.replace_config(cfg);
+    };
+    assert!(
+        get("/standby/takeover?lang=en")
+            .await
+            .contains("takeover-newest")
+    );
+    set_mode(RestoreMirrorMode::Recovery);
+    let online = get("/standby/takeover?lang=en").await;
+    assert!(!online.contains("takeover-newest"));
+    assert!(online.contains("id=\"takeover-form\"") && online.contains("choose \"Newest state\""));
+    assert!(
+        get("/standby?lang=en")
+            .await
+            .contains("Emergency: stop now")
+    );
+    set_mode(RestoreMirrorMode::NoRecovery);
+
     // A sync that has started or waits for its turn ends, too.
     let busy = state.coordinator.lanes().exclusive().await;
     post_form(&state, format!("{base}/restore/tasks/run"), "id=mirror").await;

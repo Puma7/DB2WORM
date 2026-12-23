@@ -86,10 +86,15 @@
       <div class="btn-row"><button type="submit" class="btn btn-danger">{% if is_de %}Jetzt übernehmen{% else %}Take over now{% endif %}</button></div>
     </form>
   </div>
+  {% endif %}
 
+  {% if can_go_back && !open_databases.is_empty() %}
   <div class="sub-panel" id="takeover-point">
-    <div class="sub-panel-title">{% if is_de %}Oder: auf einen Zeitpunkt zurückgehen{% else %}Or: go back to a point in time{% endif %}</div>
+    <div class="sub-panel-title">{% if can_promote %}{% if is_de %}Oder: auf einen Zeitpunkt zurückgehen{% else %}Or: go back to a point in time{% endif %}{% else %}{% if is_de %}2. Zeitpunkt wählen und übernehmen{% else %}2. Choose a point in time and take over{% endif %}{% endif %}</div>
     <p class="small muted">{% if is_de %}Richtig, wenn die Daten beschädigt oder falsch sind. Die Kopie wird aus dem Speicher neu aufgebaut und geprüft. Erst ohne Fehler übernimmt dieser Server. Was nach dem Zeitpunkt geändert wurde, fehlt dann.{% else %}Right when the data is damaged or wrong. The copy is rebuilt from the storage and checked. This server only takes over when there are no errors. Changes made after that time are missing then.{% endif %}</p>
+    {% if !can_promote %}
+    <p class="small muted">{% if is_de %}Ist nur der Hauptserver ausgefallen, wähle „Neuester Stand“.{% else %}If only the main server failed, choose "Newest state".{% endif %}</p>
+    {% endif %}
     {% if is_mssql %}
     <form method="post" action="/standby/takeover/point" id="takeover-form">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />

@@ -166,9 +166,9 @@
               </form>
             </details>
             {% endif %}
-            {% if t.can_promote || !t.promoted_databases.is_empty() %}
+            {% if t.can_take_over || !t.promoted_databases.is_empty() %}
             <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; padding-top:8px; border-top:1px solid var(--border);">
-              {% if t.enabled && t.can_promote %}
+              {% if t.enabled && t.can_take_over %}
               <form method="post" action="/standby/takeover/stop" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ t.id }}" />
@@ -179,7 +179,7 @@
                 <input type="hidden" name="task" value="{{ t.id }}" />
                 <input type="hidden" name="lang" value="{{ lang }}" />
                 <input type="hidden" name="theme" value="{{ theme }}" />
-                <button type="submit" class="btn btn-secondary btn-sm">{% if t.can_promote %}{% if is_de %}Hauptserver ausgefallen: hier übernehmen{% else %}Main server failed: take over here{% endif %}{% else %}{% if is_de %}Nach der Übernahme: nächste Schritte{% else %}After the takeover: next steps{% endif %}{% endif %}</button>
+                <button type="submit" class="btn btn-secondary btn-sm">{% if t.can_take_over %}{% if is_de %}Hauptserver ausgefallen: hier übernehmen{% else %}Main server failed: take over here{% endif %}{% else %}{% if is_de %}Nach der Übernahme: nächste Schritte{% else %}After the takeover: next steps{% endif %}{% endif %}</button>
               </form>
             </div>
             {% endif %}

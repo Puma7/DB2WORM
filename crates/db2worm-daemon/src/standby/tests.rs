@@ -8885,6 +8885,21 @@ async fn going_back_takes_over_only_after_a_clean_check() {
 }
 
 #[tokio::test]
+async fn an_online_copy_can_go_back_and_take_over() {
+    let Some(bench) = StandbyBench::new(DatabaseEngine::MsSql, "erp", RestoreMirrorMode::Recovery)
+    else {
+        return;
+    };
+    bench.publish("erp", BackupKind::Full, 0, 100, 200).await;
+    bench.publish("erp", BackupKind::Log, 10, 200, 300).await;
+    assert_eq!(bench.sync().await.error, None);
+    bench.set_db("erp", TargetDbState::Online);
+    let done = bench.go_back_to(Some(5)).await;
+    assert!(done.passed, "{:?}", done.error);
+    assert!(bench.state("erp").promoted_at_utc.is_some());
+}
+
+#[tokio::test]
 async fn going_back_leaves_the_mirror_alone_when_it_cannot_start() {
     let Some(mut bench) = StandbyBench::with_logs().await else {
         return;

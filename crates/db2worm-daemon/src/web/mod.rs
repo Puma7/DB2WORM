@@ -1352,7 +1352,7 @@ struct RestoreTaskView {
     last_error: String,
     /// Databases behind the failover fence. They are not mirrored until "Mirror again".
     promoted_databases: Vec<String>,
-    can_promote: bool,
+    can_take_over: bool,
 }
 
 /// Shown in the header of every page.
