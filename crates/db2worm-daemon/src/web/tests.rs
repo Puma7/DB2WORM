@@ -4026,8 +4026,25 @@ async fn emergency_page_stops_and_resumes_a_mirror_and_guides_after_the_takeover
     let mut cfg = state.config_snapshot();
     cfg.restore_tasks[0].pause_on_corruption = true;
     state.replace_config(cfg);
-    pause_mirror_after_corruption(&state, "mirror", op).await;
+    // The check that found the errors ends normally, a sync behind it does not start.
+    let busy = state.coordinator.lanes().exclusive().await;
+    let check =
+        state
+            .coordinator
+            .spawn_standby_task(Arc::clone(&state), "mirror".to_string(), true);
+    let waiting =
+        state
+            .coordinator
+            .spawn_standby_task(Arc::clone(&state), "mirror".to_string(), false);
+    pause_mirror_after_corruption(&state, "mirror", check).await;
     assert!(!is_running());
+    let job_state = |op: OperationId| {
+        let job = state.coordinator.job_status_by_str(&op.to_string());
+        job.unwrap().state
+    };
+    assert_eq!(job_state(waiting), "cancelled");
+    assert_eq!(job_state(check), "queued");
+    drop(busy);
 
     let data_dir = state.config_snapshot().data_dir;
     let mut store = StandbyStateStore::load(&data_dir);
@@ -4242,6 +4259,31 @@ async fn going_back_needs_a_time_and_a_confirmation_and_stops_the_mirror_first()
     .await
     .unwrap();
     assert!(page.contains("Not taken over"));
+
+    // A backup source is never overwritten, not even through a stopped mirror.
+    let mut cfg = state.config_snapshot();
+    cfg.jobs = vec![crate::jobs::BackupJobConfig {
+        id: "live".to_string(),
+        enabled: true,
+        connection_id: "sql".to_string(),
+        selection_mode: crate::jobs::DatabaseSelectionMode::Selected,
+        selected_databases: vec!["ERP".to_string()],
+        ..Default::default()
+    }];
+    let refused = crate::executor::take_over_from_point(
+        &cfg,
+        &state.catalog,
+        "mirror",
+        &crate::standby::TakeoverRequest {
+            target_database: "erp".to_string(),
+            stop_at_utc: None,
+        },
+        OperationId::new(),
+        None,
+    )
+    .await;
+    assert!(!refused.target_touched);
+    assert!(refused.error.unwrap().contains("is not overwritten"));
 
     // Without the newest backups there is no takeover, unless the operator clears the box.
     post_form(

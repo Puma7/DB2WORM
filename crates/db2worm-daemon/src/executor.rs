@@ -3734,6 +3734,22 @@ pub async fn take_over_from_point(
         ));
     };
 
+    // The connection may point to another server by now, and saving skips this check for stopped
+    // mirrors.
+    if let Some(reason) = crate::jobs::check_hotspare_source_collision(
+        &cfg.databases,
+        &cfg.connections,
+        &cfg.jobs,
+        target_conn,
+        &request.target_database,
+        Some(&request.target_database),
+    ) {
+        return failed(format!(
+            "'{}' is backed up on this very server, so it may hold live data and is not overwritten. Next step: check the connection of the mirror on the Standby Server page. {reason}",
+            request.target_database
+        ));
+    }
+
     // A sync that still runs stops its check and all work on other databases.
     let _request = crate::standby::PromotionRequest::announce(
         op_id,

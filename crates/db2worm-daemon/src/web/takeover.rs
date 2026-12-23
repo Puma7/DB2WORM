@@ -130,7 +130,14 @@ pub(crate) async fn pause_mirror_after_corruption(
     if !find_task(&state.config_arc(), task_id).is_some_and(|t| t.pause_on_corruption) {
         return;
     }
-    let event = match set_mirror_enabled(state, task_id, false).await {
+    let paused = set_mirror_enabled(state, task_id, false).await;
+    if !matches!(paused, Ok(false)) {
+        // A sync that already waits would still apply newer backups.
+        state
+            .coordinator
+            .cancel_syncs_behind(op_id, task_id, &state.catalog);
+    }
+    let event = match paused {
         Ok(false) => return,
         Ok(true) => AuditEvent::warning(
             op_id,

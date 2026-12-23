@@ -1676,19 +1676,30 @@ impl JobCoordinator {
     /// off still ends; nothing follows it. Returns whether there may be such a step.
     pub fn cancel_standby_task_jobs(&self, task_id: &str, catalog: &Mutex<CatalogStore>) -> bool {
         // Both must stop, so no short-circuit.
-        self.stop_mirror_jobs(task_id, STANDBY_JOB_PREFIX, catalog)
+        self.stop_mirror_jobs(task_id, STANDBY_JOB_PREFIX, None, catalog)
             | self.cancel_catch_up(task_id, catalog)
     }
 
     /// Ends failovers of one mirror that still fetch the newest backups. Nothing takes over then.
     pub(crate) fn cancel_catch_up(&self, task_id: &str, catalog: &Mutex<CatalogStore>) -> bool {
-        self.stop_mirror_jobs(task_id, CATCH_UP_JOB_PREFIX, catalog)
+        self.stop_mirror_jobs(task_id, CATCH_UP_JOB_PREFIX, None, catalog)
+    }
+
+    /// Ends the syncs of one mirror that wait behind the job `current`, which goes on.
+    pub(crate) fn cancel_syncs_behind(
+        &self,
+        current: OperationId,
+        task_id: &str,
+        catalog: &Mutex<CatalogStore>,
+    ) {
+        self.stop_mirror_jobs(task_id, STANDBY_JOB_PREFIX, Some(current), catalog);
     }
 
     fn stop_mirror_jobs(
         &self,
         task_id: &str,
         name_prefix: &str,
+        except: Option<OperationId>,
         catalog: &Mutex<CatalogStore>,
     ) -> bool {
         let ids: Vec<String> = self
@@ -1698,6 +1709,7 @@ impl JobCoordinator {
             .iter()
             .filter(|(_, job)| {
                 job.is_active()
+                    && Some(job.operation_id) != except
                     && job
                         .job_id
                         .as_deref()

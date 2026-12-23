@@ -15,9 +15,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Relay Warning on the Standby Server (`db2worm-daemon`):** If Tailscale sends the downloads through a slow relay instead of a direct connection, the standby server now sends the same alert as the main server.
 
 ### Changed
-- **Order of the Backup Jobs Page (`db2worm-daemon`):** Running and recent runs come first, 10 per page, then the backup jobs, then the form for a new job. The form is closed until you open it.
 - **Takeover Never Rebuilds the Copy by Itself (`db2worm-daemon`):** While a takeover waits, a sync only applies what fits onto the copy. If a newer full backup would need a rebuild, the copy stays as it is and the page offers the choice.
 - **Overview After a Takeover (`db2worm-daemon`):** The overview is red until a server that took over makes backups of its own, and it names a stopped mirror instead of a missing backup job.
+- **Order of the Backup Jobs Page (`db2worm-daemon`):** Running and recent runs come first, 10 per page, then the backup jobs, then the form for a new job. The form is closed until you open it.
 
 ### Fixed
 - **Form for a New Job Could Not Be Closed (`db2worm-daemon`):** Without any backup job, "Close" opened the same form again.
