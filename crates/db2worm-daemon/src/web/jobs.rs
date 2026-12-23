@@ -399,8 +399,8 @@ fn copy_folder_notes(
         let kept_size = size(plan.kept_bytes);
         let text = say!(
             locale,
-            "Das Größenlimit reicht nicht: Mindestens {kept_size} müssen bleiben, damit sich die Datenbanken wiederherstellen lassen (op={op_id}).",
-            "The size limit is too small: at least {kept_size} must stay so that the databases can be restored (op={op_id})."
+            "Das Größenlimit reicht nicht: Mindestens {kept_size} müssen bleiben, damit sich die Datenbanken wiederherstellen lassen. Bitte das Limit erhöhen oder weniger Sicherungen kopieren (op={op_id}).",
+            "The size limit is too small: at least {kept_size} must stay so that the databases can be restored. Raise the limit or copy fewer backups (op={op_id})."
         );
         notes.push(note(text, true));
     }
