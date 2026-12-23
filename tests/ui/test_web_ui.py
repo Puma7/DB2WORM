@@ -487,6 +487,22 @@ class StandbyTests(PageChecks, LabTestCase):
         expect(page.locator("#w2_admin_pw")).to_have_value("")
         expect(page.locator("#w2_win_auth")).not_to_be_checked()
 
+    def test_wizards_warn_when_nobody_would_be_notified(self):
+        for prefix, wizard in [("w1", "backup"), ("w2", "hotspare")]:
+            with self.subTest(wizard=wizard):
+                page = self.open(f"/setup?wizard={wizard}", "de")
+                note = page.locator(f"#{prefix}-no-alerts")
+                step = f"set{prefix.upper()}Step"
+                page.evaluate(
+                    f"() => {{ document.getElementById('{prefix}_tg_chat').value = '';"
+                    f" document.getElementById('{prefix}_webhooks').value = ''; {step}(5); }}"
+                )
+                expect(note).to_contain_text("Niemand wird benachrichtigt.")
+                page.evaluate(f"{step}(4)")
+                page.locator(f"#{prefix}_webhooks").fill("https://hooks.example.com/a")
+                page.evaluate(f"{step}(5)")
+                expect(note).to_be_hidden()
+
     def test_wizard_follows_a_sync_of_several_hours_to_its_end(self):
         page = self.open("/setup?wizard=hotspare", "de")
         job = {

@@ -871,6 +871,17 @@ impl JobProgressHandle {
         }
     }
 
+    /// Whether bytes moved to or from the storage within the last seconds.
+    pub(crate) fn is_transferring(&self) -> bool {
+        let g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        g.get(&self.op_id.to_string())
+            .and_then(|entry| entry.transfer.as_ref())
+            .is_some_and(|tr| {
+                tr.bytes_done < tr.total_bytes
+                    && Utc::now() - tr.last_progress_utc < chrono::Duration::seconds(10)
+            })
+    }
+
     pub fn set_transport_detail(&self, detail: Option<String>) {
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
@@ -3780,6 +3791,9 @@ mod watermark_tests {
         let t1 = st1.transfer.unwrap();
         assert_eq!(t1.direction, "upload");
         assert_eq!(t1.bytes_done, 50);
+        assert!(progress.is_transferring());
+        progress.update_transfer_progress(db2worm_storage::TransferDirection::Upload, 100, 100);
+        assert!(!progress.is_transferring());
         assert_eq!(
             t1.network_path.as_deref(),
             Some("Direct (192.168.1.50:41641)")

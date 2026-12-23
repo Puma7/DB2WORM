@@ -77,6 +77,8 @@ pub(super) struct SetupTemplate {
     pub(super) cfg_telegram_chat_id: String,
     pub(super) telegram_token_env: String,
     pub(super) cfg_webhook_urls: String,
+    /// Alerts reach somebody already, for example by email.
+    pub(super) has_alert_channels: bool,
     pub(super) smb_secret_ready: bool,
     pub(super) seven_zip_secret_ready: bool,
     pub(super) telegram_secret_ready: bool,
@@ -417,6 +419,8 @@ pub(super) async fn setup_wizards_handler(
             .unwrap_or_default(),
         telegram_token_env: tg_env.clone(),
         cfg_webhook_urls: cfg_for_bg.notify.webhook_urls.join("\n"),
+        has_alert_channels: db2worm_notify::Notifier::new(cfg_for_bg.notify.clone())
+            .is_ok_and(|notifier| notifier.has_alert_channels()),
         smb_secret_ready: vault_snap
             .source_for("DB2WORM_SMB_PASSWORD")
             .is_configured(),

@@ -770,6 +770,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <span>{% if is_de %}<strong>Schwächere WORM-Sperre bestätigen:</strong> Neue Backups sind schlechter geschützt. Schon gesperrte behalten ihre Sperre.{% else %}<strong>Confirm the weaker WORM lock:</strong> New backups are less protected. Backups that are already locked keep their lock.{% endif %}</span>
         </label>
       </div>
+      <div id="w1-no-alerts" class="alert alert-warn hidden" style="margin-top:12px;">
+        {% if is_de %}<strong>Niemand wird benachrichtigt.</strong> Schlägt ein Backup fehl, siehst du das nur auf dieser Oberfläche. Trage in Schritt 4 Telegram oder einen Webhook ein. E-Mail richtest du in den <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">Einstellungen</a> ein.{% else %}<strong>Nobody is notified.</strong> If a backup fails, you only see it in this interface. Enter Telegram or a webhook in step 4. Email is set up in the <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">settings</a>.{% endif %}
+      </div>
       <div id="w1-apply-res" class="inline-result" role="status" aria-live="polite"></div>
     </div>
 
@@ -1150,6 +1153,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </label>
       </div>
       <p class="small muted">{% if is_de %}<strong>Für den Notfall:</strong> Die Benutzer (Logins) des Haupt-SQL-Servers stehen nicht in der Datenbank und werden nicht mitkopiert. Lege den Login deiner Anwendung auch auf diesem SQL Server an, sonst kann sie sich nach einem Ausfall hier nicht anmelden.{% else %}<strong>For an emergency:</strong> the logins of the main SQL Server are not part of the database and are not copied. Create the login of your application on this SQL Server too, or it cannot sign in here after a failure.{% endif %}</p>
+      <div id="w2-no-alerts" class="alert alert-warn hidden" style="margin-top:12px;">
+        {% if is_de %}<strong>Niemand wird benachrichtigt.</strong> Findet die Prüfung (CHECKDB) einen Fehler oder bleiben Backups aus, siehst du das nur auf dieser Oberfläche. Trage in Schritt 4 Telegram oder einen Webhook ein. E-Mail richtest du in den <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">Einstellungen</a> ein.{% else %}<strong>Nobody is notified.</strong> If the check (CHECKDB) finds an error or backups stop arriving, you only see it in this interface. Enter Telegram or a webhook in step 4. Email is set up in the <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">settings</a>.{% endif %}
+      </div>
       <div id="w2-apply-res" class="inline-result" role="status" aria-live="polite"></div>
       <details class="guide-box">
         <summary>{% if is_de %}Sicherheitsgarantie für Server A &amp; WORM-Speicher{% else %}Safety Guarantee for Server A &amp; WORM Storage{% endif %}</summary>
@@ -1680,9 +1686,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     document.getElementById(prefix + '-finish')?.classList.toggle('hidden', cur < total);
   }
 
-  function setW1Step(n) { W1_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w1', W1_STEP, 5); if (W1_STEP === 4 || W1_STEP === 5) updateW1WormEstimate(); }
+  const HAS_ALERT_CHANNELS = {% if has_alert_channels %}true{% else %}false{% endif %};
+  function updateNoAlertsNote(prefix) {
+    const isEmpty = function (id) { return !document.getElementById(prefix + id).value.trim(); };
+    const isSilent = !HAS_ALERT_CHANNELS && isEmpty('_tg_chat') && isEmpty('_webhooks');
+    document.getElementById(prefix + '-no-alerts').classList.toggle('hidden', !isSilent);
+  }
+
+  function setW1Step(n) { W1_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w1', W1_STEP, 5); if (W1_STEP === 4 || W1_STEP === 5) updateW1WormEstimate(); updateNoAlertsNote('w1'); }
   function stepW1(d) { if (W1_STEP + d < 1) { showHub(); return; } setW1Step(W1_STEP + d); }
-  function setW2Step(n) { W2_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w2', W2_STEP, 5); }
+  function setW2Step(n) { W2_STEP = Math.max(1, Math.min(5, n)); renderStepBar('w2', W2_STEP, 5); updateNoAlertsNote('w2'); }
   function stepW2(d) { if (W2_STEP + d < 1) { showHub(); return; } setW2Step(W2_STEP + d); }
   function setW3Step(n) {
     W3_STEP = Math.max(1, Math.min(4, n));

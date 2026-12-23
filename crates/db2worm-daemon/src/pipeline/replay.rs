@@ -1480,7 +1480,7 @@ pub async fn replay_pending_uploads_filtered(
             let (upload_res, _) = with_live_network_path(
                 progress,
                 NETWORK_PATH_INTERVAL,
-                || observe_network_path(cfg),
+                || observe_network_path(cfg, op_id),
                 with_live_transport_badge(
                     backend,
                     progress,
