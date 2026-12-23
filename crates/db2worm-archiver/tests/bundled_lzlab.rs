@@ -2,6 +2,9 @@
 #![cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 #![allow(clippy::unwrap_used)]
 
+#[cfg(unix)]
+mod common;
+
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
@@ -11,6 +14,9 @@ use db2worm_archiver::{
     LzLabRecommendOptions,
 };
 use db2worm_core::{LzLabCodec, LzLabProfile, SecretString, sha256_file};
+
+#[cfg(unix)]
+use common::write_script;
 
 fn vendor_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/lzlab")
@@ -379,13 +385,12 @@ async fn streaming_and_calibration_work() {
 /// `command`, with the new files in `$lzl` and `$lzr` and the output in `$out`.
 #[cfg(unix)]
 fn recording(dir: &Path, command: &str, after: &str) -> (LzLabConfig, PathBuf) {
-    use std::os::unix::fs::PermissionsExt;
     let log = dir.join("calls.log");
     let script = dir.join("lzlab-recording");
     let real = vendor_dir().join("linux-x64/lzlab").canonicalize().unwrap();
-    std::fs::write(
+    write_script(
         &script,
-        format!(
+        &format!(
             r#"#!/bin/sh
 echo "$*" >> '{log}'
 for arg in "$@"; do
@@ -399,9 +404,7 @@ echo "$out"
             log = log.display(),
             real = real.display(),
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     (LzLabConfig::new(script), log)
 }
 
@@ -589,8 +592,7 @@ async fn a_backup_that_changes_while_it_is_packed_fails_the_job() {
         real = real.display(),
         other = other.display(),
     );
-    std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_script(&script, &text);
     let config = LzLabConfig::new(script).with_max_threads(4);
     let err = pack(config, &source, dir.path()).await.unwrap_err();
     assert!(err.is_damage(), "{err}");
@@ -614,8 +616,7 @@ async fn a_failed_hash_of_the_backup_leaves_no_files() {
         real = real.display(),
         part = dir.path().join("private.part").display(),
     );
-    std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_script(&script, &text);
     let config = LzLabConfig::new(script).with_max_threads(4);
     let err = pack(config, &source, dir.path()).await.unwrap_err();
     assert!(
@@ -642,8 +643,7 @@ async fn a_failed_pack_stops_the_hash_of_the_backup() {
         "#!/bin/sh\n[ \"$1\" = pack-protected ] || exec '{}' \"$@\"\necho broken >&2\nexit 3\n",
         real.display()
     );
-    std::fs::write(&script, text).unwrap();
-    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    write_script(&script, &text);
     let config = LzLabConfig::new(script).with_max_threads(4);
     let err = pack(config, &source, dir.path()).await.unwrap_err();
     assert!(

@@ -3,6 +3,9 @@
 #![cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
 #![allow(clippy::unwrap_used)]
 
+#[cfg(unix)]
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +18,9 @@ use db2worm_archiver::{
     LzLabObserver, LzLabStep,
 };
 use db2worm_core::{LzLabCodec, LzLabProfile, SecretString, sha256_file};
+
+#[cfg(unix)]
+use common::write_script;
 
 const MIB: usize = 1024 * 1024;
 const VARIANTS: [(LzLabProfile, LzLabCodec); 10] = [
@@ -194,21 +200,18 @@ async fn every_kind_and_size_of_data_survives() {
 #[cfg(unix)]
 #[tokio::test]
 async fn large_archives_are_compared_in_parts() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let [script, log, source] =
         ["lzlab-recording", "calls.log", "db.bak"].map(|name| dir.path().join(name));
     let real = program().canonicalize().unwrap();
-    std::fs::write(
+    write_script(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$*\" >> '{}'\nexec '{}' \"$@\"\n",
             log.display(),
             real.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     // Mostly a hole in the file, so that the test stays quick.
     std::fs::write(&source, sample(4, MIB, 5)).unwrap();
     let file = std::fs::OpenOptions::new()
@@ -348,7 +351,6 @@ async fn damage_anywhere_is_noticed_and_repaired() {
 #[cfg(unix)]
 #[tokio::test]
 async fn an_archive_that_does_not_open_again_fails_the_backup() {
-    use std::os::unix::fs::PermissionsExt;
     let real = program().canonicalize().unwrap();
     for (broken, expected) in [
         (
@@ -369,8 +371,7 @@ async fn an_archive_that_does_not_open_again_fails_the_backup() {
             "#!/bin/sh\nif [ \"$1\" != unpack-range ]; then exec 'REAL' \"$@\"; fi\n\
              out=$(while [ \"$1\" != -- ]; do shift; done; printf %s \"$3\")\n{broken}\n"
         );
-        std::fs::write(&script, body.replace("REAL", real.to_str().unwrap())).unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&script, &body.replace("REAL", real.to_str().unwrap()));
         let source = dir.path().join("db.bak");
         std::fs::write(&source, sample(4, MIB, 3)).unwrap();
 
@@ -409,7 +410,6 @@ async fn an_archive_that_does_not_open_again_fails_the_backup() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_part_leaves_no_files_of_the_other_parts() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let script = dir.path().join("lzlab-broken");
     let real = program().canonicalize().unwrap();
@@ -420,8 +420,7 @@ async fn a_failed_part_leaves_no_files_of_the_other_parts() {
          '{real}' \"$@\" || exit $?\nsleep 0.3\nexit 0\nfi\nexec '{real}' \"$@\"\n",
         real = real.display()
     );
-    std::fs::write(&script, body).unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_script(&script, &body);
     let source = dir.path().join("db.bak");
     std::fs::File::create(&source)
         .unwrap()

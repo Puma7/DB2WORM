@@ -893,7 +893,6 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
     mod with_the_bundled_program {
         use super::*;
-        use std::os::unix::fs::PermissionsExt;
 
         fn bundled() -> PathBuf {
             Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -912,19 +911,30 @@ mod tests {
             cfg
         }
 
+        /// Writes a shell script and makes it executable. Another process writes the file: if this one did,
+        /// a program that a parallel test starts at that moment could inherit the open file, and running
+        /// the script would fail with "Text file busy".
+        fn write_script(path: &Path, text: &str) {
+            let status = std::process::Command::new("sh")
+                .args(["-c", r#"printf %s "$1" > "$0" && chmod 755 "$0""#])
+                .arg(path)
+                .arg(text)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{status}");
+        }
+
         /// The bundled program, but `command` (a shell pattern) runs `body` instead.
         fn broken(dir: &Path, command: &str, body: &str) -> PathBuf {
             let script = dir.join("lzlab-broken");
             let real = bundled();
-            std::fs::write(
+            write_script(
                 &script,
-                format!(
+                &format!(
                     "#!/bin/sh\ncase \"$1\" in {command}) {body} ;; esac\nexec '{}' \"$@\"\n",
                     real.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            );
             script
         }
 
