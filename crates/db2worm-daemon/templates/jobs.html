@@ -1804,6 +1804,7 @@
     const button = this;
     const box = document.getElementById('copy-folder-check');
     const failed = function (text) { showNotes(box, [{ text: text, is_warning: true }]); };
+    const opId = window.db2wormNewOperationId();
     button.disabled = true;
     box.textContent = JOB_IS_DE ? 'Ordner wird geprüft …' : 'Checking the folder …';
     try {
@@ -1812,6 +1813,7 @@
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
         body: JSON.stringify({
           csrf_token: JOB_CSRF,
+          operation_id: opId,
           lang: JOB_IS_DE ? 'de' : 'en',
           connection_id: document.getElementById('job_connection_id')?.value || null,
           selection_mode: document.getElementById('selection_mode')?.value || 'selected',
@@ -1825,7 +1827,7 @@
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       showNotes(box, (await resp.json()).notes);
     } catch (err) {
-      failed((JOB_IS_DE ? 'Der Test hat nicht geklappt. Bitte die Seite neu laden: ' : 'The test did not work. Reload the page: ') + err.message);
+      failed((JOB_IS_DE ? 'Der Test hat nicht geklappt. Bitte die Seite neu laden: ' : 'The test did not work. Reload the page: ') + err.message + ' (op=' + opId + ')');
     } finally {
       button.disabled = false;
     }

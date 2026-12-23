@@ -2347,6 +2347,8 @@ impl LocalCopyFields {
 #[derive(Debug, Deserialize)]
 struct CopyFolderCheckRequest {
     csrf_token: Option<String>,
+    /// Chosen by the page, so that it can show the ID even when no answer arrives.
+    operation_id: Option<OperationId>,
     lang: Option<String>,
     connection_id: Option<String>,
     selection_mode: Option<String>,

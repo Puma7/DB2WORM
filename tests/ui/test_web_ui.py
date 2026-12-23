@@ -308,6 +308,16 @@ class HealthyBackupTests(PageChecks, LabTestCase):
                     expect(result.first).to_have_text(f"DB2WORM kann in {folder} schreiben.")
                     expect(result.nth(1)).to_contain_text("noch keine Kopien")
                     self.assert_clean(page)
+                    sent = []
+
+                    def no_answer(route):
+                        sent.append(route.request.post_data_json["operation_id"])
+                        route.abort()
+
+                    page.route("**/api/copy-folder/check", no_answer)
+                    page.locator("#btn-check-copy-folder").click()
+                    expect(result).to_contain_text("Bitte die Seite neu laden")
+                    expect(result).to_contain_text(f"(op={sent[0]})")
 
     def test_checkboxes_beside_inputs_sit_on_the_line_of_the_inputs(self):
         page = self.open("/backup-jobs", "de")

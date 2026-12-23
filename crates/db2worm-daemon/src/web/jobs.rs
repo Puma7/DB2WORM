@@ -252,9 +252,14 @@ pub(super) async fn check_copy_folder_handler(
     headers: HeaderMap,
     Json(req): Json<CopyFolderCheckRequest>,
 ) -> Response {
-    if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
-        return err.into_response();
+    let op_id = req.operation_id.unwrap_or_default();
+    if let Err((status, problem)) =
+        verify_mutating_request(&state, &headers, req.csrf_token.as_deref())
+    {
+        tracing::warn!(operation_id = %op_id, %status, error = %problem, "Copy folder check refused");
+        return (status, format!("{problem} (op={op_id})")).into_response();
     }
+    tracing::info!(operation_id = %op_id, folder = %req.local_backup_copy_dir, "Checking a copy folder");
     let cfg = state.config_snapshot();
     let locale = req
         .lang
@@ -277,7 +282,6 @@ pub(super) async fn check_copy_folder_handler(
     req.local_copy.apply_to(&mut job.options);
 
     let st = Arc::clone(&state);
-    let op_id = OperationId::new();
     let check =
         tokio::task::spawn_blocking(move || copy_folder_notes(&st, &cfg, &job, locale, op_id));
     let notes = match tokio::time::timeout(COPY_FOLDER_CHECK_TIMEOUT, check).await {

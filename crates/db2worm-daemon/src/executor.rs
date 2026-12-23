@@ -4372,8 +4372,12 @@ async fn enforce_copy_folder_limits(
     if let Some(max_gb) = target.max_gb
         && cleanup.is_over_limit
     {
+        let reason = match cleanup.not_removed {
+            0 => "nothing more can be removed safely. Next step: raise the limit or copy fewer backups".to_string(),
+            count => format!("{count} old copies could not be deleted. Next step: close programs that use these files and check the permissions of the service in the folder; the next backup tries again"),
+        };
         let detail = format!(
-            "The copies in '{}' need {:.1} GB, more than the limit of {max_gb} GB, and nothing more can be removed safely. Next step: raise the limit or copy fewer backups",
+            "The copies in '{}' need {:.1} GB, more than the limit of {max_gb} GB, and {reason}",
             target.root.display(),
             cleanup.kept_bytes as f64 / GIB as f64
         );
@@ -4994,10 +4998,31 @@ mod tests {
         assert_eq!(files(), 2);
         let events = || catalog.lock().unwrap().list_audit_events(None, 9).unwrap();
         assert!(events().is_empty());
+
+        // A folder in place of the archive cannot be deleted as a file, like one that is in use.
+        let locked = manifest(9);
+        add(&locked);
+        let locked_archive = full_dir.join(&locked.archive_file_name);
+        std::fs::remove_file(&locked_archive).unwrap();
+        std::fs::create_dir(&locked_archive).unwrap();
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 4);
+        let detail = &events()[0].detail;
+        assert!(detail.contains("need 4.0 GB"), "{detail}");
+        assert!(detail.contains("1 old copies could not"), "{detail}");
+        std::fs::remove_dir(&locked_archive).unwrap();
+        super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
+        assert_eq!(files(), 2);
+        assert_eq!(events().len(), 1, "within the limit again");
+
         target.max_gb = Some(1);
         super::enforce_copy_folder_limits(&cfg, &catalog, &target, None, op_id).await;
         assert_eq!(files(), 2);
-        assert_eq!(events()[0].action, "copy_folder.over_limit");
+        let events = events();
+        assert_eq!(events.len(), 2);
+        for event in &events {
+            assert_eq!(event.action, "copy_folder.over_limit");
+        }
 
         std::fs::remove_dir_all(&full_dir).unwrap();
         std::fs::create_dir_all(&full_dir).unwrap();

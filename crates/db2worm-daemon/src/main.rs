@@ -3416,6 +3416,19 @@ mod tests {
                 (reply["ok"].as_bool().unwrap(), texts.join(" "))
             }
         };
+        let op_id = db2worm_core::OperationId::new().to_string();
+        let with_id = |csrf: &str| {
+            client
+                .post(format!("{base}/api/copy-folder/check"))
+                .header("x-db2worm-csrf", csrf)
+                .json(&serde_json::json!({ "operation_id": op_id, "local_backup_copy_dir": "" }))
+                .send()
+        };
+        for (token, status) in [("wrong", 403), (csrf.as_str(), 200)] {
+            let reply = with_id(token).await.unwrap();
+            assert_eq!(reply.status(), status);
+            assert!(reply.text().await.unwrap().contains(&op_id));
+        }
         let copy_folder = dir.path().join("copies");
         std::fs::write(dir.path().join("a-file"), b"").unwrap();
         for (folder, is_ok, text) in [

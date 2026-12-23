@@ -103,6 +103,12 @@ impl LocalCopyTarget {
         (full, shorter)
     }
 
+    fn max_bytes(&self) -> Option<u64> {
+        self.max_gb
+            .filter(|gb| *gb > 0)
+            .map(|gb| u64::from(gb) * db2worm_core::disk::GIB)
+    }
+
     fn database_dir(&self, database_name: &str) -> PathBuf {
         if self.subfolder_per_database {
             self.root.join(sanitize_identifier(database_name))
@@ -543,6 +549,18 @@ pub(crate) struct CopyCleanup {
     pub removed_bytes: u64,
     /// The backups of the last day alone already need more than the limit.
     pub is_over_limit: bool,
+    /// Expired backups that could not be deleted. They count as kept.
+    pub not_removed: usize,
+}
+
+impl CopyCleanup {
+    fn keep(&mut self, copy: &BackupManifest, bytes: u64) {
+        self.kept += 1;
+        self.kept_bytes += bytes;
+        self.oldest_kept_utc = Some(self.oldest_kept_utc.map_or(copy.created_at_utc, |oldest| {
+            oldest.min(copy.created_at_utc)
+        }));
+    }
 }
 
 /// `stored` are backups of the same databases that reached the backup storage. Only an emergency
@@ -589,10 +607,7 @@ fn plan_cleanup(
     };
     let (full_days, diff_log_days) = target.limits();
     let mut expired = expire((full_days, diff_log_days));
-    let max_bytes = target
-        .max_gb
-        .filter(|gb| *gb > 0)
-        .map(|gb| u64::from(gb) * db2worm_core::disk::GIB);
+    let max_bytes = target.max_bytes();
     if let Some(max_bytes) = max_bytes
         && kept_bytes(&expired) > max_bytes
     {
@@ -622,13 +637,7 @@ fn plan_cleanup(
             cleanup.removed += 1;
             cleanup.removed_bytes += copy_bytes(m);
         } else {
-            cleanup.kept += 1;
-            cleanup.kept_bytes += copy_bytes(m);
-            cleanup.oldest_kept_utc = Some(
-                cleanup
-                    .oldest_kept_utc
-                    .map_or(m.created_at_utc, |oldest| oldest.min(m.created_at_utc)),
-            );
+            cleanup.keep(m, copy_bytes(m));
         }
     }
     cleanup.is_over_limit = max_bytes.is_some_and(|max| cleanup.kept_bytes > max);
@@ -654,7 +663,8 @@ pub(crate) fn preview_copy_cleanup(
     plan_cleanup(target, &copies, stored, Utc::now()).1
 }
 
-/// Applies the limits to the copies of all `databases` of a job at once.
+/// Applies the limits to the copies of all `databases` of a job at once. The result counts what is
+/// really left, also when a file could not be deleted.
 pub(crate) fn clean_copy_folder(
     target: &LocalCopyTarget,
     databases: &[CopyDatabase],
@@ -662,8 +672,16 @@ pub(crate) fn clean_copy_folder(
     op_id: OperationId,
 ) -> CopyCleanup {
     let copies = list_all_copies(target, databases);
-    let (expired, cleanup) = plan_cleanup(target, &copies, stored, Utc::now());
-    remove_copies(&copies, &expired, op_id);
+    let (expired, mut cleanup) = plan_cleanup(target, &copies, stored, Utc::now());
+    for (copy, bytes_left) in remove_copies(&copies, &expired, op_id) {
+        cleanup.keep(copy, bytes_left);
+        cleanup.not_removed += 1;
+        cleanup.removed -= 1;
+        cleanup.removed_bytes -= bytes_left;
+    }
+    cleanup.is_over_limit = target
+        .max_bytes()
+        .is_some_and(|max| cleanup.kept_bytes > max);
     cleanup
 }
 
@@ -683,7 +701,13 @@ fn prune_old_copies(target: &LocalCopyTarget, current: &BackupManifest, op_id: O
     );
 }
 
-fn remove_copies(copies: &[Copy], expired: &HashSet<BackupId>, op_id: OperationId) {
+/// Returns the copies that could not be deleted completely, with the bytes they still use.
+fn remove_copies<'a>(
+    copies: &'a [Copy],
+    expired: &HashSet<BackupId>,
+    op_id: OperationId,
+) -> Vec<(&'a BackupManifest, u64)> {
+    let mut left = Vec::new();
     for (dir, manifest) in copies {
         if !expired.contains(&manifest.backup_id) {
             continue;
@@ -707,14 +731,25 @@ fn remove_copies(copies: &[Copy], expired: &HashSet<BackupId>, op_id: OperationI
                 archive = %manifest.archive_file_name,
                 "Removed an expired second copy"
             ),
-            Err(err) => warn!(
-                operation_id = %op_id,
-                archive = %manifest.archive_file_name,
-                error = %err,
-                "Could not remove an expired second copy; the next backup tries again"
-            ),
+            Err(err) => {
+                warn!(
+                    operation_id = %op_id,
+                    archive = %manifest.archive_file_name,
+                    error = %err,
+                    "Could not remove an expired second copy; the next backup tries again"
+                );
+                let sidecar = manifest.recovery_sidecar.as_ref();
+                let bytes_left =
+                    std::iter::once((&manifest.archive_file_name, manifest.archive_size_bytes))
+                        .chain(sidecar.map(|sc| (&sc.file_name, sc.size_bytes)))
+                        .filter(|(name, _)| dir.join(name).symlink_metadata().is_ok())
+                        .map(|(_, bytes)| bytes)
+                        .sum();
+                left.push((manifest, bytes_left));
+            }
         }
     }
+    left
 }
 
 /// Whether the service can write into the folder. Leaves nothing behind, also no new folder.
