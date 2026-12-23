@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Changed
+- **Order of the Backup Jobs Page (`db2worm-daemon`):** Running and recent runs come first, 10 per page, then the backup jobs, then the form for a new job. The form is closed until you open it.
+
+### Fixed
+- **Form for a New Job Could Not Be Closed (`db2worm-daemon`):** Without any backup job, "Close" opened the same form again.
+
 ## [1.0.0-rc.30] - 2026-12-23
 
 ### Added
