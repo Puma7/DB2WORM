@@ -402,6 +402,8 @@ pub const UPLOAD_SPEED_FILE: &str = "upload_speed.json";
 pub enum UploadSpeedSource {
     Backup,
     Benchmark,
+    /// Entered by the operator.
+    Manual,
 }
 
 /// Measured upload speed used to estimate how long an archive needs to reach the storage.
