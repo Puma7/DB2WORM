@@ -5,6 +5,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Page With All Servers (Beta) (`db2worm-daemon`):** **All Servers** (`/servers`) shows the main server, the standby server and the watcher on one page and whether each still reports. Open it on the standby server, because the servers still never connect to each other: the main server is recognised by its backups in the storage, the watcher by its report file. A main server from which no expected backup arrives any more raises an alert, as before. New is an alert when the watcher has not reported for three days or its report under `watcher_status_path` cannot be read for that long.
+- **Ping URL on the Standby Server (Beta) (`db2worm-daemon`):** A server with the role `hotspare` now also calls the dead-man's-switch URL, after every sync without an open alert. Before, the URL had no effect there. An external service such as Healthchecks.io can so notice when the standby server itself fails, which no other server can.
+
 ## [1.0.0-rc.31] - 2026-12-23
 
 ### Added

@@ -349,6 +349,8 @@ GRANT pg_read_all_stats TO db2worm_backup;
 
 Eine Funktion mit der Kennzeichnung **Beta** ist eingebaut und automatisch getestet, aber noch nicht voll unterstützt. Sie lief bisher kaum oder gar nicht auf echten Systemen, und ihre Einstellungen können sich noch ändern. Prüfe sie mit einem Test, bevor du dich auf sie verlässt, und behalte bis dahin deine bewährte Einrichtung. Melde Probleme bitte als GitHub-Issue. Derzeit in der Beta:
 
+- **Alle Server (`/servers`):** Hauptserver, Ersatzserver und Wächter auf einer Seite, mit Alarm, wenn sich einer nicht mehr meldet. Öffne die Seite auf dem Ersatzserver. Die Server verbinden sich weiterhin nie miteinander: Der Hauptserver wird an seinen Sicherungen im Speicher erkannt, der Wächter an seiner Berichtsdatei (`watcher_status_path`). Der Alarm kommt, wenn eine erwartete Sicherung ausbleibt oder drei Tage lang kein Bericht des Wächters eintrifft. Fällt der Ersatzserver selbst aus, merkt das nur ein externer Ping-Dienst: Trage dessen Adresse auf dem Ersatzserver unter **Einstellungen -> Benachrichtigungen** ein. Sie wird nach jeder Übertragung ohne offenen Alarm aufgerufen.
+
 ---
 
 ## Interaktives Dev- & QA-Labor (`db2worm-lab`)

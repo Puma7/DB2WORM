@@ -284,6 +284,7 @@ mod tests {
             "/setup",
             "/backup-jobs",
             "/restore",
+            "/servers",
             "/history",
             "/settings",
         ] {
@@ -909,6 +910,7 @@ mod tests {
             "/setup",
             "/backup-jobs",
             "/restore",
+            "/servers",
             "/history",
             "/settings",
         ] {

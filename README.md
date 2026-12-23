@@ -349,6 +349,8 @@ GRANT pg_read_all_stats TO db2worm_backup;
 
 A feature marked **Beta** in the interface is built in and tested automatically, but not fully supported yet. It has little or no use on real systems so far, and its settings may still change. Test it before you rely on it, and keep your proven setup until then. Please report problems as a GitHub issue. Currently in beta:
 
+- **All Servers (`/servers`):** main server, standby server and watcher on one page, with an alert when one stops reporting. Open the page on the standby server. The servers still never connect to each other: the main server is recognised by its backups in the storage, the watcher by its report file (`watcher_status_path`). The alert follows when an expected backup is missing, or after three days without a watcher report. Only an external ping service notices when the standby server itself fails: enter its URL on the standby server under **Settings -> Alerts**. It is called after every sync without an open alert.
+
 ---
 
 ## Interactive Dev & QA Laboratory (`db2worm-lab`)
