@@ -929,10 +929,19 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field"><label class="field-label" for="w2_db_host">Host</label><input id="w2_db_host" onchange="syncDbKey('w2')" type="text" value="127.0.0.1" /></div>
         <div class="field"><label class="field-label" for="w2_db_port">Port (optional)</label><input id="w2_db_port" onchange="syncDbKey('w2')" type="number" min="1" max="65535" placeholder="1433 / 5432" /></div>
         <div class="field" id="w2_instance_wrap"><label class="field-label" for="w2_db_instance">MS SQL Instance</label><input id="w2_db_instance" onchange="syncDbKey('w2')" type="text" placeholder="HOTSPARE" /></div>
-        <div class="field"><label class="field-label" for="w2_db_user">{% if is_de %}Restore-Login{% else %}Restore Login{% endif %}</label><input id="w2_db_user" type="text" placeholder="db2worm_restore" oninput="autoUncheckWinAuth('w2')" /></div>
       </div>
+      <div class="sub-panel" id="w2-auto-login">
+        <div class="sub-panel-title"><span>{% if is_de %}Zugang automatisch einrichten (empfohlen){% else %}Set up access automatically (recommended){% endif %}</span></div>
+        <p class="small muted">{% if is_de %}DB2WORM legt auf diesem SQL Server einen eigenen Benutzer für die Wiederherstellung an. Er bekommt die Rolle <code>sysadmin</code>, weil sich eingespielte Datenbanken sonst nicht prüfen lassen. Melde dich dafür einmal als Administrator an, meistens mit <code>sa</code>. Dieses Passwort wird nicht gespeichert.{% else %}DB2WORM creates its own login for restores on this SQL Server. It gets the role <code>sysadmin</code>, because restored databases cannot be checked otherwise. Sign in once as an administrator for this, usually with <code>sa</code>. This password is not stored.{% endif %}</p>
+        <div class="field-grid-2" style="margin-top:10px;">
+          <div class="field"><label class="field-label" for="w2_admin_user">{% if is_de %}Administrator des SQL Servers{% else %}Administrator of the SQL Server{% endif %}</label><input id="w2_admin_user" type="text" value="sa" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
+          <div class="field"><label class="field-label" for="w2_admin_pw">{% if is_de %}Passwort des Administrators{% else %}Administrator password{% endif %}</label><input id="w2_admin_pw" type="password" autocomplete="off" /></div>
+        </div>
+        <button type="button" id="w2-btn-auto-login" style="margin-top:10px;" onclick="wizardCreateStandbyLogin()">{% if is_de %}Zugang automatisch einrichten{% else %}Set up access automatically{% endif %}</button>
+      </div>
+      <div class="field" style="margin-top:14px;"><label class="field-label" for="w2_db_user">{% if is_de %}Oder einen vorhandenen Benutzer eintragen{% else %}Or enter an existing login{% endif %}</label><input id="w2_db_user" type="text" placeholder="db2worm_standby" oninput="autoUncheckWinAuth('w2')" autocorrect="off" autocapitalize="none" spellcheck="false" /></div>
       <div class="pw-input-row" style="margin-top:10px;">
-        <input id="w2_db_pw_val" type="password" autocomplete="new-password" placeholder="{% if is_de %}Hotspare-DB-Passwort für Tresor / Test…{% else %}Hotspare DB password for Vault / test…{% endif %}" />
+        <input id="w2_db_pw_val" type="password" autocomplete="new-password" placeholder="{% if is_de %}Passwort dieses Benutzers{% else %}Password of this login{% endif %}" />
         <button type="button" class="btn-success btn-sm" onclick="saveWizardSecret('w2_db_pw_env', 'w2_db_pw_val', 'w2-db-res')">{% if is_de %}Speichern{% else %}Save{% endif %}</button>
         <button type="button" class="btn-secondary btn-sm" onclick="wizardTestDb('w2')">{% if is_de %}Hotspare-Instanz testen{% else %}Test Hotspare Instance{% endif %}</button>
       </div>
@@ -966,10 +975,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="guide-os-panel" data-guide-group="w2" data-guide-os="windows">
           <ol class="guide-steps">
             {% if is_de %}
-            <li>Öffne <strong>SSMS</strong> auf dem Hotspare-Server B (<strong>nicht</strong> auf Server A!) → <strong>Neue Abfrage</strong> → SQL unten ausführen.</li>
+            <li>Öffne <strong>SSMS</strong> auf dem Hotspare-Server B (<strong>nicht</strong> auf Server A!) → <strong>Neue Abfrage</strong> → SQL unten einfügen, <code>CHANGE_ME_STRONG_PASSWORD</code> an beiden Stellen durch dein Passwort ersetzen und <strong>alles</strong> ausführen (F5). Trage danach oben <code>db2worm_standby</code> und dieses Passwort ein.</li>
             <li>Prüfe, dass der SQL-Dienst genügend freien Platz und Lesezugriff auf das lokale Staging-Verzeichnis hat.</li>
             {% else %}
-            <li>Open <strong>SSMS</strong> on Hotspare Server B (<strong>not</strong> Server A!) → <strong>New Query</strong> → execute the SQL below.</li>
+            <li>Open <strong>SSMS</strong> on Hotspare Server B (<strong>not</strong> Server A!) → <strong>New Query</strong> → paste the SQL below, replace <code>CHANGE_ME_STRONG_PASSWORD</code> in both places with your password and execute <strong>all of it</strong> (F5). Then enter <code>db2worm_standby</code> and that password above.</li>
             <li>Verify the SQL Server service has enough disk space and read access to the staging directory.</li>
             {% endif %}
           </ol>
@@ -987,24 +996,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </div>
         <div class="guide-warn">
           {% if is_de %}
-          <strong>Kein <code>sysadmin</code> nötig:</strong> <code>dbcreator</code> besitzt die neu wiederhergestellten Standby- und temporären <code>*_DB2WORM_Check</code>-Datenbanken selbst und darf sie wiederherstellen, per <code>DBCC CHECKDB</code> prüfen und anschließend löschen. <code>ALTER ANY CONNECTION</code> und <code>VIEW SERVER PERFORMANCE STATE</code> (2022+) bzw. <code>VIEW SERVER STATE</code> (2019) werden benötigt, um vor dem nächsten <code>STANDBY</code>-Replay offene Leseverbindungen sauber zu trennen. <strong>NIEMALS auf eine produktive Datenbank zielen!</strong>
+          <strong>Warum <code>sysadmin</code>?</strong> In einer eingespielten Datenbank gibt es nur die Benutzer des Hauptservers. Ohne diese Rolle kann DB2WORM sie nicht öffnen, und <code>DBCC CHECKDB</code> scheitert. Das gilt nur für diesen Ersatzserver: Der Backup-Benutzer auf dem Hauptserver behält seine wenigen Rechte. <strong>NIEMALS auf eine produktive Datenbank zielen!</strong>
           {% else %}
-          <strong>No <code>sysadmin</code> needed:</strong> <code>dbcreator</code> owns the restored Standby and temporary <code>*_DB2WORM_Check</code> databases so DB2WORM can run <code>RESTORE</code>, <code>DBCC CHECKDB</code>, and <code>DROP DATABASE</code>. <code>ALTER ANY CONNECTION</code> and <code>VIEW SERVER PERFORMANCE STATE</code> (2022+) or <code>VIEW SERVER STATE</code> (2019) allow cleanly disconnecting reader sessions before the next <code>STANDBY</code> replay. <strong>NEVER target an active production database!</strong>
+          <strong>Why <code>sysadmin</code>?</strong> A restored database only has the users of the main server. Without this role DB2WORM cannot open it, and <code>DBCC CHECKDB</code> fails. This applies only to this standby server: the backup login on the main server keeps its few rights. <strong>NEVER target an active production database!</strong>
           {% endif %}
         </div>
         <div class="sql-guide-head" style="margin-top:10px;">
-          <strong class="small">Least-Privilege SQL — MS SQL Hotspare</strong>
+          <strong class="small">SQL — MS SQL Hotspare</strong>
           <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w2-sql-mssql">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
         </div>
-        <pre id="w2-sql-mssql">CREATE LOGIN [db2worm_standby] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
-ALTER SERVER ROLE [dbcreator] ADD MEMBER [db2worm_standby];
-GRANT VIEW ANY DATABASE TO [db2worm_standby];
-GRANT ALTER ANY CONNECTION TO [db2worm_standby];
--- SQL Server 2022+ (16.x): narrower DMV grant; SQL Server 2019 (15.x): VIEW SERVER STATE
-IF TRY_CAST(SERVERPROPERTY('ProductMajorVersion') AS int) &gt;= 16
-    EXEC(N'GRANT VIEW SERVER PERFORMANCE STATE TO [db2worm_standby];');
-ELSE
-    EXEC(N'GRANT VIEW SERVER STATE TO [db2worm_standby];');</pre>
+        <pre id="w2-sql-mssql">{{ standby_login_sql }}</pre>
       </details>
 
       <details class="guide-box hidden" id="w2-lp-pg-box">
@@ -1064,8 +1065,9 @@ ELSE
           </select>
         </div>
         <div class="field">
-          <label class="field-label" for="w2_target_db">{% if is_de %}Ziel-Datenbankname (optional — Pflicht auf demselben Server){% else %}Target Database Name (optional — required on same server){% endif %}</label>
-          <input id="w2_target_db" type="text" placeholder="{% if is_de %}leer = Originalname (nur auf separatem Server B){% else %}blank = original name (separate Server B only){% endif %}" />
+          <label class="field-label" for="w2_target_db">{% if is_de %}Name der Datenbank auf diesem Server{% else %}Database name on this server{% endif %}</label>
+          <input id="w2_target_db" type="text" placeholder="{% if is_de %}leer = gleicher Name wie auf dem Hauptserver{% else %}blank = same name as on the main server{% endif %}" />
+          <div class="small muted">{% if is_de %}Am besten leer lassen: Fällt der Hauptserver aus, muss deine Anwendung nur auf diesen Server zeigen. Einen anderen Namen brauchst du nur, wenn beide Datenbanken auf demselben SQL Server liegen.{% else %}Best left blank: if the main server fails, your application only has to point to this server. You need another name only if both databases are on the same SQL Server.{% endif %}</div>
         </div>
         <div class="field">
           <label class="field-label" for="w2_standby_mode">{% if is_de %}Hotspare-Wiederherstellungsmodus{% else %}Standby Recovery Mode{% endif %}</label>
@@ -1147,6 +1149,7 @@ ELSE
           <span>{% if is_de %}Ersten FULL/DIFF/LOG-Sync &amp; isolierten DBCC CHECKDB (DATA_PURITY) sofort im Hintergrund starten{% else %}Start initial FULL/DIFF/LOG sync &amp; isolated DBCC CHECKDB (DATA_PURITY) in background now{% endif %}</span>
         </label>
       </div>
+      <p class="small muted">{% if is_de %}<strong>Für den Notfall:</strong> Die Benutzer (Logins) des Haupt-SQL-Servers stehen nicht in der Datenbank und werden nicht mitkopiert. Lege den Login deiner Anwendung auch auf diesem SQL Server an, sonst kann sie sich nach einem Ausfall hier nicht anmelden.{% else %}<strong>For an emergency:</strong> the logins of the main SQL Server are not part of the database and are not copied. Create the login of your application on this SQL Server too, or it cannot sign in here after a failure.{% endif %}</p>
       <div id="w2-apply-res" class="inline-result" role="status" aria-live="polite"></div>
       <details class="guide-box">
         <summary>{% if is_de %}Sicherheitsgarantie für Server A &amp; WORM-Speicher{% else %}Safety Guarantee for Server A &amp; WORM Storage{% endif %}</summary>
@@ -1422,24 +1425,16 @@ ELSE
           </div>
           <div class="guide-warn">
             {% if is_de %}
-            <strong>Minimalprinzip:</strong> <code>dbcreator</code> reicht für den Restore in eine neue Datenbank plus <code>DBCC CHECKDB</code> — <strong>NIEMALS <code>sa</code> oder <code>sysadmin</code> als Dauer-Login speichern!</strong>
+            <strong>Warum <code>sysadmin</code>?</strong> <code>dbcreator</code> reicht zum Einspielen, aber nicht für die Prüfung mit <code>DBCC CHECKDB</code> danach: In der eingespielten Datenbank gibt es diesen Benutzer nicht. Lösche ihn nach der Wiederherstellung wieder, wenn der Server danach produktiv läuft.
             {% else %}
-            <strong>Least privilege:</strong> <code>dbcreator</code> suffices to restore into a new database and run <code>DBCC CHECKDB</code> — <strong>NEVER save <code>sa</code> or <code>sysadmin</code> as a standing login!</strong>
+            <strong>Why <code>sysadmin</code>?</strong> <code>dbcreator</code> is enough to restore, but not for the check with <code>DBCC CHECKDB</code> afterwards: this login does not exist in the restored database. Delete it after the recovery if the server then runs in production.
             {% endif %}
           </div>
           <div class="sql-guide-head" style="margin-top:10px;">
-            <strong class="small">Least-Privilege SQL — MS SQL Recovery</strong>
+            <strong class="small">SQL — MS SQL Recovery</strong>
             <button type="button" class="btn-secondary btn-sm js-copy-pre" data-copy-target="w3-sql-mssql">{% if is_de %}SQL kopieren{% else %}Copy SQL{% endif %}</button>
           </div>
-          <pre id="w3-sql-mssql">CREATE LOGIN [db2worm_restore] WITH PASSWORD = 'CHANGE_ME_STRONG_PASSWORD';
-ALTER SERVER ROLE [dbcreator] ADD MEMBER [db2worm_restore];
-GRANT VIEW ANY DATABASE TO [db2worm_restore];
--- Needed if overwriting an existing DB (disconnecting active sessions before RESTORE):
--- GRANT ALTER ANY CONNECTION TO [db2worm_restore];
-IF TRY_CAST(SERVERPROPERTY('ProductMajorVersion') AS int) &gt;= 16
-    EXEC(N'GRANT VIEW SERVER PERFORMANCE STATE TO [db2worm_restore];');
-ELSE
-    EXEC(N'GRANT VIEW SERVER STATE TO [db2worm_restore];');</pre>
+          <pre id="w3-sql-mssql">{{ restore_login_sql }}</pre>
         </details>
 
         <details class="guide-box hidden" id="w3-lp-pg-box" style="margin-bottom:14px;">
@@ -1855,6 +1850,7 @@ ELSE
     document.getElementById('w2_instance_wrap')?.classList.toggle('hidden', !isMsSql);
     document.getElementById('w2_win_auth_wrap')?.classList.toggle('hidden', !isMsSql);
     document.getElementById('w2_trust_wrap')?.classList.toggle('hidden', !isMsSql);
+    document.getElementById('w2-auto-login')?.classList.toggle('hidden', !isMsSql);
     document.getElementById('w2-lp-mssql-box')?.classList.toggle('hidden', !isMsSql);
     document.getElementById('w2-lp-pg-box')?.classList.toggle('hidden', isMsSql);
     syncDbKey('w2');
@@ -2148,13 +2144,51 @@ ELSE
         password_once: getWizardPasswordValue(prefix + '_db_pw_val'),
         windows_auth: !!document.getElementById(prefix + '_win_auth')?.checked,
         encrypt_connection: !!document.getElementById(prefix + '_encrypt_conn')?.checked,
-        trust_server_certificate: !!document.getElementById(prefix + '_trust_cert')?.checked
+        trust_server_certificate: !!document.getElementById(prefix + '_trust_cert')?.checked,
+        for_restore: prefix === 'w2'
       });
       showBox(resId, !!d.ok, d.summary || 'Done', (d.details || []).concat(['op=' + d.operation_id]));
       if (prefix === 'w1' && d.ok) {
         await wizardDiscoverDbs(true);
       }
     } catch (e) { showBox(resId, false, String(e), []); }
+  }
+
+  async function wizardCreateStandbyLogin() {
+    const btn = document.getElementById('w2-btn-auto-login');
+    const adminPw = document.getElementById('w2_admin_pw');
+    const userField = document.getElementById('w2_db_user');
+    const typed = userField.value.trim();
+    const login = typed.toLowerCase().startsWith('db2worm') ? typed : 'db2worm_standby';
+    const password = window.db2wormGeneratePassword(32);
+    btn.disabled = true;
+    showBox('w2-db-res', null, IS_DE ? 'Richte den Benutzer ein…' : 'Setting up the login…', []);
+    try {
+      const d = await apiPost('/api/databases/create-standby-login', {
+        engine: 'mssql',
+        host: document.getElementById('w2_db_host').value,
+        port: document.getElementById('w2_db_port').value,
+        instance_name: document.getElementById('w2_db_instance').value,
+        username: document.getElementById('w2_admin_user').value,
+        password_once: adminPw.value,
+        encrypt_connection: !!document.getElementById('w2_encrypt_conn')?.checked,
+        trust_server_certificate: !!document.getElementById('w2_trust_cert')?.checked,
+        new_login: login,
+        new_password: password
+      });
+      if (!d.ok) { showBox('w2-db-res', false, d.summary, ['op=' + d.operation_id]); return; }
+      adminPw.value = '';
+      userField.value = login;
+      autoUncheckWinAuth('w2');
+      document.getElementById('w2_db_pw_val').value = password;
+      await saveWizardSecretKey(document.getElementById('w2_db_pw_env').value.trim(), 'w2_db_pw_val', 'w2-db-res');
+      if (document.getElementById('w2_db_pw_val').value) return;
+      showBox('w2-db-res', true, d.summary + (IS_DE ? ' Das Passwort liegt verschlüsselt im Tresor. Weiter mit Schritt 3.' : ' Its password is encrypted in the vault. Continue with step 3.'), ['op=' + d.operation_id]);
+    } catch (e) {
+      showBox('w2-db-res', false, String(e), []);
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   async function wizardDiscoverDbs(autoMode) {
@@ -2642,11 +2676,10 @@ ELSE
   }
 
   async function pollBackgroundJob(jobId, resId) {
-    const startedAt = Date.now();
-    const maxDurationMs = 20 * 60 * 1000;
     let consecutiveErrors = 0;
     let attempt = 0;
-    while (Date.now() - startedAt < maxDurationMs) {
+    // The first sync of a large database takes hours, so this only ends with the job.
+    while (true) {
       const delayMs = attempt < 40 ? 1500 : 3000;
       await new Promise(function (r) { setTimeout(r, delayMs); });
       attempt += 1;
@@ -2682,10 +2715,13 @@ ELSE
           liveParts.push('Staging: ' + fmtBytes(job.staging_bytes_written));
         }
         if (job.active_pid) liveParts.push('PID ' + job.active_pid);
+        const elapsed = window.db2wormFormatJobElapsed(job, resp);
+        if (elapsed) liveParts.push(elapsed);
+        const hint = window.db2wormRestoreWaitHint(job);
         const statusMsg = liveParts.length
           ? ((IS_DE ? 'Läuft im Hintergrund — ' : 'Running in background — ') + liveParts.join(' · '))
           : (IS_DE ? 'Läuft im Hintergrund (op=' + jobId + ')…' : 'Running in background (op=' + jobId + ')…');
-        showBox(resId, null, statusMsg, []);
+        showBox(resId, null, statusMsg, hint ? [hint] : []);
         const boxEl = document.getElementById(resId);
         if (boxEl && job.transfer) {
           const tr = job.transfer;
@@ -2722,7 +2758,6 @@ ELSE
         }
       }
     }
-    showBox(resId, null, (IS_DE ? 'Läuft noch im Hintergrund — Live-Fortschritt & Abbruch unter Backup-Jobs (#live-activity), op=' : 'Still running in background — track live progress & cancel under Backup Jobs (#live-activity), op=') + jobId, []);
   }
 
   async function applyBackupWizard() {

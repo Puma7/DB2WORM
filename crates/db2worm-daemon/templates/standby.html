@@ -411,8 +411,17 @@
                 : (j.phase || j.state);
               let line = (j.job_name || j.action) + ' — ' + phaseLabel;
               if (j.current_db) line += ' · ' + j.current_db;
+              const elapsed = window.db2wormFormatJobElapsed(j, resp);
+              if (elapsed) line += ' · ' + elapsed;
               row.textContent = line;
               itemsEl.appendChild(row);
+              const hint = window.db2wormRestoreWaitHint(j);
+              if (hint) {
+                const hintEl = document.createElement('div');
+                hintEl.className = 'small muted';
+                hintEl.textContent = hint;
+                itemsEl.appendChild(hintEl);
+              }
               if (j.transfer) {
                 const tr = j.transfer;
                 const pct = Math.max(0, Math.min(100, Number(tr.percent || 0)));

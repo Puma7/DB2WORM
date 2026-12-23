@@ -5,11 +5,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Standby Login Set Up by DB2WORM (`db2worm-daemon`, `db2worm-db-mssql`):** In the standby wizard you sign in once as an administrator of the SQL Server, usually with `sa`. DB2WORM then creates its own login and stores the generated password in the vault. The administrator password is not stored. The connection test names missing rights with the statement that adds them. The SQL script for doing it by hand now works from any database and can run again.
+- **Progress of the First Sync (`db2worm-daemon`):** The setup wizard stopped following a sync after 20 minutes and only showed an operation number. It now shows the current step, the progress and the running time until the sync ends. The wizard and `/standby` also say that a new database appears on the database server only after the backups are downloaded, checked and unpacked.
+- **Relay Warning on the Standby Server (`db2worm-daemon`):** If Tailscale sends the downloads through a slow relay instead of a direct connection, the standby server now sends the same alert as the main server.
+
 ### Changed
 - **Order of the Backup Jobs Page (`db2worm-daemon`):** Running and recent runs come first, 10 per page, then the backup jobs, then the form for a new job. The form is closed until you open it.
 
 ### Fixed
 - **Form for a New Job Could Not Be Closed (`db2worm-daemon`):** Without any backup job, "Close" opened the same form again.
+- **Integrity Check With the Standby Login of the Guide (`db2worm-daemon`, `db2worm-db-mssql`):** The guide gave the login of a standby server the role `dbcreator`. That is enough to restore, but `DBCC CHECKDB` then failed with SQL error 916, because a restored database only knows the users of the main server. The guide now uses `sysadmin` for the login of a standby or recovery server. The backup login on the main server keeps its few rights. **Existing standby servers:** run `ALTER SERVER ROLE [sysadmin] ADD MEMBER [db2worm_standby];` with the name of your login; the error message shows the statement as well.
+- **Standby Login That May Not Restore (`db2worm-daemon`, `db2worm-db-mssql`):** The first sync stopped with "Cannot verify SQL Server free space" and named the wrong permission. It now names the login and the statement that fixes it, before anything is downloaded.
+- **Restore to an Empty Drive (`db2worm-daemon`, `db2worm-db-mssql`):** On Windows, a target folder on a drive without any database was refused, because SQL Server reports free space only for volumes that hold databases. DB2WORM now also reads the list of drives.
 
 ## [1.0.0-rc.30] - 2026-12-23
 

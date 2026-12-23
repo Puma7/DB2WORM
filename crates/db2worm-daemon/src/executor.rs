@@ -634,30 +634,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     preflight_warnings.join("; "),
                 ));
             }
-            // Alert proactively if a Tailscale node key is expiring soon (#70), and CLEAR the
-            // `tailscale.preflight` alert scope when healthy so DMS is never stuck forever (#118)!
-            let expiry_warnings: Vec<String> = preflight_warnings
-                .iter()
-                .filter(|w| w.contains("expires in"))
-                .cloned()
-                .collect();
-            if !expiry_warnings.is_empty() {
-                dispatch_preflight_warning_alert(cfg, op_id, &expiry_warnings).await;
-            } else {
-                clear_preflight_warning_alert(cfg, op_id).await;
-            }
-            // Also alert proactively (deduplicated) whenever Tailscale falls back to a throttled
-            // DERP relay while `tailscale_require_direct = false`, and auto-clear once Direct UDP returns.
-            let derp_warnings: Vec<String> = preflight_warnings
-                .iter()
-                .filter(|w| w.contains("routed through DERP relay"))
-                .cloned()
-                .collect();
-            if !derp_warnings.is_empty() {
-                dispatch_derp_relay_warning_alert(cfg, op_id, &derp_warnings).await;
-            } else {
-                clear_derp_relay_warning_alert(cfg, op_id).await;
-            }
+            report_tailscale_warnings(cfg, op_id, &preflight_warnings).await;
         }
         Err(PipelineError::Cancelled) => {
             preflight_warnings.push("Cancelled by operator".to_string());
@@ -1636,6 +1613,27 @@ pub(crate) fn hydrated_notify_config(cfg: &DaemonConfig) -> db2worm_notify::Noti
     notify_cfg
 }
 
+/// Alerts about an expiring node key and a slow relay connection, and closes these alerts again
+/// once the check finds nothing.
+async fn report_tailscale_warnings(cfg: &DaemonConfig, op_id: OperationId, warnings: &[String]) {
+    let matching = |text: &str| -> Vec<String> {
+        let hits = warnings.iter().filter(|w| w.contains(text));
+        hits.cloned().collect()
+    };
+    let expiring = matching("expires in");
+    if expiring.is_empty() {
+        clear_preflight_warning_alert(cfg, op_id).await;
+    } else {
+        dispatch_preflight_warning_alert(cfg, op_id, &expiring).await;
+    }
+    let relayed = matching("routed through DERP relay");
+    if relayed.is_empty() {
+        clear_derp_relay_warning_alert(cfg, op_id).await;
+    } else {
+        dispatch_derp_relay_warning_alert(cfg, op_id, &relayed).await;
+    }
+}
+
 async fn dispatch_preflight_warning_alert(
     cfg: &DaemonConfig,
     op_id: OperationId,
@@ -1735,7 +1733,7 @@ async fn dispatch_derp_relay_warning_alert(
             .dispatch_report(&NotificationMessage {
                 operation_id: op_id,
                 severity: "WARNING".to_string(),
-                title: "DB2WORM Tailscale DERP Relay Warning (Throttled Uploads)".to_string(),
+                title: "DB2WORM Tailscale DERP Relay Warning (Slow Transfers)".to_string(),
                 body: format!(
                     "{}\n\nNext step: Open UDP port 41641 on the server/hoster firewall (e.g. Hetzner Robot) or NAS router and verify via Settings -> Diagnose Tailscale Direct Link.",
                     warnings.join("\n")
@@ -3486,7 +3484,7 @@ pub async fn execute_standby_mirror_task_with_progress(
     .await
     .unwrap_or(Err(PipelineError::Cancelled));
     match gate {
-        Ok(_) => {}
+        Ok(report) => report_tailscale_warnings(cfg, op_id, &report.warnings).await,
         Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
             return finalize_standby_alerts(

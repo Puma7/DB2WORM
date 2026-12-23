@@ -1090,6 +1090,17 @@ pub struct DbConnectionRequest {
     pub encrypt_connection: Option<bool>,
     pub trust_server_certificate: Option<bool>,
     pub database_name: Option<String>,
+    /// The connection is the target of a standby server, so its login must be able to restore.
+    pub for_restore: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateStandbyLoginRequest {
+    /// SQL Server and administrator login. Its password is used once and never stored.
+    #[serde(flatten)]
+    pub admin: DbConnectionRequest,
+    pub new_login: String,
+    pub new_password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2152,6 +2163,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/api/databases/test",
             post(test_database_connection_handler),
+        )
+        .route(
+            "/api/databases/create-standby-login",
+            post(create_standby_login_handler),
         )
         .route("/api/databases/discover", post(discover_databases_handler))
         .route("/api/worm/estimate", post(worm_estimate_api_handler))
