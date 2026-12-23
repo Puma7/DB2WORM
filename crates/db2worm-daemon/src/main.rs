@@ -4357,6 +4357,7 @@ mod tests {
             newer_backup_expected_by_utc: None,
             seed_failure: None,
             requires_absent_target: false,
+            takeover_candidate_since_utc: None,
         });
         sb.save(&data_dir).unwrap();
 
@@ -4372,7 +4373,7 @@ mod tests {
         assert!(restore_html.contains("03:00 UTC"));
         assert!(restore_html.contains("Sync Now"));
         assert!(restore_html.contains("Verify now"));
-        assert!(restore_html.contains("Emergency Failover (Promote ONLINE)"));
+        assert!(restore_html.contains("Main server failed: take over here"));
 
         // 4) Sync Now & Verify + CHECKDB enqueue background jobs cleanly via 303 PRG redirects
         let run_resp = client
@@ -7292,6 +7293,7 @@ mod tests {
                 newer_backup_expected_by_utc: None,
                 seed_failure: None,
                 requires_absent_target: false,
+                takeover_candidate_since_utc: None,
             },
         );
         sb.save(&cfg.data_dir).unwrap();

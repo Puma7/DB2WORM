@@ -1,0 +1,349 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" id="section-takeover" data-task="{{ task_id }}">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Notfall: {{ task_name }}{% else %}Emergency: {{ task_name }}{% endif %}</h2>
+      <div class="card-subtitle">{% if is_de %}Spiegelung anhalten, einen Stand wählen und diesen Server zum neuen Hauptserver machen.{% else %}Stop the mirror, choose a state and make this server the new main server.{% endif %}</div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/standby?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Zurück zum Ersatzserver{% else %}Back to Standby Server{% endif %}</a>
+  </div>
+
+  {% if !status_message.is_empty() %}
+  <div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}" role="status"><strong>{{ status_message }}</strong></div>
+  {% endif %}
+
+  {% if let Some(job) = job %}
+  <div id="takeover-job" class="alert {% if job.is_active %}alert-info{% else if job.is_ok %}alert-ok{% else %}alert-err{% endif %}" role="status" aria-live="polite" data-job="{{ job.id }}" data-active="{% if job.is_active %}1{% else %}0{% endif %}">
+    <strong>{{ job.message }}</strong>
+    <div id="takeover-job-step" class="small"></div>
+    {% if job.is_active %}<div class="small">{% if is_de %}Du kannst die Seite schließen, die Übernahme läuft weiter.{% else %}You can close this page, the takeover goes on.{% endif %}</div>{% endif %}
+    {% if job.is_cancellable %}<button type="button" class="btn btn-secondary btn-sm" id="takeover-cancel" style="margin-top:8px;">{% if is_de %}Abbrechen{% else %}Cancel{% endif %}</button>{% endif %}
+  </div>
+  {% endif %}
+
+  <div class="sub-panel" id="takeover-stop">
+    <div class="sub-panel-title">{% if is_de %}1. Spiegelung{% else %}1. Mirror{% endif %}
+      <span class="badge {% if is_mirroring %}badge-ok{% else %}badge-warn{% endif %}">{% if is_mirroring %}{% if is_de %}läuft{% else %}running{% endif %}{% else %}{% if is_de %}angehalten{% else %}stopped{% endif %}{% endif %}</span>
+    </div>
+    {% if is_mirroring %}
+    <p class="small muted">{% if is_de %}Halte sie an, wenn du dem Hauptserver nicht mehr traust. Dann kommt nichts Neues mehr in die Kopie.{% else %}Stop it when you no longer trust the main server. Then nothing new gets into the copy.{% endif %}</p>
+    <form method="post" action="/standby/takeover/stop">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="id" value="{{ task_id }}" />
+      <button type="submit" class="btn btn-danger">{% if is_de %}Sofort anhalten{% else %}Stop now{% endif %}</button>
+    </form>
+    {% else if !open_databases.is_empty() %}
+    <p class="small muted">{% if is_de %}Falscher Alarm? Dann lass sie weiterlaufen. Sie holt die fehlenden Sicherungen nach.{% else %}False alarm? Let it go on. It catches up on the missing backups.{% endif %}</p>
+    <form method="post" action="/standby/takeover/resume">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="id" value="{{ task_id }}" />
+      <button type="submit" class="btn btn-secondary btn-sm">{% if is_de %}Weiter spiegeln{% else %}Resume the mirror{% endif %}</button>
+    </form>
+    {% endif %}
+    {% if databases.is_empty() %}
+    <p class="small muted">{% if is_de %}Hier liegt noch keine Kopie. Einen neuen Server baust du mit dem Assistenten aus dem Speicher auf.{% else %}There is no copy here yet. Use the wizard to build a new server from the storage.{% endif %} <a href="/setup?wizard=disaster&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Assistent öffnen{% else %}Open the wizard{% endif %}</a></p>
+    {% else %}
+    <div class="table-wrap" style="margin-top:12px;">
+      <table>
+        <thead><tr><th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th><th>{% if is_de %}Stand der Kopie{% else %}State of the copy{% endif %}</th><th>{% if is_de %}Prüfung{% else %}Check{% endif %}</th></tr></thead>
+        <tbody>
+          {% for db in databases %}
+          <tr>
+            <td><strong>{{ db.target }}</strong>{% if db.is_promoted %} <span class="badge badge-ok">{% if is_de %}Hauptdatenbank{% else %}main database{% endif %}</span>{% endif %}</td>
+            <td class="cell-nowrap">{{ db.covered_until }}</td>
+            <td class="cell-wrap"><span class="badge {{ db.check_class }}">{{ db.check_label }}</span>{% if !db.last_error.is_empty() %}<div class="small" style="color:var(--err); margin-top:4px;">{{ db.last_error }}</div>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% endif %}
+  </div>
+
+  {% if can_promote && !open_databases.is_empty() %}
+  <div class="sub-panel" id="takeover-newest">
+    <div class="sub-panel-title">{% if is_de %}2. Übernehmen mit dem neuesten Stand{% else %}2. Take over with the newest state{% endif %}</div>
+    <p class="small muted">{% if is_de %}Richtig, wenn der Hauptserver ausgefallen ist, die Daten aber in Ordnung waren. Das geht am schnellsten.{% else %}Right when the main server failed but the data was fine. This is the fastest way.{% endif %}</p>
+    {% if has_failed_check %}
+    <div class="alert alert-warn">{% if is_de %}Die letzte Prüfung ist fehlgeschlagen. Geh besser auf einen geprüften Zeitpunkt zurück.{% else %}The last check failed. Better go back to a checked point in time.{% endif %}</div>
+    {% endif %}
+    <form method="post" action="/restore/tasks/promote">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="id" value="{{ task_id }}" />
+      {% if open_databases.len() > 1 %}
+      <div class="field">
+        <label class="field-label" for="promote_db">{% if is_de %}Datenbank{% else %}Database{% endif %}</label>
+        <select id="promote_db" name="target_db">
+          <option value="">{% if is_de %}Alle{% else %}All{% endif %}</option>
+          {% for db in open_databases %}<option value="{{ db }}">{{ db }}</option>{% endfor %}
+        </select>
+      </div>
+      {% endif %}
+      {% if is_mssql %}
+      <label class="check-row"><input type="checkbox" name="catch_up" value="true" checked /> <span>{% if is_de %}Vorher die neuesten Sicherungen aus dem Speicher einspielen. Klappt das nicht, bleibt alles, wie es ist.{% else %}Apply the newest backups from the storage first. If that fails, everything stays as it is.{% endif %}</span></label>
+      {% endif %}
+      <label class="check-row"><input type="checkbox" name="confirm_promote" value="true" required /> <span>{% if is_de %}Der alte Hauptserver ist aus oder niemand arbeitet mehr damit. Dieser Server übernimmt.{% else %}The old main server is off, or nobody works with it any more. This server takes over.{% endif %}</span></label>
+      <div class="btn-row"><button type="submit" class="btn btn-danger">{% if is_de %}Jetzt übernehmen{% else %}Take over now{% endif %}</button></div>
+    </form>
+  </div>
+  {% endif %}
+
+  {% if can_go_back && !open_databases.is_empty() %}
+  <div class="sub-panel" id="takeover-point">
+    <div class="sub-panel-title">{% if can_promote %}{% if is_de %}Oder: auf einen Zeitpunkt zurückgehen{% else %}Or: go back to a point in time{% endif %}{% else %}{% if is_de %}2. Zeitpunkt wählen und übernehmen{% else %}2. Choose a point in time and take over{% endif %}{% endif %}</div>
+    <p class="small muted">{% if is_de %}Richtig, wenn die Daten beschädigt oder falsch sind. Die Kopie wird aus dem Speicher neu aufgebaut und geprüft. Erst ohne Fehler übernimmt dieser Server. Was nach dem Zeitpunkt geändert wurde, fehlt dann.{% else %}Right when the data is damaged or wrong. The copy is rebuilt from the storage and checked. This server only takes over when there are no errors. Changes made after that time are missing then.{% endif %}</p>
+    {% if !can_promote %}
+    <p class="small muted">{% if is_de %}Ist nur der Hauptserver ausgefallen, wähle „Neuester Stand“.{% else %}If only the main server failed, choose "Newest state".{% endif %}</p>
+    {% endif %}
+    {% if is_mssql %}
+    <form method="post" action="/standby/takeover/point" id="takeover-form">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+      <input type="hidden" name="id" value="{{ task_id }}" />
+      <input type="hidden" name="stop_at" id="takeover-stop-at" value="" />
+      <div class="field-grid-3">
+        <div class="field">
+          <label class="field-label" for="takeover-db">{% if is_de %}Datenbank{% else %}Database{% endif %}</label>
+          <select id="takeover-db" name="target_db">
+            {% for db in open_databases %}<option value="{{ db }}">{{ db }}</option>{% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label class="field-label" for="takeover-time">{% if is_de %}Genaue Uhrzeit ({{ time_zone }}){% else %}Exact time ({{ time_zone }}){% endif %}</label>
+          <input id="takeover-time" type="datetime-local" step="1" />
+        </div>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-secondary btn-sm" id="takeover-latest">{% if is_de %}Neuester Stand{% else %}Newest state{% endif %}</button>
+        <button type="button" class="btn btn-secondary btn-sm hidden" id="takeover-last-good"></button>
+      </div>
+      <div id="takeover-timeline" class="timeline" aria-live="polite"></div>
+      <div id="takeover-plan" class="inline-result" role="status"></div>
+      <label class="check-row"><input type="checkbox" name="confirm_takeover" value="true" required /> <span>{% if is_de %}Der alte Hauptserver ist aus oder niemand arbeitet mehr damit. Die Kopie hier darf ersetzt werden.{% else %}The old main server is off, or nobody works with it any more. The copy here may be replaced.{% endif %}</span></label>
+      <div class="btn-row"><button type="submit" class="btn btn-danger" id="takeover-submit" disabled>{% if is_de %}Zurückgehen und übernehmen{% else %}Go back and take over{% endif %}</button></div>
+    </form>
+    {% else %}
+    <a class="btn btn-secondary" href="/setup?wizard=disaster&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Mit dem Assistenten wiederherstellen{% else %}Restore with the wizard{% endif %}</a>
+    {% endif %}
+  </div>
+  {% endif %}
+
+  {% if let Some(after) = after %}
+  <div class="sub-panel" id="takeover-after">
+    <div class="sub-panel-title">{% if is_de %}So geht es jetzt weiter{% else %}What to do next{% endif %}</div>
+    <ol class="guide-steps">
+      <li>{% if is_de %}Lass den alten Hauptserver aus. Zwei Server mit denselben Daten laufen auseinander.{% else %}Keep the old main server off. Two servers with the same data drift apart.{% endif %}</li>
+      <li>{% if is_de %}Stelle deine Programme auf diesen Server um:{% else %}Point your programs to this server:{% endif %} <code>{{ after.server_address }}</code></li>
+      {% if !after.login_sql.is_empty() %}
+      <li>{% if is_de %}Lege fehlende SQL-Anmeldungen an. Sie stecken nicht in der Datenbank. Diese Abfrage zeigt, welche fehlen:{% else %}Create missing SQL logins. They are not part of the database. This query shows which are missing:{% endif %}
+        <pre id="takeover-login-sql">{{ after.login_sql }}</pre>
+        <button type="button" class="btn btn-secondary btn-sm js-copy-pre" data-copy-target="takeover-login-sql">{% if is_de %}Abfrage kopieren{% else %}Copy query{% endif %}</button>
+        <div class="small muted">{% if is_de %}Danach verbindest du jede neue Anmeldung in der Datenbank mit <code>ALTER USER [name] WITH LOGIN = [name]</code>.{% else %}Then connect every new login inside the database with <code>ALTER USER [name] WITH LOGIN = [name]</code>.{% endif %}</div>
+      </li>
+      {% endif %}
+      <li>{% if after.role_allows_backups %}✓ {% if is_de %}Dieser Server darf Backups machen.{% else %}This server may run backups.{% endif %}{% else %}{% if is_de %}Erlaube diesem Server, Backups zu machen. Als Ersatzserver macht er keine.{% else %}Allow this server to run backups. As a standby server it makes none.{% endif %}
+        <form method="post" action="/standby/takeover/enable-backups" style="margin-top:6px;">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+          <input type="hidden" name="id" value="{{ task_id }}" />
+          <button type="submit" class="btn btn-sm">{% if is_de %}Backups erlauben{% else %}Allow backups{% endif %}</button>
+        </form>{% endif %}</li>
+      <li>{% if is_de %}Der Benutzer für das NAS oder S3 darf hier meist nur lesen. Gib ihm Schreibrecht oder trage einen anderen ein.{% else %}The NAS or S3 user usually may only read here. Give it write access or enter another one.{% endif %} <a href="/settings?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Einstellungen{% else %}Settings{% endif %}</a></li>
+      <li>{% if after.has_backup_job %}✓ {% if is_de %}Ein Backup-Job ist angelegt.{% else %}A backup job is set up.{% endif %}{% else %}<a href="/backup-jobs?new=1&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Backup-Job anlegen{% else %}Create a backup job{% endif %}</a>{% endif %}</li>
+      <li>{% if after.is_production %}✓ {% if is_de %}Produktivbetrieb ist an.{% else %}Production mode is on.{% endif %}{% else %}<a href="/settings?lang={{ lang }}&theme={{ theme }}#section-cutover">{% if is_de %}Zum Produktivbetrieb wechseln{% else %}Switch to production{% endif %}</a>{% endif %}</li>
+    </ol>
+  </div>
+  {% endif %}
+</div>
+
+<script>
+  (function () {
+    const text = {% if is_de %}{
+      loading: 'Der Speicher wird gelesen…', checking: 'Der Zeitpunkt wird geprüft…', ok: 'geprüft, ohne Fehler', failed: 'geprüft, Fehler gefunden', none: 'nicht geprüft',
+      logs: 'Log-Sicherungen', noLogs: 'Ohne Log-Sicherungen geht es nur auf die angezeigten Stände zurück.', full: 'Vollsicherung', diff: 'Differenzsicherung', log: 'Log-Sicherung',
+      lastGood: 'Letzter geprüfter Stand: ', reach: 'Stand: ', files: ' Sicherung(en), ', step: 'Schritt: ', failedLoad: 'Das hat nicht geklappt: '
+    }{% else %}{
+      loading: 'Reading the storage…', checking: 'Checking the time…', ok: 'checked, no errors', failed: 'checked, errors found', none: 'not checked',
+      logs: 'log backups', noLogs: 'Without log backups you can only go back to the states shown.', full: 'Full backup', diff: 'Differential backup', log: 'Log backup',
+      lastGood: 'Last checked state: ', reach: 'State: ', files: ' backup(s), ', step: 'Step: ', failedLoad: 'That did not work: '
+    }{% endif %};
+    const taskId = document.getElementById('section-takeover').dataset.task;
+    const csrf = '{{ csrf_token }}';
+
+    function initTimeline() {
+      const form = document.getElementById('takeover-form');
+      if (!form) return;
+      const db = document.getElementById('takeover-db');
+      const time = document.getElementById('takeover-time');
+      const stopAt = document.getElementById('takeover-stop-at');
+      const line = document.getElementById('takeover-timeline');
+      const plan = document.getElementById('takeover-plan');
+      const submit = document.getElementById('takeover-submit');
+      const lastGood = document.getElementById('takeover-last-good');
+      let asked = 0;
+
+      async function ask(point) {
+        const body = { csrf_token: csrf, task_id: taskId, target_database: db.value };
+        if (point) body.stop_at = point;
+        const resp = await fetch('/api/standby/takeover/points', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': csrf },
+          body: JSON.stringify(body)
+        });
+        return window.db2wormParseJsonResponse(resp);
+      }
+      function show(kind, message) {
+        plan.className = 'inline-result show ' + kind;
+        plan.textContent = message;
+      }
+      function markChosen(point) {
+        line.querySelectorAll('[data-point]').forEach(function (el) {
+          el.setAttribute('aria-pressed', el.dataset.point === point ? 'true' : 'false');
+        });
+      }
+      async function choose(point) {
+        const mine = ++asked;
+        submit.disabled = true;
+        stopAt.value = '';
+        markChosen(point);
+        if (!point) { plan.className = 'inline-result'; return; }
+        show('info', text.checking);
+        try {
+          const data = await ask(point);
+          if (mine !== asked) return;
+          if (!data.ok) { show('err', data.error || text.failedLoad); return; }
+          show('ok', text.reach + data.plan.reaches + ' · ' + data.plan.files + text.files + data.plan.size);
+          stopAt.value = point;
+          submit.disabled = false;
+        } catch (e) {
+          if (mine === asked) show('err', text.failedLoad + e);
+        }
+      }
+      function pick(point) {
+        time.value = /^\d{4}-\d\d-\d\d \d\d:\d\d(:\d\d(\.\d{1,3})?)?$/.test(point) ? point.replace(' ', 'T') : '';
+        choose(point);
+      }
+      function minutes(hhmm) { return Number(hhmm.slice(0, 2)) * 60 + Number(hhmm.slice(3, 5)); }
+      function describe(day, p) {
+        const kind = p.kind === 'FULL' ? text.full : p.kind === 'DIFF' ? text.diff : text.log;
+        return day + ' ' + p.time + ' · ' + kind + ' · ' + (p.check ? text[p.check] : text.none);
+      }
+      function render(data) {
+        line.replaceChildren();
+        let hasLogs = false;
+        data.days.forEach(function (d) {
+          const row = document.createElement('div');
+          row.className = 'timeline-day';
+          const name = document.createElement('div');
+          name.className = 'timeline-name';
+          name.textContent = d.day;
+          const track = document.createElement('div');
+          track.className = 'timeline-track';
+          if (d.log_count > 0) {
+            hasLogs = true;
+            const from = minutes(d.log_from) / 14.4;
+            const span = document.createElement('div');
+            span.className = 'timeline-logs';
+            span.style.left = from + '%';
+            span.style.width = Math.max(minutes(d.log_to) / 14.4 - from, 0.5) + '%';
+            span.title = d.log_count + ' ' + text.logs + ', ' + d.log_from + ' – ' + d.log_to;
+            track.appendChild(span);
+            track.classList.add('is-free');
+            // Every minute between two log backups can be chosen, too.
+            track.addEventListener('click', function (ev) {
+              if (ev.target.closest('[data-point]')) return;
+              const box = track.getBoundingClientRect();
+              const at = Math.min(1439, Math.max(0, Math.round((ev.clientX - box.left) / box.width * 1440)));
+              const hhmm = String(Math.floor(at / 60)).padStart(2, '0') + ':' + String(at % 60).padStart(2, '0');
+              pick(d.day + ' ' + hhmm);
+            });
+          }
+          const chips = document.createElement('div');
+          chips.className = 'timeline-chips';
+          d.points.forEach(function (p) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'timeline-chip ' + (p.check ? 'is-' + p.check : '');
+            chip.dataset.point = p.value;
+            chip.setAttribute('aria-pressed', 'false');
+            chip.setAttribute('aria-label', describe(d.day, p));
+            chip.title = describe(d.day, p);
+            chip.textContent = p.time + ' ' + p.kind + (p.check === 'ok' ? ' ✓' : p.check === 'failed' ? ' ✗' : '');
+            chip.addEventListener('click', function () { pick(p.value); });
+            chips.appendChild(chip);
+            const dot = document.createElement('span');
+            dot.className = 'timeline-dot ' + (p.check ? 'is-' + p.check : '');
+            dot.style.left = minutes(p.time) / 14.4 + '%';
+            track.appendChild(dot);
+          });
+          row.append(name, track, chips);
+          line.appendChild(row);
+        });
+        if (!hasLogs) {
+          const note = document.createElement('p');
+          note.className = 'small muted';
+          note.textContent = text.noLogs;
+          line.appendChild(note);
+        }
+        lastGood.classList.toggle('hidden', !data.last_good);
+        if (data.last_good) {
+          lastGood.textContent = text.lastGood + data.last_good_label;
+          lastGood.onclick = function () { pick(data.last_good); };
+        }
+      }
+      async function load() {
+        const name = db.value;
+        choose('');
+        line.textContent = text.loading;
+        try {
+          const data = await ask('');
+          if (db.value !== name) return;
+          if (data.ok) render(data); else line.textContent = data.error;
+        } catch (e) {
+          if (db.value === name) line.textContent = text.failedLoad + e;
+        }
+      }
+      time.addEventListener('change', function () { choose(time.value.replace('T', ' ')); });
+      document.getElementById('takeover-latest').addEventListener('click', function () { time.value = ''; choose('latest'); });
+      db.addEventListener('change', load);
+      load();
+    }
+
+    function watchJob() {
+      const box = document.getElementById('takeover-job');
+      if (!box || box.dataset.active !== '1') return;
+      const step = document.getElementById('takeover-job-step');
+      const cancel = document.getElementById('takeover-cancel');
+      if (cancel) cancel.addEventListener('click', async function () {
+        cancel.disabled = true;
+        try {
+          const resp = await fetch('/api/jobs/' + encodeURIComponent(box.dataset.job) + '/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': csrf },
+            body: JSON.stringify({ csrf_token: csrf })
+          });
+          const data = await window.db2wormParseJsonResponse(resp);
+          if (!data.ok) step.textContent = data.error || text.failedLoad;
+        } catch (e) { step.textContent = text.failedLoad + e; }
+        cancel.disabled = false;
+      });
+      async function look() {
+        try {
+          const resp = await fetch('/jobs/' + encodeURIComponent(box.dataset.job), { headers: { Accept: 'application/json' } });
+          const job = await window.db2wormParseJsonResponse(resp);
+          if (job.phase) step.textContent = text.step + window.db2wormFormatPhase(job.phase);
+          if (['queued', 'running', 'cancelling'].indexOf(job.state) < 0) {
+            const url = new URL(window.location.href);
+            url.searchParams.set('op', box.dataset.job);
+            url.searchParams.delete('flash_id');
+            window.location.replace(url.toString());
+            return;
+          }
+        } catch (_) {}
+        setTimeout(look, 2000);
+      }
+      look();
+    }
+    document.addEventListener('DOMContentLoaded', function () { initTimeline(); watchJob(); });
+  })();
+</script>
+{% endblock %}

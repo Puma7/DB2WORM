@@ -455,6 +455,7 @@ impl LabSandbox {
                     run_after_backup: false,
                     poll_interval_minutes: 10,
                     verify_checkdb: true,
+                    pause_on_corruption: false,
                     checkdb_hour_utc: Some(3),
                 });
                 save_observed_worm_level(
@@ -501,6 +502,7 @@ impl LabSandbox {
                     "nightly-hotspare::eazybusiness".to_string(),
                     StandbyDbState {
                         requires_absent_target: false,
+                        takeover_candidate_since_utc: None,
                         task_id: "nightly-hotspare".to_string(),
                         source_key: "eazybusiness".to_string(),
                         source_database: "eazybusiness".to_string(),
@@ -535,6 +537,7 @@ impl LabSandbox {
                     "nightly-hotspare::ERP_Finance".to_string(),
                     StandbyDbState {
                         requires_absent_target: false,
+                        takeover_candidate_since_utc: None,
                         task_id: "nightly-hotspare".to_string(),
                         source_key: "ERP_Finance".to_string(),
                         source_database: "ERP_Finance".to_string(),
@@ -1583,6 +1586,7 @@ impl LabSandbox {
             key,
             StandbyDbState {
                 requires_absent_target: false,
+                takeover_candidate_since_utc: None,
                 task_id,
                 source_key: db_name.clone(),
                 source_database: db_name.clone(),

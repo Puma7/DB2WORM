@@ -237,12 +237,36 @@ pub fn judge_health(
             "/settings#section-cutover",
         );
     }
-    if (backs_up
-        && !cfg.jobs.iter().any(|j| j.enabled)
-        && !cfg.databases.iter().any(|d| d.enabled)
-        && !mirrors)
-        || (!backs_up && !mirrors)
-    {
+    let makes_backups =
+        backs_up && (cfg.jobs.iter().any(|j| j.enabled) || cfg.databases.iter().any(|d| d.enabled));
+    let has_taken_over = cfg.restore_tasks.iter().any(|t| {
+        facts
+            .standby
+            .entries_for_task(&t.id)
+            .iter()
+            .any(|db| db.promoted_at_utc.is_some())
+    });
+    if !makes_backups && has_taken_over {
+        found.add(
+            HealthLevel::Problem,
+            (
+                "Dieser Server hat übernommen, macht aber noch keine Sicherungen.".to_string(),
+                "This server took over but makes no backups yet.".to_string(),
+            ),
+            ("Nächste Schritte ansehen", "Show the next steps"),
+            "/standby",
+        );
+    } else if !makes_backups && !mirrors && !cfg.restore_tasks.is_empty() {
+        found.add(
+            HealthLevel::Problem,
+            (
+                "Die Spiegelung ist angehalten.".to_string(),
+                "The mirror is stopped.".to_string(),
+            ),
+            ("Zum Ersatzserver", "Open Standby Server"),
+            "/standby",
+        );
+    } else if !makes_backups && !mirrors {
         found.add(
             HealthLevel::Problem,
             (
@@ -1884,10 +1908,17 @@ mod tests {
         db.last_checkdb_passed = Some(false);
         fx.standby.upsert(db.clone());
         assert!(fx.judge(&cfg).headline.contains("Integritätsprüfung"));
-        // After a failover the database is live and no longer mirrored.
+        cfg.restore_tasks[0].enabled = false;
+        assert!(fx.judge(&cfg).headline.contains("angehalten"));
+        // After a failover the database is live and no longer mirrored, so it needs backups here.
         db.promoted_at_utc = Some(at(10, 8, 0));
         fx.standby.upsert(db);
-        assert_eq!(fx.judge(&cfg).level, HealthLevel::Ok);
+        assert!(fx.judge(&cfg).headline.contains("hat übernommen"));
+        let mut main_server = config(&["shop"]);
+        main_server.restore_tasks = cfg.restore_tasks;
+        let mut backed_up = Fixture::healthy(&["shop"]);
+        backed_up.standby = fx.standby;
+        assert_eq!(backed_up.judge(&main_server).level, HealthLevel::Ok);
     }
 
     #[test]

@@ -33,7 +33,7 @@ pub use client::{
     query_postgres_wal_segment_size, release_postgres_hotspare, restore_database_and_verify,
     run_basebackup_and_verify, validate_pg_database_name,
 };
-pub use error::PgError;
+pub use error::{AMCHECK_CORRUPTION, PgError};
 pub use system_id::{read_control_file_system_identifier, read_wal_system_identifier};
 
 #[cfg(test)]
