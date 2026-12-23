@@ -1598,6 +1598,123 @@ pub(super) async fn dispatch_restore_task_action(
     build_prg_redirect("/standby", ui_locale, ui_theme, &flash_id, None)
 }
 
+/// Applies the newest backups first. The operator can cancel until this server takes over.
+async fn catch_up_and_fail_over(
+    state: Arc<AppState>,
+    task_id: String,
+    target_db: Option<String>,
+    op_id: OperationId,
+    progress: crate::JobProgressHandle,
+) -> ActionRunSummary {
+    let caught_up = crate::executor::catch_up_before_failover(
+        &state.config_snapshot(),
+        &state.catalog,
+        &task_id,
+        target_db.as_deref(),
+        op_id,
+        Some(progress.clone()),
+    )
+    .await;
+    let ended = |failed_dbs, decision: &str| ActionRunSummary {
+        operation_id: op_id,
+        action: ScheduledAction::RestoreTest,
+        succeeded_dbs: Vec::new(),
+        failed_dbs,
+        preflight_warnings: Vec::new(),
+        alert_decision: decision.to_string(),
+        dead_man_pinged: false,
+    };
+    if progress.is_cancelled() {
+        return ended(Vec::new(), "cancelled");
+    }
+    if let Err(err) = caught_up {
+        let db = target_db.unwrap_or(task_id);
+        return ended(vec![(db, err)], "standby_promote_failed");
+    }
+    if !progress.try_enter_protected_phase(crate::ProtectedCancelPhase::RestoreCommitting) {
+        return ended(Vec::new(), "cancelled");
+    }
+    run_failover(&state, &task_id, target_db.as_deref(), op_id).await
+}
+
+/// Makes this server the main server and stops the mirror once all its databases took over.
+async fn run_failover(
+    state: &AppState,
+    task_id: &str,
+    target_db: Option<&str>,
+    op_id: OperationId,
+) -> ActionRunSummary {
+    let snap = state.config_snapshot();
+    let summary =
+        promote_standby_mirror_task(&snap, &state.catalog, task_id, target_db, op_id).await;
+
+    // Auto-disable task.enabled = false under config_write_lock when all databases in the
+    // task have been promoted so scheduled standby syncs cannot resume against production (#113).
+    if summary.failed_dbs.is_empty() && !summary.promoted_dbs.is_empty() {
+        let should_disable = match StandbyStateStore::load_checked(&snap.data_dir) {
+            Ok(sb_state) => {
+                let task_entries = sb_state.entries_for_task(task_id);
+                let is_wildcard = snap
+                    .restore_tasks
+                    .iter()
+                    .find(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+                    .is_some_and(|t| t.source_database.trim() == "*");
+                target_db.is_none()
+                    || (!is_wildcard
+                        && !task_entries.is_empty()
+                        && task_entries.iter().all(|e| e.promoted_at_utc.is_some()))
+            }
+            Err(err) => {
+                tracing::warn!(task_id = %task_id, error = %err, "Failed loading standby_state.json for auto-disable check (#14)");
+                target_db.is_none()
+            }
+        };
+        if should_disable {
+            let _cfg_guard = state.config_write_lock.lock().await;
+            let mut fresh = state.config_snapshot();
+            if let Some(t) = fresh
+                .restore_tasks
+                .iter_mut()
+                .find(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
+                && t.enabled
+            {
+                t.enabled = false;
+                if save_config_async(fresh.clone(), state.config_path.clone())
+                    .await
+                    .is_ok()
+                {
+                    state.replace_config(fresh);
+                    if let Ok(cat) = state.catalog.lock() {
+                        let _ = cat.record_audit_event(&AuditEvent::success(
+                            op_id,
+                            "restore_tasks.promoted_disabled",
+                            format!(
+                                "Automatically disabled standby task '{}' after failover promotion",
+                                task_id
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let failed_empty = summary.failed_dbs.is_empty();
+    ActionRunSummary {
+        operation_id: op_id,
+        action: ScheduledAction::RestoreTest,
+        succeeded_dbs: summary.promoted_dbs,
+        failed_dbs: summary.failed_dbs,
+        preflight_warnings: Vec::new(),
+        alert_decision: if failed_empty {
+            "standby_promoted".to_string()
+        } else {
+            "standby_promote_failed".to_string()
+        },
+        dead_man_pinged: false,
+    }
+}
+
 pub(super) async fn promote_restore_task_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1660,108 +1777,26 @@ pub(super) async fn promote_restore_task_handler(
     let task_id_bg = id.clone();
     let target_db_bg = target_db.clone();
     let catches_up = extract_urlencoded_field(&body, "catch_up").as_deref() == Some("true");
-    let promo_op_id = state.coordinator.spawn_urgent_task(
-        Arc::clone(&state),
-        ScheduledAction::RestoreTest,
-        format!("promote:{}", id.trim().to_ascii_lowercase()),
-        move |bg_state, bg_op_id| async move {
-            let snap = bg_state.config_snapshot();
-            if catches_up
-                && let Err(err) = crate::executor::catch_up_before_failover(
-                    &snap,
-                    &bg_state.catalog,
-                    &task_id_bg,
-                    target_db_bg.as_deref(),
-                    bg_op_id,
-                )
-                .await
-            {
-                return ActionRunSummary {
-                    operation_id: bg_op_id,
-                    action: ScheduledAction::RestoreTest,
-                    succeeded_dbs: Vec::new(),
-                    failed_dbs: vec![(target_db_bg.unwrap_or(task_id_bg), err)],
-                    preflight_warnings: Vec::new(),
-                    alert_decision: "standby_promote_failed".to_string(),
-                    dead_man_pinged: false,
-                };
-            }
-            let summary = promote_standby_mirror_task(
-                &snap,
-                &bg_state.catalog,
-                &task_id_bg,
-                target_db_bg.as_deref(),
-                bg_op_id,
-            )
-            .await;
-
-            // Auto-disable task.enabled = false under config_write_lock when all databases in the
-            // task have been promoted so scheduled standby syncs cannot resume against production (#113).
-            if summary.failed_dbs.is_empty() && !summary.promoted_dbs.is_empty() {
-                let should_disable = match StandbyStateStore::load_checked(&snap.data_dir) {
-                    Ok(sb_state) => {
-                        let task_entries = sb_state.entries_for_task(&task_id_bg);
-                        let is_wildcard = snap
-                            .restore_tasks
-                            .iter()
-                            .find(|t| t.id.eq_ignore_ascii_case(task_id_bg.trim()))
-                            .is_some_and(|t| t.source_database.trim() == "*");
-                        target_db_bg.is_none()
-                            || (!is_wildcard
-                                && !task_entries.is_empty()
-                                && task_entries.iter().all(|e| e.promoted_at_utc.is_some()))
-                    }
-                    Err(err) => {
-                        tracing::warn!(task_id = %task_id_bg, error = %err, "Failed loading standby_state.json for auto-disable check (#14)");
-                        target_db_bg.is_none()
-                    }
-                };
-                if should_disable {
-                    let _cfg_guard = bg_state.config_write_lock.lock().await;
-                    let mut fresh = bg_state.config_snapshot();
-                    if let Some(t) = fresh
-                        .restore_tasks
-                        .iter_mut()
-                        .find(|t| t.id.eq_ignore_ascii_case(task_id_bg.trim()))
-                        && t.enabled
-                    {
-                        t.enabled = false;
-                        if save_config_async(fresh.clone(), bg_state.config_path.clone())
-                            .await
-                            .is_ok()
-                        {
-                            bg_state.replace_config(fresh);
-                            if let Ok(cat) = bg_state.catalog.lock() {
-                                let _ = cat.record_audit_event(&AuditEvent::success(
-                                    bg_op_id,
-                                    "restore_tasks.promoted_disabled",
-                                    format!(
-                                        "Automatically disabled standby task '{}' after failover promotion",
-                                        task_id_bg
-                                    ),
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-
-            let failed_empty = summary.failed_dbs.is_empty();
-            ActionRunSummary {
-                operation_id: bg_op_id,
-                action: ScheduledAction::RestoreTest,
-                succeeded_dbs: summary.promoted_dbs,
-                failed_dbs: summary.failed_dbs,
-                preflight_warnings: Vec::new(),
-                alert_decision: if failed_empty {
-                    "standby_promoted".to_string()
-                } else {
-                    "standby_promote_failed".to_string()
-                },
-                dead_man_pinged: false,
-            }
-        },
-    );
+    let promo_op_id = if catches_up {
+        state.coordinator.spawn_catch_up_failover(
+            Arc::clone(&state),
+            &id,
+            move |bg_state, bg_op_id, progress| {
+                catch_up_and_fail_over(bg_state, task_id_bg, target_db_bg, bg_op_id, progress)
+            },
+        )
+    } else {
+        // Whoever gives up on the newest backups must not wait until they are downloaded.
+        state.coordinator.cancel_catch_up(&id, &state.catalog);
+        state.coordinator.spawn_urgent_task(
+            Arc::clone(&state),
+            ScheduledAction::RestoreTest,
+            format!("promote:{}", id.trim().to_ascii_lowercase()),
+            move |bg_state, bg_op_id| async move {
+                run_failover(&bg_state, &task_id_bg, target_db_bg.as_deref(), bg_op_id).await
+            },
+        )
+    };
 
     redirect_to_takeover(&id, Some(promo_op_id), None, ui_locale, ui_theme)
 }

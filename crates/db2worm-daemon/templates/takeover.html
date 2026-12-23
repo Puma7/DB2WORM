@@ -18,6 +18,7 @@
     <strong>{{ job.message }}</strong>
     <div id="takeover-job-step" class="small"></div>
     {% if job.is_active %}<div class="small">{% if is_de %}Du kannst die Seite schließen, die Übernahme läuft weiter.{% else %}You can close this page, the takeover goes on.{% endif %}</div>{% endif %}
+    {% if job.is_cancellable %}<button type="button" class="btn btn-secondary btn-sm" id="takeover-cancel" style="margin-top:8px;">{% if is_de %}Abbrechen{% else %}Cancel{% endif %}</button>{% endif %}
   </div>
   {% endif %}
 
@@ -311,6 +312,20 @@
       const box = document.getElementById('takeover-job');
       if (!box || box.dataset.active !== '1') return;
       const step = document.getElementById('takeover-job-step');
+      const cancel = document.getElementById('takeover-cancel');
+      if (cancel) cancel.addEventListener('click', async function () {
+        cancel.disabled = true;
+        try {
+          const resp = await fetch('/api/jobs/' + encodeURIComponent(box.dataset.job) + '/cancel', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': csrf },
+            body: JSON.stringify({ csrf_token: csrf })
+          });
+          const data = await window.db2wormParseJsonResponse(resp);
+          if (!data.ok) step.textContent = data.error || text.failedLoad;
+        } catch (e) { step.textContent = text.failedLoad + e; }
+        cancel.disabled = false;
+      });
       async function look() {
         try {
           const resp = await fetch('/jobs/' + encodeURIComponent(box.dataset.job), { headers: { Accept: 'application/json' } });

@@ -509,6 +509,8 @@ impl ProtectedCancelPhase {
 
 /// Start of the names of all jobs that sync or check a mirror.
 const STANDBY_JOB_PREFIX: &str = "Hotspare: ";
+/// Applies the newest backups before a failover, followed by the mirror id.
+pub(crate) const CATCH_UP_JOB_PREFIX: &str = "Catch up and take over: ";
 
 /// Bit flag inside `JobCancelHandle::state` indicating operator cancellation was requested.
 const CANCEL_REQUESTED_BIT: u8 = 0x80;
@@ -1497,6 +1499,22 @@ impl JobCoordinator {
     /// Stops the syncs and checks of one mirror. A step that would leave the mirror unusable when cut
     /// off still ends; nothing follows it. Returns whether there may be such a step.
     pub fn cancel_standby_task_jobs(&self, task_id: &str, catalog: &Mutex<CatalogStore>) -> bool {
+        // Both must stop, so no short-circuit.
+        self.stop_mirror_jobs(task_id, STANDBY_JOB_PREFIX, catalog)
+            | self.cancel_catch_up(task_id, catalog)
+    }
+
+    /// Ends failovers of one mirror that still fetch the newest backups. Nothing takes over then.
+    pub(crate) fn cancel_catch_up(&self, task_id: &str, catalog: &Mutex<CatalogStore>) -> bool {
+        self.stop_mirror_jobs(task_id, CATCH_UP_JOB_PREFIX, catalog)
+    }
+
+    fn stop_mirror_jobs(
+        &self,
+        task_id: &str,
+        name_prefix: &str,
+        catalog: &Mutex<CatalogStore>,
+    ) -> bool {
         let ids: Vec<String> = self
             .jobs
             .lock()
@@ -1511,7 +1529,7 @@ impl JobCoordinator {
                     && job
                         .job_name
                         .as_deref()
-                        .is_some_and(|name| name.starts_with(STANDBY_JOB_PREFIX))
+                        .is_some_and(|name| name.starts_with(name_prefix))
             })
             .map(|(id, _)| id.clone())
             .collect();
@@ -2427,6 +2445,57 @@ impl JobCoordinator {
         Fut: Future<Output = ActionRunSummary> + Send + 'static,
     {
         self.spawn_control_task(state, action, dedup_key, None, task_fn)
+    }
+
+    /// A failover that first applies the newest backups. It waits for no lane either, but the
+    /// operator can cancel it until this server takes over.
+    pub(crate) fn spawn_catch_up_failover<F, Fut>(
+        &self,
+        state: Arc<AppState>,
+        task_id: &str,
+        task_fn: F,
+    ) -> OperationId
+    where
+        F: FnOnce(Arc<AppState>, OperationId, JobProgressHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = ActionRunSummary> + Send + 'static,
+    {
+        let action = ScheduledAction::RestoreTest;
+        let dedup_key = format!("catch-up:{}", task_id.trim().to_ascii_lowercase());
+        let op_id = match self.reserve_job_slot(&dedup_key, None) {
+            Ok(id) => id,
+            Err(existing) => return existing,
+        };
+        let cancel_handle = JobCancelHandle::new();
+        self.record_job_entry(
+            op_id,
+            BackgroundJobStatus::new_queued(
+                op_id,
+                action,
+                Some(task_id.trim().to_string()),
+                Some(format!("{CATCH_UP_JOB_PREFIX}{}", task_id.trim())),
+                true,
+            ),
+        );
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard =
+            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
+        tokio::spawn(async move {
+            if state.coordinator.is_shutting_down() {
+                state.coordinator.mark_aborted_on_shutdown(op_id, action);
+            } else if cancel_handle.is_cancelled() {
+                state.coordinator.mark_cancelled_before_start(op_id, action);
+            } else {
+                state
+                    .coordinator
+                    .mark_running(op_id, &dedup_key, &state.catalog);
+                let summary = task_fn(Arc::clone(&state), op_id, progress).await;
+                state
+                    .coordinator
+                    .finish_job_entry(op_id, summary, &state.catalog);
+            }
+            run_guard.mark_completed();
+        });
+        op_id
     }
 
     fn spawn_control_task<F, Fut>(

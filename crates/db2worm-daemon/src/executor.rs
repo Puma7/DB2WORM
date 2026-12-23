@@ -3444,7 +3444,11 @@ pub async fn execute_standby_mirror_task_with_progress(
         return make_cancelled(task.name);
     }
 
-    let _standby_guard = crate::standby::STANDBY_LOCK.lock().await;
+    let _standby_guard = tokio::select! {
+        biased;
+        () = wait_for_operator_cancel(progress.as_ref()) => return make_cancelled(task.name),
+        guard = crate::standby::STANDBY_LOCK.lock() => guard,
+    };
     if let Err(err) =
         crate::standby::StandbyStateStore::apply_seed_retry_request(&cfg.data_dir, &task.id)
     {
@@ -3638,11 +3642,15 @@ pub async fn catch_up_before_failover(
     task_id: &str,
     target_db: Option<&str>,
     op_id: OperationId,
+    progress: Option<crate::JobProgressHandle>,
 ) -> Result<(), String> {
     let _request =
         crate::standby::PromotionRequest::announce(op_id, &cfg.data_dir, task_id, target_db);
+    // Backups of this server must not delete the archives that are about to be applied.
+    let _archives_stay = crate::lanes::RETENTION_GATE.read().await;
     let summary =
-        execute_standby_mirror_task_with_progress(cfg, catalog, task_id, false, op_id, None).await;
+        execute_standby_mirror_task_with_progress(cfg, catalog, task_id, false, op_id, progress)
+            .await;
     catch_up_result(&summary, target_db)
 }
 

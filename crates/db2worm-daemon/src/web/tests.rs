@@ -3851,6 +3851,11 @@ async fn standby_server() -> (
                 database_backup_lsn: "100".to_string(),
                 backup_set_guid: name.to_string(),
                 recovery_fork_id: "fork".to_string(),
+                backup_start_utc: Some(at),
+                // Writing a log takes a while. Only its start can be restored for sure.
+                backup_finish_utc: Some(
+                    at + chrono::Duration::minutes(if kind == "LOG" { 5 } else { 0 }),
+                ),
                 ..Default::default()
             },
             "tool_version": "1.0.0",
@@ -4000,6 +4005,61 @@ async fn emergency_page_stops_and_resumes_a_mirror_and_guides_after_the_takeover
 }
 
 #[tokio::test]
+async fn catching_up_before_a_takeover_can_be_given_up() {
+    let (base, state, handle, _dir, _) = standby_server().await;
+    let promote = |fields: &'static str| {
+        post_form(
+            &state,
+            format!("{base}/restore/tasks/promote?lang=en"),
+            fields,
+        )
+    };
+    let count = |wanted: &str| {
+        let jobs = state.coordinator.list_jobs_snapshot(20).jobs;
+        jobs.iter().filter(|j| j.state == wanted).count()
+    };
+    let with_backups = "id=mirror&confirm_promote=true&catch_up=true";
+
+    // Another job of the mirror takes long.
+    let busy = crate::standby::STANDBY_LOCK.lock().await;
+    let page = promote(with_backups).await;
+    assert!(page.contains("id=\"takeover-cancel\""));
+    assert!(
+        crate::lanes::RETENTION_GATE.try_write().is_err(),
+        "the archives must stay until they are applied"
+    );
+    // Whoever opens the page later sees the job, too.
+    let reopened = reqwest::get(format!("{base}/standby/takeover?task=mirror&lang=en"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(reopened.contains("id=\"takeover-cancel\""));
+
+    post_form(
+        &state,
+        format!("{base}/standby/takeover/stop?lang=en"),
+        "id=mirror",
+    )
+    .await;
+    wait_for_jobs(&state, 1).await;
+    assert_eq!(count("cancelled"), 1);
+
+    // Taking over without the newest backups does not wait for the download.
+    promote(with_backups).await;
+    let direct = promote("id=mirror&confirm_promote=true").await;
+    assert!(!direct.contains("id=\"takeover-cancel\""));
+    wait_for_jobs(&state, 2).await;
+    assert_eq!((count("cancelled"), count("running")), (2, 1));
+    drop(busy);
+    wait_for_jobs(&state, 3).await;
+    // There is no SQL Server behind this test.
+    assert_eq!(count("failed"), 1);
+    handle.abort();
+}
+
+#[tokio::test]
 async fn timeline_shows_checked_states_and_plans_any_minute() {
     let (base, state, handle, _dir, start) = standby_server().await;
     let record = |hours: i64, passed: bool, summary: &str| db2worm_catalog::RestoreTestRecord {
@@ -4027,6 +4087,10 @@ async fn timeline_shows_checked_states_and_plans_any_minute() {
         ] {
             cat.record_restore_test(&test).unwrap();
         }
+        // A check of a time that only a later log reaches says nothing about the start of this log.
+        let mut at_the_end = record(4, true, "passed");
+        at_the_end.target_point_in_time_utc += chrono::Duration::minutes(5);
+        cat.record_restore_test(&at_the_end).unwrap();
         // The same name on another server.
         let mut elsewhere = record(4, true, "passed");
         elsewhere.source_id = Some("mssql:other:1433:-:erp".to_string());

@@ -48,6 +48,7 @@ struct AfterTakeoverView {
 struct TakeoverJobView {
     id: String,
     is_active: bool,
+    is_cancellable: bool,
     is_ok: bool,
     message: String,
 }
@@ -235,7 +236,11 @@ fn job_view(
                 j.is_active()
                     && j.job_name
                         .as_deref()
-                        .and_then(|name| name.strip_prefix(TAKEOVER_JOB_PREFIX))
+                        .and_then(|name| {
+                            [TAKEOVER_JOB_PREFIX, crate::CATCH_UP_JOB_PREFIX]
+                                .iter()
+                                .find_map(|prefix| name.strip_prefix(prefix))
+                        })
                         .is_some_and(|id| id.eq_ignore_ascii_case(task_id))
             })?,
     };
@@ -261,8 +266,8 @@ fn job_view(
         Some(err) => say!(locale, "Nicht übernommen: {err}", "Not taken over: {err}"),
         None if was_cancelled => say!(
             locale,
-            "Abgebrochen. Die Kopie auf diesem Server ist unverändert.",
-            "Cancelled. The copy on this server is unchanged."
+            "Abgebrochen. Dieser Server hat nicht übernommen.",
+            "Cancelled. This server did not take over."
         ),
         None => say!(
             locale,
@@ -273,6 +278,7 @@ fn job_view(
     Some(TakeoverJobView {
         id: status.operation_id.to_string(),
         is_active,
+        is_cancellable: is_active && status.cancellable,
         is_ok,
         message,
     })
@@ -747,10 +753,11 @@ fn lsn_time(m: &BackupManifest) -> DateTime<Utc> {
 type CheckedPoints = Vec<(DateTime<Utc>, bool)>;
 
 fn check_result(m: &BackupManifest, checked: &CheckedPoints) -> &'static str {
-    let times = [manifest_recoverable_boundary_utc(m), lsn_time(m)];
+    // The end of a log is no match: a check there covers more than what this log can restore.
+    let own = manifest_recoverable_boundary_utc(m);
     match checked
         .iter()
-        .find(|(t, _)| times.iter().any(|own| (*own - *t).num_seconds().abs() <= 1))
+        .find(|(t, _)| (own - *t).num_seconds().abs() <= 1)
     {
         Some((_, true)) => "ok",
         Some((_, false)) => "failed",
