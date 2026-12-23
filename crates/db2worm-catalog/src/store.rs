@@ -1504,7 +1504,7 @@ impl CatalogStore {
                         has_backup_checksums: lsn.has_backup_checksums,
                     })
                 }),
-                DatabaseEngine::PostgreSql => None,
+                DatabaseEngine::PostgreSql | DatabaseEngine::Files => None,
             };
             items.push(SummaryChainItem {
                 backup_kind: m.backup_kind,
@@ -2411,7 +2411,8 @@ fn compute_honest_recoverable_until(
                 },
             }
         }
-        DatabaseEngine::MsSql => {
+        // A file backup carries no LSN, so the rule for FULL backups without LSN applies.
+        DatabaseEngine::MsSql | DatabaseEngine::Files => {
             let mut headers = Vec::new();
             let mut has_any_lsn = false;
             let mut worm_by_archive: std::collections::HashMap<&str, WormProtectionLevel> =

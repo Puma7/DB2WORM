@@ -726,6 +726,62 @@ mod tests {
     }
 
     #[test]
+    fn file_backups_are_checked_but_their_age_only_counts_when_required() {
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let now = Utc::now();
+        write_backup(&nas, "shop", BackupKind::Full, "s.7z", b"db", None);
+        let files = |kind, name: &str, days| {
+            write_backup_engine(
+                &nas.join("_files"),
+                "images",
+                DatabaseEngine::Files,
+                kind,
+                name,
+                name.as_bytes(),
+                now - chrono::Duration::days(days),
+                None,
+            )
+        };
+        files(BackupKind::Full, "f.7z", 30);
+        let diff = files(BackupKind::Diff, "d.7z", 20);
+        let mut cfg = WatchConfig {
+            backup_root: nas.clone(),
+            state_dir: tmp.path().join("state"),
+            ..Default::default()
+        };
+        let report = run_nas_audit(&cfg, now).unwrap();
+        assert!(report.healthy, "{:?}", report.problems);
+        assert_eq!(report.manifests_verified_now, 3);
+
+        cfg.required_databases = vec!["shop".to_string(), "images".to_string()];
+        let report = run_nas_audit(&cfg, now).unwrap();
+        assert_eq!(report.problems.len(), 1, "{:?}", report.problems);
+        assert!(
+            report.problems[0].contains("'images'"),
+            "{:?}",
+            report.problems
+        );
+        files(BackupKind::Diff, "today.7z", 0);
+        let report = run_nas_audit(&cfg, now).unwrap();
+        assert!(report.healthy, "{:?}", report.problems);
+
+        std::fs::write(diff, b"broken").unwrap();
+        assert!(!run_nas_audit(&cfg, now).unwrap().healthy);
+
+        std::fs::remove_dir_all(nas.join("_files/images/FULL")).unwrap();
+        let report = run_nas_audit(&cfg, now).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("builds on is missing")),
+            "{:?}",
+            report.problems
+        );
+    }
+
+    #[test]
     fn watcher_detects_empty_root_digest_drift_orphans_overdue_diff_and_mixed_engines() {
         let tmp = tempdir().unwrap();
 

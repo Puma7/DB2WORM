@@ -29,6 +29,16 @@ pub(crate) struct ScheduledRun {
     /// The run already is the repetition of an interrupted one and is not repeated again.
     #[serde(default)]
     pub retried: bool,
+    /// `job_id` names a `[[file_jobs]]` entry, not one of `[[jobs]]`.
+    #[serde(default)]
+    pub is_file_job: bool,
+}
+
+impl ScheduledRun {
+    /// The file backup job, if this is one.
+    pub fn file_job_id(&self) -> Option<&str> {
+        self.job_id.as_deref().filter(|_| self.is_file_job)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -101,8 +111,14 @@ fn is_retryable(run: &ScheduledRun, cfg: &DaemonConfig, now: DateTime<Utc>) -> b
     if run.retried
         || age > Duration::hours(MAX_RETRY_AGE_HOURS)
         || cfg.server.role == ServerRole::Hotspare
-        || validate_action_for_mode(cfg.mode, run.action).is_err()
     {
+        return false;
+    }
+    if let Some(id) = run.file_job_id() {
+        // The operating mode only protects the backup chain of databases.
+        return cfg.file_jobs.iter().any(|job| job.enabled && job.id == id);
+    }
+    if validate_action_for_mode(cfg.mode, run.action).is_err() {
         return false;
     }
     match &run.job_id {
@@ -127,6 +143,7 @@ mod tests {
             action,
             dispatched_utc: now,
             retried: false,
+            is_file_job: false,
         }
     }
 
@@ -203,6 +220,20 @@ mod tests {
         let mut disabled = production_config();
         disabled.jobs[0].enabled = false;
         assert!(!is_retryable(&full, &disabled, now));
+
+        let mut file_run = run(Some("images"), ScheduledAction::FullRegular, now);
+        file_run.is_file_job = true;
+        assert!(!is_retryable(&file_run, &cfg, now));
+        let mut files = test_mode;
+        files.file_jobs = vec![crate::file_jobs::FileJobConfig {
+            id: "images".to_string(),
+            enabled: true,
+            ..Default::default()
+        }];
+        assert!(is_retryable(&file_run, &files, now));
+        assert!(!is_retryable(&file_run, &files, now + Duration::hours(25)));
+        files.file_jobs[0].enabled = false;
+        assert!(!is_retryable(&file_run, &files, now));
 
         let mut legacy_only = production_config();
         legacy_only.jobs.clear();

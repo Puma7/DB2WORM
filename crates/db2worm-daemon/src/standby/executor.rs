@@ -856,7 +856,7 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
                 )
                 .await
             }
-            DatabaseEngine::PostgreSql => {
+            DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
                 execute_single_postgres_standby_db_with_progress(
                     task,
                     &timeline.manifests,

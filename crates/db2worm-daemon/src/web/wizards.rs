@@ -214,7 +214,7 @@ pub(super) fn collect_wizard_catalog_dbs(
         let name = last.manifest.database_name.clone();
         let engine = match last.manifest.engine {
             DatabaseEngine::MsSql => "mssql",
-            DatabaseEngine::PostgreSql => "postgresql",
+            DatabaseEngine::PostgreSql | DatabaseEngine::Files => "postgresql",
         }
         .to_string();
         let source_id = last.manifest.source_id.clone().unwrap_or_default();
@@ -516,7 +516,9 @@ pub(super) fn endpoints_match(a: EndpointKey<'_>, b: EndpointKey<'_>) -> bool {
             Some(p.unwrap_or(db2worm_db_mssql::DEFAULT_MSSQL_PORT))
         }
         DatabaseEngine::MsSql => p,
-        DatabaseEngine::PostgreSql => Some(p.unwrap_or(DEFAULT_POSTGRES_PORT)),
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
+            Some(p.unwrap_or(DEFAULT_POSTGRES_PORT))
+        }
     };
     eff_port(a.engine, a.port, &ia) == eff_port(b.engine, b.port, &ib)
 }
@@ -881,7 +883,7 @@ pub(super) async fn wizard_doctor_handler(
         id: draft_conn_id.clone(),
         name: match engine {
             DatabaseEngine::MsSql => format!("MS SQL ({host})"),
-            DatabaseEngine::PostgreSql => format!("PostgreSQL ({host})"),
+            DatabaseEngine::PostgreSql | DatabaseEngine::Files => format!("PostgreSQL ({host})"),
         },
         engine,
         host: host.clone(),
@@ -1830,7 +1832,7 @@ pub(super) async fn wizard_apply_backup_handler(
 
     let conn_name = clean_opt(req.connection_name).unwrap_or_else(|| match engine {
         DatabaseEngine::MsSql => format!("MS SQL ({host})"),
-        DatabaseEngine::PostgreSql => format!("PostgreSQL ({host})"),
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => format!("PostgreSQL ({host})"),
     });
     let eff_instance = (engine == DatabaseEngine::MsSql)
         .then(|| clean_opt(req.instance_name))
@@ -2341,7 +2343,9 @@ pub(super) async fn wizard_apply_hotspare_handler(
 
     let conn_name = clean_opt(req.connection_name).unwrap_or_else(|| match engine {
         DatabaseEngine::MsSql => format!("Hotspare MS SQL ({host})"),
-        DatabaseEngine::PostgreSql => format!("Hotspare PostgreSQL ({host})"),
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
+            format!("Hotspare PostgreSQL ({host})")
+        }
     });
     let eff_instance = (engine == DatabaseEngine::MsSql)
         .then(|| clean_opt(req.instance_name))
@@ -2871,7 +2875,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                 for r in &all {
                     let eng = match r.manifest.engine {
                         DatabaseEngine::MsSql => "mssql",
-                        DatabaseEngine::PostgreSql => "postgres",
+                        DatabaseEngine::PostgreSql | DatabaseEngine::Files => "postgres",
                     };
                     let key = r
                         .manifest

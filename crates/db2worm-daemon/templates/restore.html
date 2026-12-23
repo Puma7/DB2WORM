@@ -7,6 +7,7 @@
       <div class="card-subtitle">
         {% if is_de %}Wähle eine vorhandene Datenbank und einen echten Sicherungspunkt aus der Liste oder direkt auf dem Zeitstrahl.{% else %}Choose a backed-up database and select a real available recovery point from the list or clickable timeline.{% endif %}
         {% if is_de %}Hier holst du einen Stand einmalig zurück. Eine Kopie, die sich laufend selbst aktualisiert, richtest du unter{% else %}This brings back one state, once. For a copy that keeps itself up to date, see{% endif %} <a href="/standby?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Ersatzserver{% else %}Standby Server{% endif %}</a>{% if is_de %} ein{% endif %}.
+        {% if is_de %}Dateien holst du unter{% else %}To restore files, see{% endif %} <a href="/files?lang={{ lang }}&theme={{ theme }}#file-restore">{% if is_de %}Dateien und Ordner{% else %}Files and Folders{% endif %}</a> {% if is_de %}zurück {% endif %}{% include "beta_badge.html" %}
       </div>
     </div>
     <div class="toolbar-right">

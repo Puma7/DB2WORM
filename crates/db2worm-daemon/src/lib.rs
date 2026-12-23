@@ -8,6 +8,8 @@ pub mod discovery;
 pub mod disk_need;
 pub mod doctor;
 pub mod executor;
+pub mod file_backup;
+pub mod file_jobs;
 pub mod fleet;
 pub mod health_verdict;
 pub mod jobs;
@@ -1833,6 +1835,15 @@ impl JobCoordinator {
         has_protected_step
     }
 
+    /// The queued or running operation with this key, if it was started with `until_done`.
+    pub(crate) fn active_operation(&self, dedup_key: &str) -> Option<OperationId> {
+        self.active_non_overlap_keys
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(dedup_key)
+            .copied()
+    }
+
     fn reserve_job_slot(
         &self,
         dedup_key: &str,
@@ -2904,13 +2915,15 @@ impl JobCoordinator {
             state,
             action,
             dedup_key,
+            false,
             job_name,
             cancellable,
             task_fn,
         )
     }
 
-    /// Like [`Self::spawn_progress_task`], in the given lane.
+    /// Like [`Self::spawn_progress_task`], in the given lane. With `until_done` a second start with
+    /// the same key returns the first operation until that has finished, not only while it waits.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn_progress_task_in<F, Fut>(
         &self,
@@ -2918,6 +2931,7 @@ impl JobCoordinator {
         state: Arc<AppState>,
         action: ScheduledAction,
         dedup_key: String,
+        until_done: bool,
         job_name: String,
         cancellable: bool,
         task_fn: F,
@@ -2926,7 +2940,8 @@ impl JobCoordinator {
         F: FnOnce(Arc<AppState>, OperationId, JobProgressHandle) -> Fut + Send + 'static,
         Fut: Future<Output = ActionRunSummary> + Send + 'static,
     {
-        let op_id = match self.reserve_job_slot(&dedup_key, None) {
+        let non_overlap_key = until_done.then(|| dedup_key.clone());
+        let op_id = match self.reserve_job_slot(&dedup_key, non_overlap_key.as_deref()) {
             Ok(id) => id,
             Err(existing) => return existing,
         };
@@ -2936,8 +2951,13 @@ impl JobCoordinator {
             BackgroundJobStatus::new_queued(op_id, action, None, Some(job_name), cancellable),
         );
         let progress = self.make_progress_handle(op_id, cancel_handle.clone());
-        let mut run_guard =
-            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
+        let mut run_guard = self.make_run_guard(
+            op_id,
+            dedup_key.clone(),
+            non_overlap_key,
+            None,
+            cancel_handle.clone(),
+        );
         let lanes = self.lanes.clone();
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
@@ -3187,6 +3207,28 @@ fn dispatch_scheduled_run(
             action,
             dispatched_utc,
             retried,
+            is_file_job: false,
+        });
+}
+
+/// Like [`dispatch_scheduled_run`], for a `[[file_jobs]]` entry.
+fn dispatch_scheduled_file_run(
+    state: &Arc<AppState>,
+    runs: &Mutex<ScheduledRuns>,
+    job_id: &str,
+    dispatched_utc: DateTime<Utc>,
+    retried: bool,
+) {
+    let operation_id = file_backup::spawn_file_backup(state, job_id);
+    runs.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .record(ScheduledRun {
+            operation_id,
+            job_id: Some(job_id.to_string()),
+            action: ScheduledAction::FullRegular,
+            dispatched_utc,
+            retried,
+            is_file_job: true,
         });
 }
 
@@ -3476,6 +3518,16 @@ pub async fn run_daemon_server_with_ready(
                 "Repeating a scheduled backup that the last daemon stop interrupted"
             );
             // The dispatch time stays, so the age limit counts from the original run.
+            if let Some(job_id) = run.file_job_id() {
+                dispatch_scheduled_file_run(
+                    &sched_state,
+                    &sched_runs,
+                    job_id,
+                    run.dispatched_utc,
+                    true,
+                );
+                continue;
+            }
             dispatch_scheduled_run(
                 &sched_state,
                 &sched_runs,
@@ -3549,6 +3601,21 @@ pub async fn run_daemon_server_with_ready(
                                     &sched_runs,
                                     None,
                                     action,
+                                    now,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+
+                    if cfg_snap.server.role != ServerRole::Hotspare {
+                        for job in cfg_snap.file_jobs.iter().filter(|j| j.enabled) {
+                            if file_jobs::is_due(job, &cfg_snap, last_evaluated, now) {
+                                info!(job_id = %job.id, "Dispatching scheduled file backup");
+                                dispatch_scheduled_file_run(
+                                    &sched_state,
+                                    &sched_runs,
+                                    &job.id,
                                     now,
                                     false,
                                 );
@@ -3934,6 +4001,67 @@ mod watermark_tests {
     }
 
     #[tokio::test]
+    async fn a_second_start_joins_the_running_operation_until_it_is_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new_with_token(
+            cfg,
+            CatalogStore::open_in_memory().unwrap(),
+            dir.path().join("db2worm.toml"),
+            None,
+        ));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let start = |until_done| {
+            let release = Arc::clone(&release);
+            state.coordinator.spawn_progress_task_in(
+                Lane::Heavy,
+                Arc::clone(&state),
+                ScheduledAction::FullRegular,
+                format!("test:{until_done}"),
+                until_done,
+                "Images".to_string(),
+                false,
+                move |_, op_id, _| async move {
+                    release.notified().await;
+                    ActionRunSummary {
+                        operation_id: op_id,
+                        action: ScheduledAction::FullRegular,
+                        succeeded_dbs: Vec::new(),
+                        failed_dbs: Vec::new(),
+                        preflight_warnings: Vec::new(),
+                        alert_decision: String::new(),
+                        dead_man_pinged: false,
+                    }
+                },
+            )
+        };
+        let wait_for = |op: OperationId, wanted: &'static str| {
+            let state = Arc::clone(&state);
+            async move {
+                while state.coordinator.job_status(op).unwrap().state != wanted {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        for until_done in [true, false] {
+            let first = start(until_done);
+            wait_for(first, "running").await;
+            let second = start(until_done);
+            assert_eq!(second == first, until_done);
+            let key = format!("test:{until_done}");
+            let shown = state.coordinator.active_operation(&key);
+            assert_eq!(shown, until_done.then_some(first));
+            release.notify_one();
+            while state.coordinator.active_operation(&key).is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_finished_run_leaves_its_steps_in_the_catalog() {
         let dir = tempfile::tempdir().unwrap();
         let cfg = DaemonConfig {
@@ -4041,6 +4169,11 @@ mod watermark_tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = DaemonConfig {
             data_dir: dir.path().to_path_buf(),
+            file_jobs: vec![file_jobs::FileJobConfig {
+                id: "images".to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
             ..DaemonConfig::default()
         };
         let state = Arc::new(AppState::new(
@@ -4059,6 +4192,7 @@ mod watermark_tests {
             now,
             false,
         );
+        dispatch_scheduled_file_run(&state, &runs, "images", now, false);
         let cancelled = state
             .coordinator
             .spawn_action(Arc::clone(&state), ScheduledAction::RestoreTest);
@@ -4073,8 +4207,13 @@ mod watermark_tests {
         persist_scheduled_runs(&state, &runs).await;
         drop(busy);
 
-        let left =
-            ScheduledRuns::load(dir.path()).take_retryable(&state.config_snapshot(), Utc::now());
+        let mut cfg = state.config_snapshot();
+        let files = ScheduledRuns::load(dir.path()).take_retryable(&cfg, Utc::now());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_job_id(), Some("images"));
+        // Without other jobs the legacy schedule is active.
+        cfg.file_jobs.clear();
+        let left = ScheduledRuns::load(dir.path()).take_retryable(&cfg, Utc::now());
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].action, ScheduledAction::FullCopyOnly);
         assert_eq!(left[0].dispatched_utc, now);

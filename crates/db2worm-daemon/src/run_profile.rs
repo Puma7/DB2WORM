@@ -35,6 +35,8 @@ const PHASE_FINISHING: &str = "finishing";
 const PHASE_PREFLIGHT: &str = "preflight";
 /// SQL Server creates the files of the database before it writes the first page.
 pub const PHASE_RESTORE_FILES: &str = "restore_files";
+pub const PHASE_SCANNING_FILES: &str = "scanning_files";
+pub const PHASE_PACKING_FILES: &str = "packing_files";
 pub const PHASE_RESTORE_FULL: &str = "restore_full";
 pub const PHASE_RESTORE_DIFF: &str = "restore_diff";
 pub const PHASE_RESTORE_LOG: &str = "restore_log";
@@ -61,6 +63,8 @@ pub const PHASE_VERIFYING_REMOTE: &str = "verifying_remote";
 #[serde(rename_all = "snake_case")]
 pub enum RunKind {
     Backup,
+    /// Files and folders.
+    FileBackup,
     RestoreTest,
     Restore,
     Standby,
@@ -76,7 +80,8 @@ impl RunKind {
     /// Reads the kind from the key that keeps the coordinator from running the same work twice.
     pub(crate) fn of(action: ScheduledAction, dedup_key: &str) -> Self {
         match dedup_key.split(':').next().unwrap_or_default() {
-            "disaster" => Self::Restore,
+            "files" => Self::FileBackup,
+            "disaster" | "file-restore" => Self::Restore,
             "standby" => Self::Standby,
             "takeover" => Self::Takeover,
             "promote" | "catch-up" => Self::Failover,

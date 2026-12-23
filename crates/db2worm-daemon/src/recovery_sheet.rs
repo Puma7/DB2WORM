@@ -508,7 +508,7 @@ where
     // Build per-database recovery entries from catalog summaries + configured targets.
     let mut db_entries: BTreeMap<(String, String), RecoverySheetDatabase> = BTreeMap::new();
     let default_out_dir = |engine: DatabaseEngine| match engine {
-        DatabaseEngine::PostgreSql => "./restore-kit",
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => "./restore-kit",
         DatabaseEngine::MsSql => r"C:\DB2WORM-Restore",
     };
 

@@ -472,7 +472,7 @@ impl RestoreTestOwnershipStore {
     ) -> String {
         let default_port = match engine {
             DatabaseEngine::MsSql => 1433,
-            DatabaseEngine::PostgreSql => 5432,
+            DatabaseEngine::PostgreSql | DatabaseEngine::Files => 5432,
         };
         let eff_port = port.unwrap_or(default_port);
         let inst = instance_name
@@ -482,7 +482,7 @@ impl RestoreTestOwnershipStore {
             .unwrap_or_else(|| "-".to_string());
         let engine_slug = match engine {
             DatabaseEngine::MsSql => "mssql",
-            DatabaseEngine::PostgreSql => "postgresql",
+            DatabaseEngine::PostgreSql | DatabaseEngine::Files => "postgresql",
         };
         format!(
             "{engine_slug}:{}:{eff_port}:{inst}:{}",

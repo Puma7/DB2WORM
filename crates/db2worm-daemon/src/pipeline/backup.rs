@@ -426,7 +426,7 @@ pub async fn execute_backup_pipeline_with_options(
         }
         p.set_encrypted(cfg.encrypt_archives);
         p.set_phase(
-            "sql_backup",
+            producer.phase(),
             Some(format!("{database_name} ({})", backup_kind.as_str())),
         );
     }
@@ -525,7 +525,7 @@ pub async fn execute_backup_pipeline_with_options(
     };
 
     if let Some(ref p) = opts.progress {
-        p.add_step_bytes(&["sql_backup"], produced.original_size_bytes);
+        p.add_step_bytes(&[producer.phase()], produced.original_size_bytes);
     }
 
     let now = Utc::now();

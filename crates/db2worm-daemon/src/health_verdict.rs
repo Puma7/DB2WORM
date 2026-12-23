@@ -1039,6 +1039,23 @@ fn judge_incidents(
             );
             continue;
         }
+        if let Some(id) = scope.strip_prefix(crate::file_jobs::FILE_JOB_SCOPE) {
+            let name = cfg
+                .file_jobs
+                .iter()
+                .find(|j| j.id == id)
+                .map_or(id, |j| j.name.as_str());
+            found.add(
+                HealthLevel::Problem,
+                (
+                    format!("Die letzte Datei-Sicherung „{name}“ war nicht vollständig."),
+                    format!("The last file backup '{name}' was not complete."),
+                ),
+                SHOW_CAUSE,
+                "/files",
+            );
+            continue;
+        }
         // Scopes are `job:<id>:<action>` or a bare action of the plain schedule. Mirrored databases
         // (`standby:…`) are judged in `judge_standby`.
         let (job, action) = match scope.strip_prefix("job:") {
@@ -1807,6 +1824,18 @@ mod tests {
             let verdict = judge_health(&cfg, &facts, noon(), Locale::De);
             assert_eq!(verdict.findings.len(), findings, "{seen:?}");
         }
+        let mut with_files = cfg.clone();
+        with_files.file_jobs = vec![crate::file_jobs::FileJobConfig {
+            id: "images".to_string(),
+            name: "Bilder".to_string(),
+            ..Default::default()
+        }];
+        let files = Fixture::healthy(&["shop"])
+            .alert("files:images")
+            .judge(&with_files);
+        assert_eq!(files.level, HealthLevel::Problem);
+        assert!(files.findings[0].text.contains("Bilder"));
+        assert_eq!(files.findings[0].path, "/files");
         let mirror = Fixture::healthy(&["shop"])
             .alert("standby:x:sync")
             .judge(&cfg);

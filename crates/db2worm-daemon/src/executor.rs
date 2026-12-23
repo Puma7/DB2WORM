@@ -19,6 +19,7 @@ use serde::Serialize;
 use tracing::{error, info, warn};
 
 use crate::config::{DaemonConfig, LZLAB_MISSING, StorageKind, resolve_lzlab_archiver};
+use crate::file_jobs::FILE_JOB_SCOPE;
 use crate::jobs::{
     ArchiveFormat, BrokenChainBehavior, CompressionPriority, DbmsConnectionConfig,
     JobOptionsConfig, SqlServerCompressionMode,
@@ -144,7 +145,7 @@ pub struct ActionRunSummary {
     pub dead_man_pinged: bool,
 }
 
-fn pipeline_error_code(err: &PipelineError) -> &'static str {
+pub(crate) fn pipeline_error_code(err: &PipelineError) -> &'static str {
     match err {
         PipelineError::PreflightBlocked(_) | PipelineError::Tailscale(_) => "E_NETWORK_GATE",
         PipelineError::InsufficientStagingDisk { .. } => "E_STAGING_DISK",
@@ -1633,7 +1634,11 @@ fn warnings_with(warnings: &[String], text: &str) -> Vec<String> {
 ///
 /// A relay is no reason for an alert yet. After a pause Tailscale often starts on one and switches to
 /// a direct link once data flows, see [`report_relay_during_transfer`].
-async fn report_tailscale_warnings(cfg: &DaemonConfig, op_id: OperationId, warnings: &[String]) {
+pub(crate) async fn report_tailscale_warnings(
+    cfg: &DaemonConfig,
+    op_id: OperationId,
+    warnings: &[String],
+) {
     let expiring = warnings_with(warnings, "expires in");
     if expiring.is_empty() {
         clear_preflight_warning_alert(cfg, op_id).await;
@@ -1848,7 +1853,7 @@ async fn finalize_with_notify(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn finalize_with_notify_opts(
+pub(crate) async fn finalize_with_notify_opts(
     cfg: &DaemonConfig,
     op_id: OperationId,
     action: ScheduledAction,
@@ -1865,6 +1870,11 @@ async fn finalize_with_notify_opts(
         .map(|(db, err)| format!("[{db}] {err}"))
         .collect();
 
+    let (what, kind_of_item) = if action_scope.starts_with(FILE_JOB_SCOPE) {
+        ("file backup".to_string(), "file backup job")
+    } else {
+        (format!("{action:?}"), "database")
+    };
     let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let current_state = AlertState::load(&state_path).unwrap_or_default();
@@ -1917,9 +1927,9 @@ async fn finalize_with_notify_opts(
                     .dispatch_report(&NotificationMessage {
                         operation_id: op_id,
                         severity: "RECOVERY".to_string(),
-                        title: format!("ALL CLEAR: DB2WORM {action:?} succeeded"),
+                        title: format!("ALL CLEAR: DB2WORM {what} succeeded"),
                         body: format!(
-                            "All {} database(s) succeeded: {}",
+                            "All {} {kind_of_item}(s) succeeded: {}",
                             succeeded_dbs.len(),
                             succeeded_dbs.join(", ")
                         ),
@@ -1940,7 +1950,7 @@ async fn finalize_with_notify_opts(
                 .dispatch_report(&NotificationMessage {
                     operation_id: op_id,
                     severity: "CRITICAL".to_string(),
-                    title: format!("DB2WORM {action:?} failed ({} error(s))", problems.len()),
+                    title: format!("DB2WORM {what} failed ({} error(s))", problems.len()),
                     body: problems.join("\n"),
                 })
                 .await;
@@ -2580,7 +2590,7 @@ fn same_endpoint(
     }
     let default_port = match engine_a {
         DatabaseEngine::MsSql => 1433,
-        DatabaseEngine::PostgreSql => 5432,
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => 5432,
     };
     if engine_a == DatabaseEngine::PostgreSql {
         return port_a.unwrap_or(default_port) == port_b.unwrap_or(default_port);
@@ -4418,7 +4428,7 @@ const COPY_GAP: &str = "The copy folder alone is incomplete until the next FULL 
 /// Added to the alert when the storage is unreachable and the job has a copy folder.
 const ONLY_LOCAL_COPY: &str = "The backup still runs, but only into the copy folder of this server. Next step: make the storage reachable again; backups that wait for their upload follow automatically";
 
-fn executor_outage_policy(cfg: &DaemonConfig) -> OutageRetryPolicy {
+pub(crate) fn executor_outage_policy(cfg: &DaemonConfig) -> OutageRetryPolicy {
     capped_outage_policy(cfg, u64::MAX)
 }
 
@@ -4743,7 +4753,7 @@ where
     }
 }
 
-async fn check_network_gate_with_outage_retry(
+pub(crate) async fn check_network_gate_with_outage_retry(
     cfg: &DaemonConfig,
     policy: OutageRetryPolicy,
     progress: Option<&crate::JobProgressHandle>,
@@ -4760,7 +4770,7 @@ async fn check_network_gate_with_outage_retry(
     .await
 }
 
-async fn open_configured_storage_with_outage_retry(
+pub(crate) async fn open_configured_storage_with_outage_retry(
     cfg: &DaemonConfig,
     policy: OutageRetryPolicy,
     smb_pw: Option<&SecretString>,

@@ -840,7 +840,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 target_touched: true,
             }
         }
-        DatabaseEngine::PostgreSql => {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             let manifest = match select_postgres_restore_strategy(
                 &timeline.manifests,
                 req.stop_at_utc,

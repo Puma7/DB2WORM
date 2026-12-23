@@ -74,7 +74,7 @@ pub fn build_safe_verification_db_name(
     suffix: &str,
 ) -> String {
     let max_len = match engine {
-        DatabaseEngine::PostgreSql => 63usize,
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => 63usize,
         DatabaseEngine::MsSql => 128usize,
     };
     let clean_suffix: String = suffix
@@ -87,7 +87,7 @@ pub fn build_safe_verification_db_name(
         clean_suffix
     };
     let clean_base: String = match engine {
-        DatabaseEngine::PostgreSql => {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             let mut s: String = base_db
                 .chars()
                 .map(|c| {
@@ -142,7 +142,7 @@ pub fn build_safe_verification_db_name(
 ///   suffix so Server B never overwrites Server A's standby database.
 fn clamp_target_with_suffix(base: &str, suffix: &str, engine: DatabaseEngine) -> String {
     match engine {
-        DatabaseEngine::PostgreSql => {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             // PostgreSQL NAMEDATALEN - 1 = 63 UTF-8 bytes; trim base on char boundary so suffix stays intact (#65).
             const PG_MAX_BYTES: usize = 63;
             let budget = PG_MAX_BYTES.saturating_sub(suffix.len());

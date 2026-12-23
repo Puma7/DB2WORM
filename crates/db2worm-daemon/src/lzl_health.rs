@@ -175,6 +175,10 @@ impl LzlHealth {
                 .jobs
                 .iter()
                 .any(|j| j.enabled && j.compression.format == ArchiveFormat::LzLab)
+            || cfg
+                .file_jobs
+                .iter()
+                .any(|j| j.enabled && j.format == ArchiveFormat::LzLab)
     }
 
     fn record(&mut self, event: LzLabEvent, now: DateTime<Utc>) {
@@ -247,6 +251,14 @@ struct Variant {
     is_encrypted: bool,
 }
 
+const DEFAULT_VARIANT: Variant = Variant {
+    profile: LzLabProfile::Compact,
+    codec: LzLabCodec::Zstd,
+    level: LZLAB_DEFAULT_ZSTD_LEVEL,
+    parity_k: LZLAB_DEFAULT_PARITY_K,
+    is_encrypted: false,
+};
+
 /// Every combination that an enabled job packs with, or the default when there is none.
 fn variants(cfg: &DaemonConfig) -> Vec<Variant> {
     let mut found: Vec<Variant> = Vec::new();
@@ -263,14 +275,18 @@ fn variants(cfg: &DaemonConfig) -> Vec<Variant> {
             found.push(variant);
         }
     }
+    for job in cfg.file_jobs.iter().filter(|j| j.enabled) {
+        // File backups always use the default settings.
+        let variant = Variant {
+            is_encrypted: job.encrypt,
+            ..DEFAULT_VARIANT
+        };
+        if job.format == ArchiveFormat::LzLab && !found.contains(&variant) {
+            found.push(variant);
+        }
+    }
     if found.is_empty() {
-        found.push(Variant {
-            profile: LzLabProfile::Compact,
-            codec: LzLabCodec::Zstd,
-            level: LZLAB_DEFAULT_ZSTD_LEVEL,
-            parity_k: LZLAB_DEFAULT_PARITY_K,
-            is_encrypted: false,
-        });
+        found.push(DEFAULT_VARIANT);
     }
     found
 }

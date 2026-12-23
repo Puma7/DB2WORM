@@ -73,6 +73,9 @@ fn is_live_scope(
         cfg.restore_tasks
             .iter()
             .any(|t| t.enabled && tail_after(rest, &t.id).is_some())
+    } else if let Some(id) = scope.strip_prefix(crate::file_jobs::FILE_JOB_SCOPE) {
+        // Only a later run closes the incident, so a paused job must not leave one behind.
+        cfg.file_jobs.iter().any(|j| j.enabled && j.id == id)
     } else if scope.starts_with("tailscale.") {
         cfg.network_profile == NetworkProfile::TailscaleStrict
     } else if scope == crate::lzl_health::CHECK_SCOPE {
@@ -211,6 +214,15 @@ mod tests {
             remaining(&cfg, &["tailscale.derp"]).await,
             ["tailscale.derp"]
         );
+
+        let file_job = |id: &str, enabled| crate::file_jobs::FileJobConfig {
+            id: id.to_string(),
+            enabled,
+            ..Default::default()
+        };
+        cfg.file_jobs = vec![file_job("images", true), file_job("off", false)];
+        let scopes = ["files:gone", "files:images", "files:off"];
+        assert_eq!(remaining(&cfg, &scopes).await, ["files:images"]);
 
         cfg.jobs.clear();
         cfg.restore_tasks = vec![crate::jobs::RestoreMirrorTaskConfig {

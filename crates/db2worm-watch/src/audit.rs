@@ -317,6 +317,7 @@ pub(crate) fn manifest_bucket_key(manifest: &BackupManifest) -> (String, String)
     let engine_tag = match manifest.engine {
         DatabaseEngine::MsSql => "mssql",
         DatabaseEngine::PostgreSql => "postgres",
+        DatabaseEngine::Files => "files",
     };
     if let Some(sid) = manifest
         .source_id
@@ -458,6 +459,7 @@ pub(crate) fn is_backup_archive_filename(name: &str) -> bool {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
                 "7z" | "zip"
+                    | "tar"
                     | "bak"
                     | "trn"
                     | "dump"
@@ -1157,8 +1159,11 @@ pub(crate) fn evaluate_inventory_and_plan(
             }
             targets
         } else {
+            // Each file backup job has its own schedule, unknown here. So its age counts only if the
+            // job is listed as required.
             by_db
                 .values()
+                .filter(|bucket| bucket.engine != DatabaseEngine::Files)
                 .map(|bucket| {
                     let exp = DbExpectation {
                         name: bucket.display_name.clone(),
@@ -1216,7 +1221,8 @@ pub(crate) fn evaluate_inventory_and_plan(
 
         let latest_full = dated_manifests
             .iter()
-            .filter(|m| m.backup_kind == BackupKind::Full)
+            // Every file backup restores a complete state, and most of them are DIFFs.
+            .filter(|m| m.backup_kind == BackupKind::Full || engine == DatabaseEngine::Files)
             .map(|m| m.created_at_utc)
             .max();
         match latest_full {
@@ -1233,6 +1239,16 @@ pub(crate) fn evaluate_inventory_and_plan(
             None => problems.push(format!(
                 "Database '{db}': no FULL backup found on {target_label}"
             )),
+        }
+
+        // A fresh DIFF of files is worth nothing without the FULL that holds the unchanged files.
+        if engine == DatabaseEngine::Files
+            && let Some(newest) = dated_manifests.iter().max_by_key(|m| m.created_at_utc)
+            && db2worm_core::file_index::full_for(newest, db_manifests).is_none()
+        {
+            problems.push(format!(
+                "Database '{db}': the newest file backup cannot be restored completely, because the FULL backup that it builds on is missing on {target_label}. Next step: start a new backup of this job in DB2WORM"
+            ));
         }
 
         // DIFF freshness check with active daytime/night window (#71) — MS SQL by default (or explicit override).
@@ -1401,7 +1417,7 @@ pub(crate) fn evaluate_inventory_and_plan(
     let mut latest_server_free: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
     for manifest in by_db
         .values()
-        .filter(|bucket| !is_retired(bucket))
+        .filter(|bucket| bucket.engine != DatabaseEngine::Files && !is_retired(bucket))
         .flat_map(|bucket| &bucket.manifests)
         .filter(|m| !is_future_dated(m, now_utc))
     {

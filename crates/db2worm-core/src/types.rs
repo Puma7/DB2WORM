@@ -10,6 +10,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 pub enum DatabaseEngine {
     MsSql,
     PostgreSql,
+    /// Files and folders of a server, packed into a tar file (Beta). Stored below
+    /// [`crate::FILE_BACKUP_DIR`] and never part of a database timeline.
+    Files,
 }
 
 /// Backup tier in the recovery chain.

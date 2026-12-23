@@ -3,18 +3,20 @@
 use super::*;
 use crate::run_profile::{
     LoadSample, LoadTotals, PHASE_BENCHMARK, PHASE_CHECKDB, PHASE_LZLAB_RECOMMEND,
-    PHASE_LZLAB_SELF_TEST, PHASE_PG_CHECK, PHASE_PROMOTING, PHASE_RESTORE_DIFF,
-    PHASE_RESTORE_FILES, PHASE_RESTORE_FINISH, PHASE_RESTORE_FULL, PHASE_RESTORE_LOG,
-    PHASE_TEST_UPLOAD, PHASE_UPLOAD_BENCHMARK, PHASE_WORM_PROBE, RunKind, RunProfile, RunStep,
+    PHASE_LZLAB_SELF_TEST, PHASE_PACKING_FILES, PHASE_PG_CHECK, PHASE_PROMOTING,
+    PHASE_RESTORE_DIFF, PHASE_RESTORE_FILES, PHASE_RESTORE_FINISH, PHASE_RESTORE_FULL,
+    PHASE_RESTORE_LOG, PHASE_SCANNING_FILES, PHASE_TEST_UPLOAD, PHASE_UPLOAD_BENCHMARK,
+    PHASE_WORM_PROBE, RunKind, RunProfile, RunStep,
 };
 use crate::scheduler::ScheduledAction;
+use db2worm_restore::files::PHASE_WRITING_FILES;
 
 /// Runs listed on the history page.
 const MAX_LISTED_RUNS: usize = 15;
 /// Shorter steps without data are not worth a row.
 const MIN_SHOWN_STEP_MS: u64 = 100;
 
-const BACKUP_PHASES: &[&str] = &["sql_backup", "sql_verify"];
+const BACKUP_PHASES: &[&str] = &["sql_backup", "sql_verify", PHASE_PACKING_FILES];
 const PACK_PHASES: &[&str] = &[
     "hashing_source",
     "compressing",
@@ -34,6 +36,7 @@ const RESTORE_PHASES: &[&str] = &[
     PHASE_RESTORE_LOG,
     PHASE_RESTORE_FINISH,
     PHASE_PROMOTING,
+    PHASE_WRITING_FILES,
 ];
 const CHECK_PHASES: &[&str] = &[PHASE_CHECKDB, PHASE_PG_CHECK];
 
@@ -186,6 +189,9 @@ fn phase_label(phase: &str, encrypted: bool, locale: Locale) -> String {
         ),
         (PHASE_RESTORE_LOG, _) => ("Protokollsicherungen einspielen", "Restore the log backups"),
         (PHASE_RESTORE_FINISH, _) => ("Einspielen abschließen", "Complete the restore"),
+        (PHASE_SCANNING_FILES, _) => ("Dateien suchen", "Find files"),
+        (PHASE_PACKING_FILES, _) => ("Dateien lesen", "Read the files"),
+        (PHASE_WRITING_FILES, _) => ("Dateien schreiben", "Write the files"),
         (PHASE_PROMOTING, _) => (
             "Datenbank in Betrieb nehmen",
             "Bring the database into service",
@@ -233,6 +239,7 @@ fn kind_label(profile: &RunProfile, locale: Locale) -> String {
             ScheduledAction::Log => ("LOG", "LOG"),
             _ => ("FULL", "FULL"),
         },
+        RunKind::FileBackup => ("Dateien", "Files"),
         RunKind::RestoreTest => ("Restore-Test", "Restore test"),
         RunKind::Restore => ("Wiederherstellung", "Restore"),
         RunKind::Standby => ("Hotspare", "Hotspare"),

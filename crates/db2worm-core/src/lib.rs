@@ -1,5 +1,7 @@
 pub mod disk;
 pub mod error;
+pub mod file_index;
+pub mod file_job;
 pub mod hash;
 pub mod i18n;
 pub mod manifest;
@@ -53,10 +55,10 @@ pub use hash::{
 };
 pub use i18n::{Locale, MessageKey, translate};
 pub use manifest::{
-    BackupManifest, INTERNAL_STORAGE_DIRS, MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION,
-    MANIFEST_SCHEMA_VERSION_V2, MsSqlLogicalFile, MsSqlLsnMetadata, PART_FILE_SUFFIX,
-    PgGlobalsStatus, PgPitrMetadata, RecoverySidecarMetadata, is_internal_storage_dir,
-    sanitize_identifier, validate_single_filename,
+    BackupManifest, FILE_BACKUP_DIR, INTERNAL_STORAGE_DIRS, MANIFEST_FILE_SUFFIX,
+    MANIFEST_SCHEMA_VERSION, MANIFEST_SCHEMA_VERSION_V2, MsSqlLogicalFile, MsSqlLsnMetadata,
+    PART_FILE_SUFFIX, PgGlobalsStatus, PgPitrMetadata, RecoverySidecarMetadata,
+    is_internal_storage_dir, sanitize_identifier, validate_single_filename,
 };
 pub use observability::{ActionableError, AuditEvent, AuditOutcome, OperationId};
 pub use sftp::{
@@ -354,7 +356,7 @@ pub fn normalize_db_instance_key(
 pub fn db_names_match(engine: DatabaseEngine, a: &str, b: &str) -> bool {
     match engine {
         DatabaseEngine::MsSql => a.eq_ignore_ascii_case(b),
-        DatabaseEngine::PostgreSql => a == b,
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => a == b,
     }
 }
 
@@ -365,6 +367,7 @@ pub fn is_system_database(engine: DatabaseEngine, name: &str) -> bool {
     let names: &[&str] = match engine {
         DatabaseEngine::MsSql => &["master", "model", "msdb", "tempdb"],
         DatabaseEngine::PostgreSql => &["postgres", "template0", "template1"],
+        DatabaseEngine::Files => &[],
     };
     names
         .iter()
@@ -377,7 +380,7 @@ pub fn is_system_database(engine: DatabaseEngine, name: &str) -> bool {
 pub fn db_name_key(engine: DatabaseEngine, raw: &str) -> String {
     match engine {
         DatabaseEngine::MsSql => raw.trim().to_ascii_lowercase(),
-        DatabaseEngine::PostgreSql => raw.trim().to_string(),
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => raw.trim().to_string(),
     }
 }
 
@@ -393,6 +396,7 @@ pub fn source_id_key(engine: DatabaseEngine, raw: &str) -> String {
             Some((prefix, db_part)) => format!("{}:{db_part}", prefix.to_ascii_lowercase()),
             None => trimmed.to_string(),
         },
+        DatabaseEngine::Files => trimmed.to_string(),
     }
 }
 
@@ -480,7 +484,7 @@ pub fn evaluate_hotspare_source_collision(
         let full_prefix_lower = full_prefix.to_ascii_lowercase();
         if let Some(colliding_src) = active_source_dbs.iter().find(|src| match engine {
             DatabaseEngine::MsSql => src.to_ascii_lowercase().starts_with(&full_prefix_lower),
-            DatabaseEngine::PostgreSql => src.starts_with(&full_prefix),
+            DatabaseEngine::PostgreSql | DatabaseEngine::Files => src.starts_with(&full_prefix),
         }) {
             return Some(format!(
                 "Safety guard: Wildcard '*' Hotspare prefix '{prefix}_' can collide with active backup source '{colliding_src}' on the same database instance. Choose a prefix that does not match any backed-up database name."
@@ -2007,6 +2011,31 @@ mod tests {
                 codec: LzLabCodec::Zstd,
             })
         );
+
+        let file_backup = BackupManifest {
+            engine: DatabaseEngine::Files,
+            backup_kind: BackupKind::Diff,
+            mssql_lsn: None,
+            pg_pitr: None,
+            ..v2_7z.clone()
+        };
+        assert!(file_backup.validate().is_ok());
+        let log_of_files = BackupManifest {
+            backup_kind: BackupKind::Log,
+            ..file_backup.clone()
+        };
+        assert!(log_of_files.validate().is_err());
+        let mssql_with_lsn = BackupManifest {
+            engine: DatabaseEngine::MsSql,
+            mssql_lsn: valid_manifest().mssql_lsn,
+            ..file_backup
+        };
+        let files_with_lsn = BackupManifest {
+            engine: DatabaseEngine::Files,
+            ..mssql_with_lsn.clone()
+        };
+        assert!(mssql_with_lsn.validate().is_ok());
+        assert!(files_with_lsn.validate().is_err());
 
         let mut ok_hybrid = v2_lzl.clone();
         ok_hybrid.compression_level = LZLAB_DEFAULT_ZSTD_LEVEL;

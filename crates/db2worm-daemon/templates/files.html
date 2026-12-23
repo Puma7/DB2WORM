@@ -1,0 +1,191 @@
+{% extends "base.html" %}
+{% block content %}
+<div class="card" id="section-files" data-running="{{ running_op }}">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Dateien und Ordner{% else %}Files and Folders{% endif %} {% include "beta_badge.html" %}</h2>
+      <div class="card-subtitle">{% if is_de %}Sichert zum Beispiel Bilder, Belege oder Einstellungen in denselben Speicher wie deine Datenbanken. Nach einer Vollsicherung kommen nur noch neue und geänderte Dateien dazu.{% else %}Backs up pictures, receipts or settings, for example, to the same storage as your databases. After a full backup only new and changed files are added.{% endif %}</div>
+    </div>
+    {% if form.is_none() && !is_hotspare %}<a class="btn btn-sm" href="/files?new=1&lang={{ lang }}&theme={{ theme }}#file-job-form">{% if is_de %}Neuer Job{% else %}New job{% endif %}</a>{% endif %}
+  </div>
+
+  {% if !status_message.is_empty() %}
+  <div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}" role="status"><strong>{{ status_message }}</strong></div>
+  {% endif %}
+  {% if is_hotspare %}
+  <div class="alert alert-info">{% if is_de %}Dieser Server ist ein Ersatzserver und macht keine Sicherungen. Zurückholen geht trotzdem.{% else %}This is a standby server, so it makes no backups. You can still restore files.{% endif %}</div>
+  {% endif %}
+  {% if !running_op.is_empty() %}
+  <div class="alert alert-info" role="status" aria-live="polite"><span id="files-step">{% if is_de %}DB2WORM arbeitet …{% else %}DB2WORM is working …{% endif %}</span> <a href="/backup-jobs?lang={{ lang }}&theme={{ theme }}#live-activity">{% if is_de %}Fortschritt ansehen oder abbrechen{% else %}Show progress or cancel{% endif %}</a></div>
+  {% endif %}
+
+  {% if !jobs.is_empty() %}
+  <div class="table-wrap">
+    <table>
+      <thead><tr>
+        <th>{% if is_de %}Job{% else %}Job{% endif %}</th>
+        <th>{% if is_de %}Zustand{% else %}State{% endif %}</th>
+        <th>{% if is_de %}Letzte Sicherung{% else %}Last backup{% endif %}</th>
+        <th>{% if is_de %}Nächste{% else %}Next{% endif %}</th>
+        <th>{% if is_de %}Im Speicher{% else %}On the storage{% endif %}</th>
+        <th></th>
+      </tr></thead>
+      <tbody>
+        {% for j in jobs %}
+        <tr>
+          <td class="cell-wrap"><strong>{{ j.name }}</strong><div class="small muted">{% for f in j.folders %}<div>{{ f }}</div>{% endfor %}</div></td>
+          <td><span class="badge {{ j.state_class }}">{{ j.state_label }}</span>{% if j.has_failed %}<div class="small"><a href="/history?outcome=failure&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Ursache ansehen{% else %}Show the cause{% endif %}</a></div>{% endif %}</td>
+          <td class="cell-nowrap">{{ j.last_backup }}</td>
+          <td class="cell-nowrap">{{ j.next_run }}<div class="small muted">{{ j.schedule }}</div></td>
+          <td class="cell-nowrap">{{ j.stored }}</td>
+          <td>
+            <div class="btn-row" style="margin:0; flex-wrap:nowrap;">
+              {% if !is_hotspare %}
+              <form method="post" action="/files/run" style="margin:0;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-sm"{% if j.is_running %} disabled{% endif %}>{% if is_de %}Jetzt sichern{% else %}Back up now{% endif %}</button>
+              </form>
+              {% endif %}
+              <a class="btn btn-secondary btn-sm" href="/files?edit={{ j.id }}&lang={{ lang }}&theme={{ theme }}#file-job-form">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
+              <form method="post" action="/files/delete" style="margin:0;" class="js-confirm-delete" data-question="{% if is_de %}Diesen Job löschen? Die Sicherungen im Speicher bleiben erhalten.{% else %}Delete this job? Its backups stay on the storage.{% endif %}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+                <input type="hidden" name="id" value="{{ j.id }}" />
+                <button type="submit" class="btn btn-secondary btn-sm">{% if is_de %}Löschen{% else %}Delete{% endif %}</button>
+              </form>
+            </div>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+
+<div class="card" id="file-restore">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Dateien zurückholen{% else %}Restore files{% endif %}</h2>
+      <div class="card-subtitle">{% if is_de %}Die Dateien kommen in einen neuen Ordner. Vorhandene Dateien werden nie verändert.{% else %}The files go into a new folder. Existing files are never changed.{% endif %}</div>
+    </div>
+  </div>
+  {% if backups.is_empty() %}
+  <p class="small muted">{% if is_de %}Dieser Server kennt noch keine Sicherung von Dateien. Ist er neu aufgesetzt? Dann lies die Liste aus dem Speicher.{% else %}This server knows no file backup yet. Is it a new installation? Then read the list from the storage.{% endif %}</p>
+  {% else %}
+  <form method="post" action="/files/restore" class="form-stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <div class="field">
+      <label class="field-label" for="file_backup_id">{% if is_de %}Stand vom{% else %}Backup from{% endif %}</label>
+      <select id="file_backup_id" name="backup_id" required>
+        {% for b in backups %}<option value="{{ b.id }}">{{ b.label }}</option>{% endfor %}
+      </select>
+      <div class="field-hint">{% if is_de %}Jeder Stand enthält alle Dateien von damals, auch die unveränderten.{% else %}Every backup restores all files as they were then, including the unchanged ones.{% endif %}</div>
+    </div>
+    <div class="field-grid-2">
+      <div class="field">
+        <label class="field-label" for="file_only">{% if is_de %}Nur diese Datei oder dieser Ordner (optional){% else %}Only this file or folder (optional){% endif %}</label>
+        <input id="file_only" type="text" name="only" placeholder="{% if is_windows %}D:\{% if is_de %}Bilder{% else %}Images{% endif %}\2026{% else %}/srv/{% if is_de %}bilder{% else %}images{% endif %}/2026{% endif %}" />
+        <div class="field-hint">{% if is_de %}Der Pfad, wie er auf dem gesicherten Server war. Leer holt alles zurück.{% else %}The path as it was on the server. Empty restores everything.{% endif %}</div>
+      </div>
+      <div class="field">
+        <label class="field-label" for="file_target">{% if is_de %}Zielordner (optional){% else %}Target folder (optional){% endif %}</label>
+        <input id="file_target" type="text" name="target_dir" placeholder="{{ default_target }}" />
+        <div class="field-hint">{% if is_de %}Leer legt einen neuen Ordner unter {{ default_target }} an.{% else %}Empty creates a new folder in {{ default_target }}.{% endif %}{% if !is_windows %} {% if is_de %}In andere Ordner darf der Dienst unter Linux meist nicht schreiben.{% else %}On Linux the service usually may not write elsewhere.{% endif %}{% endif %}</div>
+      </div>
+    </div>
+    <div class="btn-row"><button type="submit" class="btn">{% if is_de %}Zurückholen{% else %}Restore{% endif %}</button></div>
+  </form>
+  {% endif %}
+  <form method="post" action="/files/read-storage" style="margin-top:12px;">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <button type="submit" class="btn btn-secondary btn-sm">{% if is_de %}Liste aus dem Speicher lesen{% else %}Read the list from the storage{% endif %}</button>
+  </form>
+</div>
+
+{% if let Some(f) = form %}
+<div class="card" id="file-job-form">
+  <div class="card-header">
+    <h2>{% if f.id.is_empty() %}{% if is_de %}Neuer Job{% else %}New job{% endif %}{% else %}{% if is_de %}Bearbeiten: {{ f.name }}{% else %}Edit: {{ f.name }}{% endif %}{% endif %}</h2>
+    {% if !jobs.is_empty() %}<a class="btn btn-secondary btn-sm" href="/files?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Schließen{% else %}Close{% endif %}</a>{% endif %}
+  </div>
+  <form method="post" action="/files/save" class="form-stack">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="hidden" name="id" value="{{ f.id }}" />
+    <div class="field">
+      <label class="field-label" for="file_job_name">Name</label>
+      <input id="file_job_name" type="text" name="name" value="{{ f.name }}" required maxlength="80" placeholder="{% if is_de %}Bilder und Belege{% else %}Images and receipts{% endif %}" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="file_job_folders">{% if is_de %}Ordner auf diesem Server, einer pro Zeile{% else %}Folders on this server, one per line{% endif %}</label>
+      <textarea id="file_job_folders" name="folders" rows="4" required placeholder="{% if is_windows %}D:\{% if is_de %}Bilder{% else %}Images{% endif %}&#10;C:\{% if is_de %}Belege{% else %}Receipts{% endif %}{% else %}/srv/{% if is_de %}bilder{% else %}images{% endif %}&#10;/etc/nginx{% endif %}">{{ f.folders }}</textarea>
+      <div class="field-hint">{% if is_de %}Unterordner sind immer dabei. Datenbankdateien gehören nicht hierher, dafür gibt es die Backup-Jobs.{% else %}Subfolders are always included. Do not add database files here, use the backup jobs for them.{% endif %}</div>
+    </div>
+    <div class="field-grid-2">
+      <div class="field">
+        <label class="field-label" for="file_job_time">{% if is_de %}Uhrzeit{% else %}Time{% endif %} ({{ time_zone }})</label>
+        <input id="file_job_time" type="time" name="start_time" value="{{ f.start_time }}" required />
+      </div>
+      <div class="field">
+        <span class="field-label">{% if is_de %}Wochentage{% else %}Weekdays{% endif %}</span>
+        <div class="weekday-bar">
+          {% for d in f.weekdays %}<label class="wd-chip"><input type="checkbox" name="weekdays" value="{{ d.number }}"{% if d.is_on %} checked{% endif %} /> {{ d.label }}</label>{% endfor %}
+        </div>
+      </div>
+    </div>
+    <details class="advanced">
+      <summary>{% if is_de %}Weitere Optionen: Ausnahmen, Vollsicherung, Verschlüsselung{% else %}More options: exclusions, full backup, encryption{% endif %}</summary>
+      <div class="form-stack">
+      <div class="field">
+        <label class="field-label" for="file_job_exclude">{% if is_de %}Nicht sichern, ein Eintrag pro Zeile{% else %}Do not back up, one entry per line{% endif %}</label>
+        <textarea id="file_job_exclude" name="exclude" rows="3" placeholder="*.tmp&#10;Thumbs.db">{{ f.exclude }}</textarea>
+        <div class="field-hint">{% if is_de %}Ein Name wie *.tmp gilt überall, ein ganzer Pfad nur für diesen Ordner. * steht für beliebigen Text, ? für ein Zeichen.{% else %}A name like *.tmp applies everywhere, a full path only to that folder. * stands for any text, ? for one character.{% endif %}</div>
+      </div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label" for="file_job_full">{% if is_de %}Neue Vollsicherung alle … Tage{% else %}New full backup every … days{% endif %}</label>
+          <input id="file_job_full" type="number" name="full_every_days" min="1" max="{{ max_full_every_days }}" value="{{ f.full_every_days }}" required />
+        </div>
+        <div class="field">
+          <label class="field-label" for="file_job_format">{% if is_de %}Format{% else %}Format{% endif %}</label>
+          <select id="file_job_format" name="format">
+            <option value="seven_zip"{% if !f.is_lzlab %} selected{% endif %}>7-Zip</option>
+            <option value="lz_lab"{% if f.is_lzlab %} selected{% endif %}>LZLab</option>
+          </select>
+        </div>
+      </div>
+      <label class="check-row"><input type="checkbox" name="encrypt" value="true"{% if f.encrypt %} checked{% endif %} /> <span>{% if is_de %}Verschlüsseln, mit demselben Archiv-Passwort wie die Datenbanken{% else %}Encrypt, with the same archive password as the databases{% endif %}</span></label>
+      <label class="check-row"><input type="checkbox" name="enabled" value="true"{% if f.enabled %} checked{% endif %} /> <span>{% if is_de %}Nach Zeitplan sichern{% else %}Back up on schedule{% endif %}</span></label>
+      </div>
+    </details>
+    <div class="btn-row"><button type="submit" class="btn">{% if is_de %}Speichern{% else %}Save{% endif %}</button></div>
+  </form>
+</div>
+{% endif %}
+
+<script>
+  (function () {
+    document.querySelectorAll('.js-confirm-delete').forEach(function (form) {
+      form.addEventListener('submit', function (ev) {
+        if (!window.confirm(form.dataset.question)) ev.preventDefault();
+      });
+    });
+    const op = document.getElementById('section-files').dataset.running;
+    if (!op) return;
+    async function look() {
+      try {
+        const resp = await fetch('/jobs/' + encodeURIComponent(op), { headers: { Accept: 'application/json' } });
+        const job = await window.db2wormParseJsonResponse(resp);
+        if (['queued', 'running', 'cancelling'].indexOf(job.state) < 0) {
+          // Keep what is being typed.
+          if (!document.getElementById('file-job-form')) window.location.replace('/files' + window.location.search.replace(/([?&])flash_id=[^&]*/, '$1'));
+          return;
+        }
+        if (job.phase) document.getElementById('files-step').textContent = (job.job_name ? job.job_name + ': ' : '') + window.db2wormFormatPhase(job.phase);
+      } catch (_) {}
+      setTimeout(look, 2000);
+    }
+    document.addEventListener('DOMContentLoaded', look);
+  })();
+</script>
+{% endblock %}

@@ -1920,7 +1920,7 @@ async fn check_database_target_with_opts(
                 ),
             }
         }
-        DatabaseEngine::PostgreSql => {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             let port = db.port.unwrap_or(DEFAULT_POSTGRES_PORT);
             let password = match db
                 .password_env
@@ -2116,7 +2116,7 @@ async fn check_connection_target(
                 },
             }
         }
-        DatabaseEngine::PostgreSql => {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
             let password = match conn
                 .password_env
@@ -2182,7 +2182,7 @@ async fn check_all_non_system_job_target(
 ) -> DoctorCheck {
     let check_name = format!("job_db:{}:*", job.id);
     match conn.engine {
-        DatabaseEngine::PostgreSql => {
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             let password = match conn
                 .password_env
                 .as_deref()

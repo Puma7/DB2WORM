@@ -174,19 +174,7 @@ pub enum DatabaseSelectionMode {
     Selected,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ArchiveFormat {
-    /// Official external 7-Zip `.7z` (LZMA2 + AES-256 + `-mhe=on` header encryption; LGPL/BSD-3-Clause CLI).
-    #[default]
-    SevenZip,
-    /// Standard `.zip` archive via 7-Zip (`-tzip`, AES-256 when encrypted).
-    Zip,
-    /// Store native database backup uncompressed without wrapping in an archive.
-    None,
-    /// LZLab container + paired parity (`.lzl` + `.lzr`, AES-256-GCM or XChaCha20-Poly1305 when encrypted; Zstd / Zstd Fast 1 / LZ4).
-    LzLab,
-}
+pub use db2worm_core::file_job::{ArchiveFormat, slugify_id};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -646,28 +634,6 @@ impl Default for RestoreMirrorTaskConfig {
             checkdb_hour_utc: None,
             pause_on_corruption: false,
         }
-    }
-}
-
-/// Converts a free-form display name into a clean lowercase URL/config identifier.
-#[must_use]
-pub fn slugify_id(raw: &str) -> String {
-    let mut out = String::new();
-    let mut prev_dash = false;
-    for ch in raw.trim().chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !out.is_empty() {
-            out.push('-');
-            prev_dash = true;
-        }
-    }
-    let trimmed = out.trim_end_matches('-').to_string();
-    if trimmed.is_empty() {
-        "item".to_string()
-    } else {
-        trimmed
     }
 }
 
@@ -1144,6 +1110,12 @@ pub fn validate_multi_server_config_with_legacy(
         if conn.id.trim().is_empty() || conn.name.trim().is_empty() || conn.host.trim().is_empty() {
             return Err("DBMS connection id, name, and host must not be empty".to_string());
         }
+        if conn.engine == DatabaseEngine::Files {
+            return Err(format!(
+                "connection '{}': files are backed up by [[file_jobs]], not by a connection",
+                conn.name
+            ));
+        }
         let cid = conn.id.trim().to_ascii_lowercase();
         if conn_info.insert(cid, (conn.enabled, conn.engine)).is_some() {
             return Err(format!("duplicate DBMS connection id '{}'", conn.id));
@@ -1582,7 +1554,7 @@ fn build_endpoint_source_id_key(
 ) -> String {
     let eng = match engine {
         DatabaseEngine::MsSql => "mssql",
-        DatabaseEngine::PostgreSql => "postgres",
+        DatabaseEngine::PostgreSql | DatabaseEngine::Files => "postgres",
     };
     let port_str = port
         .map(|p| p.to_string())

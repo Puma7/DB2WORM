@@ -7,10 +7,12 @@ use db2worm_archiver::{
     ArchiveProgressHooks, LzLabArchiver, LzLabConfig, SevenZipArchiver, SevenZipConfig,
     find_pinned_lzlab_binary,
 };
+use db2worm_core::file_index::restorable_file_backups;
 use db2worm_core::{
-    ActionableError, ArchiveCodec, DatabaseEngine, Locale, MessageKey, OperationId, SecretString,
-    translate,
+    ActionableError, ArchiveCodec, BackupManifest, DatabaseEngine, FILE_BACKUP_DIR, Locale,
+    MessageKey, OperationId, SecretString, translate,
 };
+use db2worm_restore::files::{FileRestoreRequest, restore_files};
 use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy, RestoreError,
     RestoreStageHooks, build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
@@ -30,7 +32,8 @@ use db2worm_restore::{
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
-    SftpConfig, SftpStorageBackend, Smb3Config, Smb3StorageBackend, StorageBackend,
+    SftpConfig, SftpStorageBackend, Smb3Config, Smb3StorageBackend, StorageBackend, StorageError,
+    join_rel,
 };
 use tracing::{error, info, warn};
 
@@ -139,6 +142,34 @@ enum Commands {
         #[arg(long)]
         lzlab_decode_threads: Option<u8>,
     },
+    /// Lists and restores backups of files and folders (Beta). Without `--job` it only lists them.
+    Files {
+        /// Job id as shown in the list, e.g. `images-and-receipts`.
+        #[arg(long)]
+        job: Option<String>,
+        /// New or empty folder for the files. Existing files are never changed.
+        #[arg(long, requires = "job")]
+        output_dir: Option<PathBuf>,
+        /// One backup from the list instead of the newest one.
+        #[arg(long, conflicts_with = "until")]
+        backup_id: Option<String>,
+        /// Newest backup up to this time, e.g. `2026-12-23T18:00:00+01:00`.
+        #[arg(long)]
+        until: Option<String>,
+        /// Only this file or folder, with its path on the original server.
+        #[arg(long)]
+        only: Option<String>,
+        /// File containing the archive password (or set env `DB2WORM_7Z_PASSWORD`).
+        /// Repeat it with earlier passwords when the archive password was changed since the FULL backup.
+        #[arg(long)]
+        archive_password_file: Vec<PathBuf>,
+        /// Optional path to `lzlab` for repairs and for unpacking `.lzl`.
+        #[arg(long)]
+        lzlab_bin: Option<PathBuf>,
+        /// Optional expected 64-char hex SHA-256 digest of the `lzlab` program.
+        #[arg(long)]
+        lzlab_sha256: Option<String>,
+    },
     /// Offline standalone parity repair of a damaged `.7z`/`.zip`/`.lzl` copy using its `.lzf`/`.lzr` sidecar.
     Repair {
         /// Path to the damaged archive copy (`.7z`, `.zip`, `.lzl`, or raw backup).
@@ -222,6 +253,19 @@ fn load_secret(
         return Ok(Some(SecretString::new(raw)));
     }
     Ok(None)
+}
+
+/// The current archive password and the earlier ones.
+fn load_archive_passwords(
+    files: &[PathBuf],
+) -> Result<(Option<SecretString>, Vec<SecretString>), Box<dyn std::error::Error>> {
+    let current = load_secret(files.first(), "DB2WORM_7Z_PASSWORD")?;
+    let previous = files
+        .iter()
+        .skip(1)
+        .filter_map(|path| load_secret(Some(path), "").transpose())
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok((current, previous))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -361,6 +405,37 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
         return Err("Specify --local-dir, --s3-endpoint, --sftp-host, or --smb-unc".into());
     };
 
+    let files_subdir = join_rel(cli.subdir.trim_matches(['/', '\\']), FILE_BACKUP_DIR);
+    if let Commands::Files {
+        job,
+        output_dir,
+        backup_id,
+        until,
+        only,
+        archive_password_file,
+        lzlab_bin,
+        lzlab_sha256,
+    } = cli.command
+    {
+        let (password, previous_passwords) = load_archive_passwords(&archive_password_file)?;
+        return run_files(
+            backend.as_ref(),
+            &files_subdir,
+            FilesArgs {
+                job,
+                output_dir,
+                backup_id,
+                until,
+                only,
+                password,
+                previous_passwords,
+                lzlab: build_optional_lzlab_archiver(lzlab_bin, lzlab_sha256, None)?,
+            },
+            op_id,
+        )
+        .await;
+    }
+
     let report = reconstruct_all_timelines_with_diagnostics(backend.as_ref(), &cli.subdir).await?;
     for diag in &report.diagnostics {
         warn!(path = %diag.rel_path, reason = %diag.reason, "Manifest diagnostic");
@@ -398,6 +473,15 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         .map_or_else(|| "NONE (no intact base)".to_string(), |t| t.to_rfc3339()),
                     codec_suffix,
                     extra
+                );
+            }
+            if backend
+                .list_dir(&files_subdir)
+                .await
+                .is_ok_and(|jobs| !jobs.is_empty())
+            {
+                println!(
+                    "\nThere are also backups of files and folders. List them with: db2worm-restore files"
                 );
             }
             if !report.diagnostics.is_empty() {
@@ -439,7 +523,9 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     }
                     let db_matches = match t.engine {
                         DatabaseEngine::MsSql => t.database_name.eq_ignore_ascii_case(&database),
-                        DatabaseEngine::PostgreSql => t.database_name == database,
+                        DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
+                            t.database_name == database
+                        }
                     };
                     if !db_matches {
                         return false;
@@ -457,7 +543,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                                 .as_deref()
                                 .map(str::trim)
                                 .is_some_and(|ts| ts.eq_ignore_ascii_case(sid)),
-                            DatabaseEngine::PostgreSql => t
+                            DatabaseEngine::PostgreSql | DatabaseEngine::Files => t
                                 .source_id
                                 .as_deref()
                                 .map(str::trim)
@@ -505,12 +591,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             }
             // SQL Server resolves a relative path in the script against its own directory.
             let output_dir = std::path::absolute(&output_dir)?;
-            let pw = load_secret(archive_password_file.first(), "DB2WORM_7Z_PASSWORD")?;
-            let previous_passwords = archive_password_file
-                .iter()
-                .skip(1)
-                .filter_map(|path| load_secret(Some(path), "").transpose())
-                .collect::<Result<Vec<_>, _>>()?;
+            let (pw, previous_passwords) = load_archive_passwords(&archive_password_file)?;
             let dest_db = target_db.unwrap_or_else(|| format!("{}_RestoreTest", tl.database_name));
             let is_system_dest = matches!(
                 dest_db.to_ascii_lowercase().as_str(),
@@ -833,10 +914,147 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             }
             Ok(())
         }
-        Commands::Repair { .. } | Commands::Assess { .. } => {
+        Commands::Repair { .. } | Commands::Assess { .. } | Commands::Files { .. } => {
             unreachable!("handled before storage backend connection")
         }
     }
+}
+
+struct FilesArgs {
+    job: Option<String>,
+    output_dir: Option<PathBuf>,
+    backup_id: Option<String>,
+    until: Option<String>,
+    only: Option<String>,
+    password: Option<SecretString>,
+    previous_passwords: Vec<SecretString>,
+    lzlab: Option<LzLabArchiver>,
+}
+
+/// Lists the file backups, or restores one of them.
+async fn run_files(
+    backend: &dyn StorageBackend,
+    subdir: &str,
+    args: FilesArgs,
+    op_id: OperationId,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let report = match reconstruct_all_timelines_with_diagnostics(backend, subdir).await {
+        Err(RestoreError::Storage(StorageError::NotFound(_))) => None,
+        report => Some(report?).filter(|r| !r.timelines.is_empty() || !r.diagnostics.is_empty()),
+    }
+    .ok_or_else(|| {
+        format!("There are no backups of files in '{subdir}'. Next step: check --subdir and the storage path")
+    })?;
+    for diag in &report.diagnostics {
+        warn!(path = %diag.rel_path, reason = %diag.reason, "Manifest diagnostic");
+    }
+    let Some(job) = args.job else {
+        for timeline in &report.timelines {
+            println!(
+                "- {} [{}]",
+                timeline.database_name,
+                timeline.source_id.as_deref().unwrap_or("unknown server")
+            );
+            for backup in restorable_file_backups(&timeline.manifests) {
+                println!(
+                    "    {} | {} | {}",
+                    backup.created_at_utc.to_rfc3339(),
+                    backup.backup_kind.as_str(),
+                    backup.backup_id
+                );
+            }
+        }
+        println!("Restore with: files --job <name> --output-dir <new folder>");
+        return Ok(());
+    };
+    let output_dir = args
+        .output_dir
+        .ok_or("--output-dir is missing. Next step: name a new or empty folder for the files")?;
+    let until = args
+        .until
+        .map(|raw| DateTime::parse_from_rfc3339(&raw).map(|t| t.with_timezone(&Utc)))
+        .transpose()?;
+    if until.is_none()
+        && args.backup_id.is_none()
+        && let Some(unread) = report.diagnostics.iter().find(|d| d.is_storage_error)
+    {
+        return Err(format!(
+            "The storage could not be read completely ('{}': {}), so a newer backup may exist. Next step: run the command again, or choose a backup with --backup-id",
+            unread.rel_path, unread.reason
+        )
+        .into());
+    }
+    let is_wanted = |backup: &BackupManifest| match args.backup_id.as_deref() {
+        Some(id) => backup.backup_id.to_string().eq_ignore_ascii_case(id.trim()),
+        None => until.is_none_or(|t| backup.created_at_utc <= t),
+    };
+    let mut choices = report
+        .timelines
+        .iter()
+        .filter(|t| t.database_name == job)
+        .filter_map(|t| {
+            let backup = restorable_file_backups(&t.manifests)
+                .into_iter()
+                .find(|m| is_wanted(m))?;
+            Some((t, backup.backup_id))
+        });
+    let (timeline, backup_id) = choices.next().ok_or_else(|| {
+        format!("No matching backup of '{job}'. Next step: run `files` without --job to list all backups")
+    })?;
+    if choices.next().is_some() {
+        return Err(format!(
+            "Several servers have a job '{job}'. Next step: run `files` without --job and choose one backup with --backup-id"
+        )
+        .into());
+    }
+    let on_warn = |msg: &str| {
+        warn!(operation_id = %op_id, "{msg}");
+        eprintln!("WARNING: {msg}");
+    };
+    let hooks = RestoreStageHooks {
+        lzlab: args.lzlab.as_ref(),
+        on_warning: Some(&on_warn),
+        previous_passwords: &args.previous_passwords,
+        ..Default::default()
+    };
+    let output_dir = std::path::absolute(&output_dir)?;
+    // Beside the target, because it needs as much space.
+    let mut work_name = output_dir.file_name().unwrap_or_default().to_os_string();
+    work_name.push(format!(".db2worm-{op_id}"));
+    let work_dir = output_dir.with_file_name(work_name);
+    let request = FileRestoreRequest {
+        backup_id: Some(backup_id),
+        target_dir: &output_dir,
+        work_dir: &work_dir,
+        only: args.only.as_deref(),
+    };
+    let result = restore_files(
+        backend,
+        subdir,
+        timeline,
+        request,
+        args.password.as_ref(),
+        &hooks,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(&work_dir);
+    let restored = result?;
+    println!(
+        "Restored {} file(s) into {}",
+        restored.files,
+        output_dir.display()
+    );
+    if restored.failed.is_empty() {
+        return Ok(());
+    }
+    for (path, reason) in &restored.failed {
+        eprintln!("NOT RESTORED: {path}: {reason}");
+    }
+    Err(format!(
+        "{} file(s) could not be written, see the list above. Next step: restore again into another folder or drive",
+        restored.failed.len()
+    )
+    .into())
 }
 
 fn print_covered_until(until: DateTime<Utc>) {
@@ -1160,6 +1378,182 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[tokio::test]
+    async fn files_are_listed_and_restored_without_the_old_server() {
+        use db2worm_core::file_index::{
+            EntryKind, FileIndex, INDEX_ENTRY, INDEX_VERSION, IndexEntry,
+        };
+        use db2worm_core::sha256_file;
+
+        let dir = tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path().join("nas")).unwrap();
+        let store =
+            |server: &str, kind: BackupKind, age_days, base, files: &[(&str, &str, bool)]| {
+                let created = Utc::now() - Duration::days(age_days);
+                let id = BackupId::new();
+                let folder = dir
+                    .path()
+                    .join("nas/DB2WORM/_files/images")
+                    .join(kind.as_str());
+                std::fs::create_dir_all(&folder).unwrap();
+                let name = format!("{id}.tar");
+                let index = FileIndex {
+                    version: INDEX_VERSION,
+                    job_name: "Images".to_string(),
+                    created_at_utc: created,
+                    base_backup_id: base,
+                    folders: vec!["/srv/images".to_string()],
+                    entries: files
+                        .iter()
+                        .map(|(path, content, is_in_base)| IndexEntry {
+                            path: (*path).to_string(),
+                            kind: EntryKind::File,
+                            size: content.len() as u64,
+                            mtime_ns: 1,
+                            mode: None,
+                            is_in_base: *is_in_base,
+                        })
+                        .collect(),
+                };
+                let index = serde_json::to_string(&index).unwrap();
+                let archive = folder.join(&name);
+                let mut tar = tar::Builder::new(std::fs::File::create(&archive).unwrap());
+                let inside = files
+                    .iter()
+                    .filter(|(_, _, is_in_base)| !is_in_base)
+                    .map(|(path, content, _)| (*path, *content))
+                    .chain([(INDEX_ENTRY, index.as_str())]);
+                for (path, content) in inside {
+                    let mut header = tar::Header::new_gnu();
+                    header.set_size(content.len() as u64);
+                    header.set_mode(0o644);
+                    tar.append_data(&mut header, path, content.as_bytes())
+                        .unwrap();
+                }
+                tar.finish().unwrap();
+                drop(tar);
+                let (sha, size) = sha256_file(&archive).unwrap();
+                let manifest = BackupManifest {
+                    schema_version: db2worm_core::MANIFEST_SCHEMA_VERSION_V2,
+                    backup_id: id,
+                    engine: DatabaseEngine::Files,
+                    database_name: "images".to_string(),
+                    backup_kind: kind,
+                    is_copy_only: false,
+                    created_at_utc: created,
+                    created_at_epoch: created.timestamp(),
+                    archive_file_name: name.clone(),
+                    archive_size_bytes: size,
+                    archive_sha256: sha.clone(),
+                    original_file_name: name,
+                    original_size_bytes: size,
+                    encrypted: false,
+                    header_encrypted: false,
+                    compression_level: 0,
+                    server_free_bytes: GIB,
+                    worm_level_at_upload: WormProtectionLevel::Standard,
+                    mssql_lsn: None,
+                    tool_version: "test".to_string(),
+                    source_id: Some(format!("files:{server}:images")),
+                    pg_globals_status: None,
+                    archive_codec: Some(ArchiveCodec::None),
+                    original_sha256: Some(sha),
+                    recovery_sidecar: None,
+                    lzlab_variant: None,
+                    worm_lock_until_utc: None,
+                    pg_pitr: None,
+                };
+                let path = folder.join(manifest.manifest_file_name());
+                std::fs::write(path, manifest.to_pretty_json().unwrap()).unwrap();
+                id
+            };
+        let run = async |args: FilesArgs| {
+            run_files(&backend, "DB2WORM/_files", args, OperationId::new())
+                .await
+                .map_err(|err| err.to_string())
+        };
+        let args = |out: &str| FilesArgs {
+            job: Some("images".to_string()),
+            output_dir: Some(dir.path().join(out)),
+            backup_id: None,
+            until: None,
+            only: None,
+            password: None,
+            previous_passwords: Vec::new(),
+            lzlab: None,
+        };
+        assert!(run(args("none")).await.unwrap_err().contains("--subdir"));
+
+        let full = store(
+            "srv1",
+            BackupKind::Full,
+            3,
+            None,
+            &[("srv/images/a", "old", false), ("srv/images/b", "b", false)],
+        );
+        store(
+            "srv1",
+            BackupKind::Diff,
+            1,
+            Some(full),
+            &[
+                ("srv/images/a", "newer", false),
+                ("srv/images/b", "b", true),
+            ],
+        );
+        let list = FilesArgs {
+            job: None,
+            output_dir: None,
+            ..args("")
+        };
+        run(list).await.unwrap();
+        run(args("newest")).await.unwrap();
+        let read = |path: &str| std::fs::read_to_string(dir.path().join(path)).unwrap();
+        assert_eq!(read("newest/srv/images/a"), "newer");
+        assert_eq!(read("newest/srv/images/b"), "b");
+        assert!(run(args("newest")).await.unwrap_err().contains("not empty"));
+
+        let earlier = FilesArgs {
+            until: Some((Utc::now() - Duration::days(2)).to_rfc3339()),
+            only: Some("/srv/images/a".to_string()),
+            ..args("earlier")
+        };
+        run(earlier).await.unwrap();
+        assert_eq!(read("earlier/srv/images/a"), "old");
+        assert!(!dir.path().join("earlier/srv/images/b").exists());
+        let unknown = FilesArgs {
+            only: Some("/srv/other".to_string()),
+            ..args("unknown")
+        };
+        assert!(
+            run(unknown)
+                .await
+                .unwrap_err()
+                .contains("not part of this backup")
+        );
+
+        store(
+            "srv2",
+            BackupKind::Full,
+            0,
+            None,
+            &[("srv/images/a", "2", false)],
+        );
+        assert!(run(args("both")).await.unwrap_err().contains("--backup-id"));
+        let chosen = FilesArgs {
+            backup_id: Some(full.to_string()),
+            ..args("chosen")
+        };
+        run(chosen).await.unwrap();
+        assert_eq!(read("chosen/srv/images/a"), "old");
+        let left = std::fs::read_dir(dir.path()).unwrap().flatten();
+        assert!(
+            !left
+                .into_iter()
+                .any(|e| e.file_name().to_string_lossy().contains("db2worm-"))
+        );
+    }
 
     #[test]
     fn restore_scripts_enforce_move_replace_local_tz_stopat_and_block_injections() {
