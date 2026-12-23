@@ -271,9 +271,11 @@ pub(super) async fn dashboard_handler(
         .unwrap_or_default();
     let last_restore_test = restore_test_label(last_test.as_ref(), locale).to_string();
 
+    let on_sftp = cfg.storage.kind() == StorageKind::Sftp;
     let databases: Vec<DbRowView> = all_summaries
         .into_iter()
-        .map(|s| {
+        .map(|mut s| {
+            s.worm_level = cfg.storage.shown_worm_level(s.worm_level);
             let worm_badge_class = match s.worm_level {
                 WormProtectionLevel::Verified | WormProtectionLevel::Configured => "badge-ok",
                 WormProtectionLevel::SnapshotProtected => "badge-warn",
@@ -304,6 +306,8 @@ pub(super) async fn dashboard_handler(
                 latest_log: fmt_opt_time(&clock, s.latest_log_utc),
                 recoverable_until: fmt_opt_time(&clock, s.recoverable_until_utc),
                 worm_label: match (s.worm_level, locale) {
+                    (WormProtectionLevel::Standard, Locale::De) if on_sftp => "Nicht geschützt",
+                    (WormProtectionLevel::Standard, Locale::En) if on_sftp => "Not protected",
                     (WormProtectionLevel::Verified, Locale::De) => "Bestätigt",
                     (WormProtectionLevel::Verified, Locale::En) => "Verified",
                     (WormProtectionLevel::Configured, Locale::De) => "Eingerichtet",
@@ -610,6 +614,7 @@ fn start_steps(cfg: &DaemonConfig, has_backup: bool, locale: Locale) -> Vec<Star
     // A fresh configuration names an example share, which does not count.
     let has_storage = storage.local_path.is_some()
         || storage.s3_bucket.is_some()
+        || storage.sftp_host.is_some()
         || (storage.smb_unc.is_some()
             && storage.smb_unc != crate::config::StorageTargetConfig::default().smb_unc);
     let step = |done: bool, de: &str, en: &str| StartStepView {

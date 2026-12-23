@@ -19,7 +19,8 @@ use serde::Serialize;
 
 use crate::benchmark::CompressionBenchmarkStore;
 use crate::config::{
-    DaemonConfig, DatabaseTargetConfig, OperatingMode, RemoteVerifyMode, SmbTransportEncryption,
+    DaemonConfig, DatabaseTargetConfig, OperatingMode, RemoteVerifyMode, SFTP_PASSWORD_KEY,
+    SFTP_PRIVATE_KEY_KEY, SmbTransportEncryption, StorageKind,
 };
 use crate::coverage::{KnownDatabases, server_key, unsaved_databases, watched_connections};
 use crate::executor::{
@@ -977,14 +978,16 @@ pub async fn run_doctor_with_options(
     }
 
     // 5a. Storage transport encryption & post-upload remote verification policy visibility
-    let is_local_storage = cfg.storage.local_path.is_some();
-    let is_s3_storage = !is_local_storage
-        && cfg
-            .storage
-            .s3_endpoint
-            .as_deref()
-            .is_some_and(|e| !e.trim().is_empty());
-    if !is_local_storage && !is_s3_storage {
+    let is_smb_storage = cfg.storage.kind() == StorageKind::Smb;
+    let is_s3_storage = cfg.storage.kind() == StorageKind::S3;
+    if cfg.storage.kind() == StorageKind::Sftp {
+        checks.push(DoctorCheck {
+            name: "deletion_protection".to_string(),
+            status: CheckStatus::Warn,
+            detail: assessment.guidance.clone(),
+        });
+    }
+    if is_smb_storage {
         checks.push(DoctorCheck {
             name: "smb3_streaming".to_string(),
             status: CheckStatus::Ok,
@@ -994,8 +997,7 @@ pub async fn run_doctor_with_options(
             ),
         });
     }
-    if !is_local_storage
-        && !is_s3_storage
+    if is_smb_storage
         && cfg.storage.smb_transport_encryption == SmbTransportEncryption::AutoInTailscale
     {
         if !effective_smb_require_encryption(cfg) {
@@ -1165,6 +1167,13 @@ pub async fn run_doctor_with_options(
                 .unwrap_or("DB2WORM_S3_SECRET_KEY");
             check_env_missing(ak_env, &mut missing_required_secrets);
             check_env_missing(sk_env, &mut missing_required_secrets);
+        } else if cfg.storage.kind() == StorageKind::Sftp {
+            if !secrets.is_configured(SFTP_PASSWORD_KEY)
+                && !secrets.is_configured(SFTP_PRIVATE_KEY_KEY)
+            {
+                missing_required_secrets
+                    .push(format!("{SFTP_PASSWORD_KEY} or {SFTP_PRIVATE_KEY_KEY}"));
+            }
         } else if cfg.storage.smb_unc.is_some() {
             check_env_missing("DB2WORM_SMB_PASSWORD", &mut missing_required_secrets);
         }

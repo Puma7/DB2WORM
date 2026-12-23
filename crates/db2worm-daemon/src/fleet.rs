@@ -17,7 +17,7 @@ use db2worm_notify::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
-use crate::config::DaemonConfig;
+use crate::config::{DaemonConfig, StorageKind};
 use crate::executor::hydrated_notify_config;
 use crate::health_verdict::is_watcher_silent;
 use crate::jobs::{RestoreMirrorTaskConfig, ServerRole};
@@ -80,12 +80,7 @@ fn folder_key(cfg: &DaemonConfig, folder: &str) -> String {
         .replace('\\', "/")
         .trim_matches('/')
         .to_string();
-    let has_s3 = cfg
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .is_some_and(|e| !e.trim().is_empty());
-    if cfg.storage.local_path.is_some() || has_s3 {
+    if cfg.storage.kind() != StorageKind::Smb {
         key
     } else {
         key.to_lowercase()
@@ -498,6 +493,9 @@ mod tests {
         cfg.storage.s3_endpoint = Some("https://s3.example".to_string());
         assert_eq!(main_servers(&cfg, &store, Utc::now()).len(), 3);
         cfg.storage.s3_endpoint = None;
+        cfg.storage.sftp_host = Some("sftp.example".to_string());
+        assert_eq!(main_servers(&cfg, &store, Utc::now()).len(), 3);
+        cfg.storage.sftp_host = None;
 
         // A server that also makes backups mirrors itself from its own folder or its own job.
         cfg.server.role = ServerRole::Combined;

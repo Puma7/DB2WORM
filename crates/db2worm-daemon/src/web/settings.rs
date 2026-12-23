@@ -432,8 +432,28 @@ pub(super) async fn save_settings_handler(
             _ => {}
         }
     }
+    form.sftp
+        .apply(&mut candidate.storage, form.storage_type.as_deref());
     if let Some(raw_sub) = form.subdir {
         candidate.storage.subdir = raw_sub.trim().to_string();
+    }
+    if let Err(problem) = sftp::check_before_save(&candidate.storage, ui_locale) {
+        let msg = say!(
+            ui_locale,
+            "Nicht gespeichert: {problem} (op={op_id})",
+            "Rejected: {problem} (op={op_id})"
+        );
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "settings.save",
+                "E_SETTINGS_VALIDATION",
+                msg.clone(),
+            ));
+        }
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
     }
     // Auto-derive Tailscale Target IP from SMB UNC / S3 Endpoint when left blank under Tailscale Strict.
     if candidate.network_profile == NetworkProfile::TailscaleStrict
@@ -1984,6 +2004,9 @@ pub(super) async fn test_storage_connection_handler(
             _ => {}
         }
     }
+    let sftp_once = req.sftp.login_once();
+    req.sftp
+        .apply(&mut test_cfg.storage, req.storage_type.as_deref());
     if test_cfg.network_profile == NetworkProfile::TailscaleStrict
         && test_cfg.tailscale_target_ip.is_none()
     {
@@ -2031,7 +2054,14 @@ pub(super) async fn test_storage_connection_handler(
         None
     };
 
+    let mut presented_host_key = None;
     let outcome: Result<(String, Vec<String>), String> = async {
+        sftp::choose_login(
+            &mut test_cfg.storage,
+            &saved_cfg.storage,
+            sftp_once.clone(),
+            ui_locale,
+        )?;
         // Prevent sending stored daemon env credentials to arbitrary unsaved hosts (#92).
         let s3_keys_once = match (s3_ak_once.as_ref(), s3_sk_once.as_ref()) {
             (Some(ak), Some(sk)) => Some((ak, sk)),
@@ -2051,8 +2081,7 @@ pub(super) async fn test_storage_connection_handler(
                 say!(ui_locale, "Das S3-Ziel ist noch nicht gespeichert. Gib Access Key und Secret Key einmalig ein oder speichere zuerst, denn gespeicherte Schlüssel gehen nie an ein ungespeichertes Ziel (#92).", "S3 endpoint/bucket differs from saved configuration; enter one-time S3 Access & Secret Keys or save settings first so stored daemon S3 keys are never sent to an unsaved host (#92)."),
             );
         }
-        if test_cfg.storage.local_path.is_none()
-            && test_cfg.storage.s3_endpoint.is_none()
+        if test_cfg.storage.kind() == StorageKind::Smb
             && test_cfg.storage.smb_unc.is_some()
             && !same_smb_target
             && smb_pw_once.is_none()
@@ -2120,7 +2149,10 @@ pub(super) async fn test_storage_connection_handler(
                 s3_keys_once,
             )
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                presented_host_key = sftp::unconfirmed_host_key(&e);
+                sftp::explain_error(&e, ui_locale)
+            })?;
             let list_res = match backend.list_dir(&clean_base).await {
                 Ok(entries) => Ok(entries.len()),
                 Err(db2worm_storage::StorageError::NotFound(_))
@@ -2144,6 +2176,8 @@ pub(super) async fn test_storage_connection_handler(
                 "{ep}/{}",
                 test_cfg.storage.s3_bucket.as_deref().unwrap_or("")
             )
+        } else if test_cfg.storage.kind() == StorageKind::Sftp {
+            test_cfg.storage.sftp_address()
         } else {
             test_cfg
                 .storage
@@ -2169,7 +2203,8 @@ pub(super) async fn test_storage_connection_handler(
     let redact_all = |raw: &str| {
         let s1 = redact_secret(raw, smb_pw.as_ref());
         let s2 = redact_secret(&s1, s3_ak_once.as_ref());
-        redact_secret(&s2, s3_sk_once.as_ref())
+        let s3 = redact_secret(&s2, s3_sk_once.as_ref());
+        sftp::redact_login(&s3, sftp_once.as_ref())
     };
     match outcome {
         Ok((summary, warnings)) => {
@@ -2188,6 +2223,7 @@ pub(super) async fn test_storage_connection_handler(
                 warnings,
                 elapsed_ms,
                 operation_id: op_id.to_string(),
+                sftp_host_key: None,
             })
             .into_response()
         }
@@ -2208,6 +2244,7 @@ pub(super) async fn test_storage_connection_handler(
                 warnings: Vec::new(),
                 elapsed_ms,
                 operation_id: op_id.to_string(),
+                sftp_host_key: presented_host_key,
             })
             .into_response()
         }
@@ -2833,7 +2870,10 @@ pub(super) fn format_storage_benchmark_error(
             }
         }
         PipelineError::Storage(
-            StorageError::Io(_) | StorageError::Smb(_) | StorageError::S3(_),
+            StorageError::Io(_)
+            | StorageError::Smb(_)
+            | StorageError::S3(_)
+            | StorageError::Sftp(_),
         ) => match locale {
             Locale::De => {
                 "Nächster Schritt: Prüfe Netzwerkstabilität und Tailscale-Pfad (Direct vs. DERP), führe ‚Speicherverbindung testen‘ aus oder reduziere testweise auf 1 Stream bzw. ohne Large-MTU."
@@ -5598,19 +5638,8 @@ pub(super) fn render_settings_page(
         })
         .collect();
 
-    let active_storage_type = if cfg.storage.local_path.is_some() {
-        "local"
-    } else if cfg
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        "s3"
-    } else {
-        "smb"
-    }
-    .to_string();
+    let active_storage_type = sftp::storage_type_slug(&cfg.storage).to_string();
+    let sftp = sftp::SftpView::new(&cfg.storage, &vault_snap);
 
     let smb_src = vault_snap.source_for("DB2WORM_SMB_PASSWORD");
     let smb_password_env_set = smb_src.is_configured();
@@ -5666,6 +5695,7 @@ pub(super) fn render_settings_page(
     let storage_secret_ready = match active_storage_type.as_str() {
         "local" => true,
         "s3" => s3_keys_env_set,
+        "sftp" => sftp.password_stored || sftp.private_key_stored,
         _ => smb_password_env_set,
     };
     let install_mode_label = match detect_platform_install_mode(config_path) {
@@ -5922,6 +5952,7 @@ pub(super) fn render_settings_page(
         tailscale_observed_relayed,
         tailscale_observed_direct,
         worm_probe_unconfirmed,
+        sftp,
         cfg_vendor_profile: vendor_profile_slug(cfg.storage.vendor_profile).to_string(),
         cfg_smb_unc: cfg.storage.smb_unc.clone().unwrap_or_default(),
         cfg_smb_username: cfg.storage.smb_username.clone().unwrap_or_default(),

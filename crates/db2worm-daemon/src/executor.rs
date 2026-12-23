@@ -18,7 +18,7 @@ use db2worm_tailscale::PreflightReport;
 use serde::Serialize;
 use tracing::{error, info, warn};
 
-use crate::config::{DaemonConfig, LZLAB_MISSING, resolve_lzlab_archiver};
+use crate::config::{DaemonConfig, LZLAB_MISSING, StorageKind, resolve_lzlab_archiver};
 use crate::jobs::{
     ArchiveFormat, BrokenChainBehavior, CompressionPriority, DbmsConnectionConfig,
     JobOptionsConfig, SqlServerCompressionMode,
@@ -455,12 +455,7 @@ pub async fn execute_scheduled_action_with_job_options(
         };
     }
 
-    let smb_active = cfg.storage.local_path.is_none()
-        && cfg
-            .storage
-            .s3_endpoint
-            .as_deref()
-            .is_none_or(|ep| ep.trim().is_empty());
+    let smb_active = cfg.storage.kind() == StorageKind::Smb;
     let smb_pw = if smb_active {
         match crate::secrets::resolve_secret_checked(&cfg.data_dir, "DB2WORM_SMB_PASSWORD") {
             Ok(secret) => secret,
@@ -4233,6 +4228,19 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
     {
         return make_err(
             "One-time S3 Access & Secret Keys are required for an unsaved S3 recovery target (#92)."
+                .to_string(),
+        );
+    }
+    if !allow_stored_storage_secrets
+        && cfg.storage.kind() == StorageKind::Sftp
+        && cfg
+            .storage
+            .sftp_login_once
+            .as_ref()
+            .is_none_or(crate::config::SftpLogin::is_empty)
+    {
+        return make_err(
+            "A one-time SFTP password or private key is required for an unsaved SFTP recovery target (#92)."
                 .to_string(),
         );
     }

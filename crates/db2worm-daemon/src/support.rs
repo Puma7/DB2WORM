@@ -10,7 +10,9 @@ use db2worm_core::{GIB, Locale, available_space_bytes};
 use serde::Serialize;
 
 use crate::benchmark::CompressionBenchmarkStore;
-use crate::config::{DaemonConfig, PostgreSqlBackupMode};
+use crate::config::{
+    DaemonConfig, PostgreSqlBackupMode, SFTP_PASSWORD_KEY, SFTP_PRIVATE_KEY_KEY, StorageKind,
+};
 use crate::config_history::list_config_snapshots;
 use crate::doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 use crate::jobs::DatabaseSelectionMode;
@@ -707,6 +709,15 @@ impl SupportRedactor {
         }
         if let Some(ref ca) = cfg.storage.s3_ca_cert_path {
             let _ = self.alias_dir(&ca.display().to_string());
+        }
+        if let Some(ref host) = cfg.storage.sftp_host {
+            let _ = self.alias_host(host.trim());
+        }
+        if let Some(ref user) = cfg.storage.sftp_username {
+            let _ = self.alias_user(user);
+        }
+        if let Some(ref path) = cfg.storage.sftp_path {
+            let _ = self.alias_dir(path);
         }
         if let Some(ref local) = cfg.storage.local_path {
             let _ = self.alias_dir(&local.display().to_string());
@@ -1563,6 +1574,11 @@ pub struct RedactedStorageSummary {
     pub s3_bucket_alias: Option<String>,
     pub s3_object_lock_mode: Option<String>,
     pub s3_ca_cert_configured: bool,
+    pub sftp_host_alias: Option<String>,
+    pub sftp_port: Option<u16>,
+    pub sftp_username_alias: Option<String>,
+    pub sftp_path_alias: Option<String>,
+    pub sftp_host_key_confirmed: bool,
     pub subdir_alias: String,
     pub quota_gb: u64,
     pub retention_days: u32,
@@ -2009,6 +2025,10 @@ fn collect_secret_inventory(cfg: &DaemonConfig) -> Vec<SecretInventoryEntry> {
                 .to_string(),
         );
     }
+    if cfg.storage.sftp_host.is_some() {
+        keys.insert(SFTP_PASSWORD_KEY.to_string());
+        keys.insert(SFTP_PRIVATE_KEY_KEY.to_string());
+    }
     if let Some(ref tg) = cfg.notify.telegram {
         let env_k = tg.bot_token_env.trim();
         if !env_k.is_empty() {
@@ -2065,6 +2085,8 @@ fn build_redacted_config(
         .is_some_and(|s| !s.trim().is_empty())
     {
         "s3"
+    } else if cfg.storage.kind() == StorageKind::Sftp {
+        "sftp"
     } else if cfg
         .storage
         .smb_unc
@@ -2113,6 +2135,23 @@ fn build_redacted_config(
             .s3_ca_cert_path
             .as_ref()
             .is_some_and(|p| !p.as_os_str().is_empty()),
+        sftp_host_alias: cfg
+            .storage
+            .sftp_host
+            .as_deref()
+            .map(|h| redactor.alias_host(h.trim())),
+        sftp_port: cfg.storage.sftp_port,
+        sftp_username_alias: cfg
+            .storage
+            .sftp_username
+            .as_deref()
+            .map(|u| redactor.alias_user(u)),
+        sftp_path_alias: cfg
+            .storage
+            .sftp_path
+            .as_deref()
+            .map(|p| redactor.alias_dir(p)),
+        sftp_host_key_confirmed: cfg.storage.sftp_host_key.is_some(),
         subdir_alias: if cfg.storage.subdir.trim().eq_ignore_ascii_case("DB2WORM") {
             "DB2WORM".to_string()
         } else {

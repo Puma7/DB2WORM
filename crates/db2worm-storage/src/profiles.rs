@@ -19,6 +19,8 @@ pub enum NasVendorProfile {
     GenericSmb,
     /// Local disk or offline USB backup drive.
     LocalUsbOffline,
+    /// Folder on an SFTP server. SFTP has no locks, so the login that uploads can also delete.
+    Sftp,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +134,20 @@ impl NasVendorProfile {
                 supports_file_level_worm: false,
                 recommended_autolock_secs: None,
                 guidance: "Offline-USB-Datenträger nach Abschluss der Sicherung physisch trennen (echter Air-Gap).".to_string(),
+            },
+            (Self::Sftp, Locale::En) => ProfileAssessment {
+                profile: self,
+                max_achievable_level: WormProtectionLevel::Standard,
+                supports_file_level_worm: false,
+                recommended_autolock_secs: None,
+                guidance: "WARNING: Backups on an SFTP server are not protected against deletion. Anyone who has the login can delete or overwrite them. Keep a second copy on a WORM NAS or in S3 with Object Lock.".to_string(),
+            },
+            (Self::Sftp, Locale::De) => ProfileAssessment {
+                profile: self,
+                max_achievable_level: WormProtectionLevel::Standard,
+                supports_file_level_worm: false,
+                recommended_autolock_secs: None,
+                guidance: "WARNUNG: Backups auf einem SFTP-Server sind nicht gegen Löschen geschützt. Wer die Zugangsdaten hat, kann sie löschen oder überschreiben. Eine zweite Kopie auf einem WORM-NAS oder in S3 mit Object Lock aufbewahren.".to_string(),
             },
         }
     }

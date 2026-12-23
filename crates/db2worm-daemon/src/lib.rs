@@ -63,9 +63,9 @@ pub use benchmark::{
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig,
     LZLAB_SELFTEST_CACHE_FILE, LzLabDaemonConfig, OperatingMode, PostgreSqlBackupMode,
-    RemoteVerifyMode, ScheduleConfig, SmbTransportEncryption, StorageTargetConfig, Theme,
-    UpdateChannel, UpdateConfig, ensure_lzlab_self_tested, extract_tailscale_ip_from_storage,
-    is_loopback_bind, resolve_lzlab_archiver,
+    RemoteVerifyMode, ScheduleConfig, SmbTransportEncryption, StorageKind, StorageTargetConfig,
+    Theme, UpdateChannel, UpdateConfig, ensure_lzlab_self_tested,
+    extract_tailscale_ip_from_storage, is_loopback_bind, resolve_lzlab_archiver,
 };
 pub use config_history::{
     CONFIG_HISTORY_DIR_NAME, ConfigDiffKind, ConfigDiffLine, ConfigHistoryError,
@@ -2487,17 +2487,19 @@ impl JobCoordinator {
             let mut cfg_snap = state.config_snapshot();
             let (allow_stored_storage_secrets, s3_keys_override) =
                 if let Some(ov) = storage_override {
-                    let still_matches_saved = if ov.storage.local_path.is_some() {
+                    let still_matches_saved = if ov.storage.kind() != cfg_snap.storage.kind()
+                        || ov.storage.kind() == StorageKind::Local
+                    {
                         false
-                    } else if ov.storage.s3_endpoint.is_some() {
-                        cfg_snap.storage.local_path.is_none()
-                            && ov
-                                .storage
-                                .s3_endpoint
-                                .as_deref()
-                                .map(str::trim)
-                                .zip(cfg_snap.storage.s3_endpoint.as_deref().map(str::trim))
-                                .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+                    } else if ov.storage.kind() == StorageKind::Sftp {
+                        ov.storage.same_sftp_server(&cfg_snap.storage)
+                    } else if ov.storage.kind() == StorageKind::S3 {
+                        ov.storage
+                            .s3_endpoint
+                            .as_deref()
+                            .map(str::trim)
+                            .zip(cfg_snap.storage.s3_endpoint.as_deref().map(str::trim))
+                            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
                             && ov
                                 .storage
                                 .s3_bucket
@@ -2506,20 +2508,12 @@ impl JobCoordinator {
                                 .zip(cfg_snap.storage.s3_bucket.as_deref().map(str::trim))
                                 .is_some_and(|(a, b)| !a.is_empty() && a == b)
                     } else {
-                        cfg_snap.storage.local_path.is_none()
-                            && cfg_snap
-                                .storage
-                                .s3_endpoint
-                                .as_deref()
-                                .map(str::trim)
-                                .is_none_or(str::is_empty)
-                            && ov
-                                .storage
-                                .smb_unc
-                                .as_deref()
-                                .map(str::trim)
-                                .zip(cfg_snap.storage.smb_unc.as_deref().map(str::trim))
-                                .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
+                        ov.storage
+                            .smb_unc
+                            .as_deref()
+                            .map(str::trim)
+                            .zip(cfg_snap.storage.smb_unc.as_deref().map(str::trim))
+                            .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b))
                     };
                     cfg_snap.network_profile = ov.network_profile;
                     cfg_snap.tailscale_target_ip = ov.tailscale_target_ip;

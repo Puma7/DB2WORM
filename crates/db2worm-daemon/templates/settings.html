@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "sftp_fields.html" as sftp_form %}
 {% block content %}
 {% if !status_message.is_empty() %}
 <div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}">
@@ -338,11 +339,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           {% if is_de %}Wähle dein NAS oder S3-Ziel und prüfe die Verbindung direkt vor dem Speichern.{% else %}Configure your NAS or S3 WORM target and verify connectivity live before saving.{% endif %}
         </div>
       </div>
-      <span id="badge-secret-storage-top" class="badge {% if storage_secret_ready %}badge-ok{% else %}badge-warn{% endif %}">
+      <span id="badge-secret-storage-top" class="badge {% if storage_secret_ready && active_storage_type != "sftp" %}badge-ok{% else %}badge-warn{% endif %}">
         {% if active_storage_type == "local" %}
           {% if is_de %}Lokaler Pfad aktiv{% else %}Local Path Active{% endif %}
         {% else if active_storage_type == "s3" %}
           {% if s3_keys_env_set %}✓ S3 Keys OK{% else %}{% if is_de %}S3 Keys fehlen{% else %}S3 Keys Missing{% endif %}{% endif %}
+        {% else if active_storage_type == "sftp" %}
+          {% if is_de %}Nicht gegen Löschen geschützt{% else %}Not protected against deletion{% endif %}
         {% else %}
           {% if smb_secret_source == "vault" %}
             {% if is_de %}✓ SMB-Passwort im Tresor{% else %}✓ SMB Password in Vault{% endif %}
@@ -362,13 +365,16 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <button type="button" id="tab-storage-s3" role="tab" aria-selected="{% if active_storage_type == "s3" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "s3" %}active{% endif %}" data-storage-tab="s3" onclick="selectStorageType('s3')" data-tip="{% if is_de %}S3-kompatibler Objektspeicher mit Object Lock (Compliance/Governance){% else %}S3-compatible object storage with Object Lock (Compliance/Governance){% endif %}">
         S3 Object Lock
       </button>
+      <button type="button" id="tab-storage-sftp" role="tab" aria-selected="{% if active_storage_type == "sftp" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "sftp" %}active{% endif %}" data-storage-tab="sftp" onclick="selectStorageType('sftp')" data-tip="{% if is_de %}Ordner auf einem SFTP-Server, ohne Schutz gegen Löschen (Beta){% else %}Folder on an SFTP server, without protection against deletion (beta){% endif %}">
+        SFTP (Beta)
+      </button>
       <button type="button" id="tab-storage-local" role="tab" aria-selected="{% if active_storage_type == "local" %}true{% else %}false{% endif %}" class="type-tab {% if active_storage_type == "local" %}active{% endif %}" data-storage-tab="local" onclick="selectStorageType('local')" data-tip="{% if is_de %}Lokales Verzeichnis, eingehängtes Netzlaufwerk oder Offline-USB-Festplatte{% else %}Local directory, mounted network share, or offline USB disk{% endif %}">
         {% if is_de %}Lokal / Gemountet{% else %}Local / Mounted{% endif %}
       </button>
     </div>
 
     <div class="field-grid-2">
-      <div class="field">
+      <div class="field js-not-sftp">
         <label class="field-label" for="vendor_profile">
           {% if is_de %}Speicher-Herstellerprofil{% else %}Storage Vendor Profile{% endif %}
           <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Bestimmt die WORM-Einstufung und empfohlene Auto-Lock-Wartezeit (z. B. Synology WriteOnce 600s, S3 Object Lock sofort).{% else %}Controls honest WORM protection classification and recommended auto-lock grace period (e.g., Synology WriteOnce 600s, S3 Object Lock immediate).{% endif %}">?</span>
@@ -381,6 +387,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <option value="truenas"{% if cfg_vendor_profile == "truenas" %} selected{% endif %}>TrueNAS (ZFS Snapshots)</option>
           <option value="generic_smb"{% if cfg_vendor_profile == "generic_smb" %} selected{% endif %}>Generic SMB3 NAS</option>
           <option value="local_usb_offline"{% if cfg_vendor_profile == "local_usb_offline" %} selected{% endif %}>Local / USB Offline Disk</option>
+          <option value="sftp" hidden{% if cfg_vendor_profile == "sftp" %} selected{% endif %}>SFTP (Beta)</option>
         </select>
       </div>
 
@@ -405,7 +412,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 
       <div class="field">
         <label class="field-label" for="tailscale_target_ip">
-          {% if is_de %}Tailscale Ziel-IP (auto aus SMB/S3){% else %}Tailscale Target IP (auto from SMB/S3){% endif %}
+          {% if is_de %}Tailscale Ziel-IP (auto aus dem Speicherziel){% else %}Tailscale Target IP (auto from the storage target){% endif %}
           <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Tailscale-IP (100.x.y.z) deines NAS. Wird automatisch aus dem SMB UNC Share bzw. S3 Endpoint übernommen, sobald dort eine 100.x.y.z-IP steht — du musst sie nicht doppelt tippen.{% else %}Tailscale IP (100.x.y.z) of your NAS. Automatically synced from SMB UNC Share or S3 Endpoint whenever it contains a 100.x.y.z IP — no need to type twice.{% endif %}">?</span>
         </label>
         <input id="tailscale_target_ip" type="text" name="tailscale_target_ip" value="{{ cfg_tailscale_target_ip }}" placeholder="100.64.0.10" autocorrect="off" autocapitalize="none" spellcheck="false" />
@@ -620,6 +627,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
 
+    <!-- SFTP Fields -->
+    <div id="panel-storage-sftp" role="tabpanel" aria-labelledby="tab-storage-sftp" class="sub-panel {% if active_storage_type != "sftp" %}hidden{% endif %}">
+      {% call sftp_form::fields("", "network_profile", "tailscale_target_ip", "subdir", is_de, sftp) %}
+    </div>
+
     <!-- Local Fields -->
     <div id="panel-storage-local" role="tabpanel" aria-labelledby="tab-storage-local" class="sub-panel {% if active_storage_type != "local" %}hidden{% endif %}">
       <div class="sub-panel-title">
@@ -722,7 +734,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
 
-    <div class="alert alert-info" style="margin-bottom:12px;">
+    <div class="alert alert-info js-not-sftp" style="margin-bottom:12px;">
       <div class="small">
         {% if is_de %}
           <strong>NAS vs. DB2WORM:</strong> Bei Synology WriteOnce / UniFi ENAS erzwingt <strong>das NAS</strong> die WORM-Sperre — trage unten dieselben <em>WORM-Sperrtage</em> ein, damit DB2WORM nichts vorher zu löschen versucht (nur bei S3 Object Lock setzt DB2WORM den Lock selbst). Nach Ablauf der Sperre löscht das NAS nichts von selbst: <em>Aufbewahrung (Tage)</em> bestimmt, wann DB2WORM entsperrte, abgelaufene Ketten aufräumt. <em>NAS-Kontingent</em> dient rein der Speicherprognose.
@@ -747,7 +759,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </label>
         <input id="retention_days" type="number" name="retention_days" min="1" value="{{ cfg_retention_days }}" />
       </div>
-      <div class="field">
+      <div class="field js-not-sftp">
         <label class="field-label" for="worm_lock_days">
           {% if is_de %}WORM-Sperrdauer (Tage){% else %}WORM Lock (Days){% endif %}
           <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Bei Synology WriteOnce / UniFi ENAS vom NAS erzwungen — hier denselben Wert wie auf dem NAS eintragen. Bei S3 Object Lock übermittelt DB2WORM diese Sperrfrist aktiv an den Bucket.{% else %}Enforced by your NAS on Synology WriteOnce / UniFi ENAS — enter the matching NAS value here. For S3 Object Lock, DB2WORM actively sends this retention period via API.{% endif %}">?</span>
@@ -763,7 +775,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </label>
     </div>
 
-    <div class="alert {% if worm_lock_warn_current %}alert-warn{% else %}alert-ok{% endif %}" id="settings-worm-lock-estimate" style="margin-top:12px; display:block;">
+    <div class="alert js-not-sftp {% if worm_lock_warn_current %}alert-warn{% else %}alert-ok{% endif %}" id="settings-worm-lock-estimate" style="margin-top:12px; display:block;">
       <strong>{% if is_de %}WORM-Sperrspeicher-Prognose ({{ cfg_mode }}){% else %}WORM Locked-Space Estimate ({{ cfg_mode }}){% endif %}:</strong>
       <div class="small" style="margin-top:4px;">{{ worm_lock_summary_current }}</div>
       <div class="small muted" style="margin-top:4px;">
@@ -1861,6 +1873,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <option value="DB2WORM_SMTP_PASSWORD"></option>
           <option value="DB2WORM_S3_ACCESS_KEY"></option>
           <option value="DB2WORM_S3_SECRET_KEY"></option>
+          <option value="DB2WORM_SFTP_PASSWORD"></option>
         </datalist>
       </div>
       <div class="field">
@@ -2100,6 +2113,14 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   const SETTINGS_ENV_DATA = document.getElementById('settings-env-data')?.dataset || {};
   const CSRF_TOKEN = "{{ csrf_token }}";
   const IS_DE = {% if is_de %}true{% else %}false{% endif %};
+  const sftpCsrf = CSRF_TOKEN;
+  const sftpIsDe = IS_DE;
+  function sftpOnSecretSaved(data) {
+    if (Array.isArray(data.vault_keys)) refreshVaultKeysTable(data.vault_keys);
+  }
+{% include "sftp.js" %}
+  document.getElementById('sftp_host').addEventListener('input', autoSyncTailscaleIpFromStorage);
+  sftpSyncLockFields(document.getElementById('settings-form'), "{{ active_storage_type }}", 'worm_lock_days', 'vendor_profile');
   const S3_AK_ENV = SETTINGS_ENV_DATA.s3AkEnv || '';
   const S3_SK_ENV = SETTINGS_ENV_DATA.s3SkEnv || '';
   const TELEGRAM_TOKEN_ENV = SETTINGS_ENV_DATA.telegramTokenEnv || '';
@@ -2279,6 +2300,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       top.textContent = (akReady && skReady)
         ? '✓ S3 Keys OK'
         : (IS_DE ? 'S3 Keys fehlen' : 'S3 Keys Missing');
+    } else if (kind === 'sftp') {
+      top.className = 'badge badge-warn';
+      top.textContent = IS_DE ? 'Nicht gegen Löschen geschützt' : 'Not protected against deletion';
     } else if (SMB_SRC === 'vault') {
       top.className = 'badge badge-ok';
       top.textContent = IS_DE ? '✓ SMB-Passwort im Tresor' : '✓ SMB Password in Vault';
@@ -2298,11 +2322,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       btn.classList.toggle('active', isSelected);
       btn.setAttribute('aria-selected', isSelected ? 'true' : 'false');
     });
-    ['smb', 's3', 'local'].forEach(function (k) {
+    ['smb', 's3', 'sftp', 'local'].forEach(function (k) {
       const panel = document.getElementById('panel-storage-' + k);
       if (panel) panel.classList.toggle('hidden', k !== kind);
     });
     updateTopStorageBadge(kind);
+    sftpSyncLockFields(document.getElementById('settings-form'), kind, 'worm_lock_days', 'vendor_profile');
     syncSmbTransportEncryptionGuard();
   }
 
@@ -2657,6 +2682,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     showInlineResult('storage-test-result', null, IS_DE ? 'Prüfe Speicherverbindung…' : 'Testing storage connection…', []);
     try {
       const payload = {
+        ...sftpFields(''),
+        ...sftpLogin(''),
         csrf_token: CSRF_TOKEN,
         storage_type: document.getElementById('storage_type_input').value,
         network_profile: document.getElementById('network_profile').value,
@@ -2684,6 +2711,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       const data = await parseJsonResponse(resp);
       const extra = (data.warnings || []).map(function (w) { return (IS_DE ? 'Warnung: ' : 'Warning: ') + w; });
       extra.push('op=' + data.operation_id + ' · ' + data.elapsed_ms + ' ms');
+      sftpOfferKey('', data);
       showInlineResult('storage-test-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), extra);
     } catch (e) {
       showInlineResult('storage-test-result', false, (IS_DE ? 'Verbindungstest fehlgeschlagen: ' : 'Connection test failed: ') + e, []);
@@ -3215,6 +3243,9 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         const u = new URL(raw);
         if (isTailscaleIpv4(u.hostname)) return u.hostname;
       } catch (_) {}
+    } else if (active === 'sftp') {
+      const host = document.getElementById('sftp_host').value.trim();
+      if (isTailscaleIpv4(host)) return host;
     }
     return '';
   }

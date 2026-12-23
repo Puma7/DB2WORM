@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use db2worm_core::validate_single_filename;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -87,24 +86,8 @@ pub struct RemoteEntry {
 /// Rejects path traversal (`..`), absolute roots, drive/ADS colons, control characters,
 /// trailing dots/spaces, and Windows reserved device names (#50).
 pub fn normalize_rel_path(raw: &str) -> Result<String, StorageError> {
-    if raw.chars().any(char::is_control) {
-        return Err(StorageError::InvalidPath(raw.to_string()));
-    }
-    let trimmed = raw.trim().replace('\\', "/");
-    if trimmed.starts_with('/') {
-        return Err(StorageError::InvalidPath(raw.to_string()));
-    }
-    let mut parts = Vec::new();
-    for segment in trimmed.split('/') {
-        if segment.is_empty() || segment == "." {
-            continue;
-        }
-        if validate_single_filename(segment, "path_segment").is_err() {
-            return Err(StorageError::InvalidPath(raw.to_string()));
-        }
-        parts.push(segment);
-    }
-    Ok(parts.join("/"))
+    db2worm_core::normalize_relative_path(raw)
+        .ok_or_else(|| StorageError::InvalidPath(raw.to_string()))
 }
 
 #[must_use]
