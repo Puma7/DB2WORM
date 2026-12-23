@@ -952,9 +952,15 @@ struct CheckedPair {
 #[derive(Default)]
 struct StopOnDrop(Arc<AtomicBool>);
 
+impl StopOnDrop {
+    fn stop(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl Drop for StopOnDrop {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.stop();
     }
 }
 
@@ -1697,12 +1703,22 @@ impl LzLabArchiver {
             hooks.report_phase("compressing");
             let pack_started = Instant::now();
             let stop = StopOnDrop::default();
-            let (sha256, written) = tokio::try_join!(
-                hash_source(job, hooks, &stop),
-                self.write_pair(job, caps, "pack-protected", None, hooks),
-            )?;
+            let write = async {
+                let written = self
+                    .write_pair(job, caps, "pack-protected", None, hooks)
+                    .await;
+                if written.is_err() {
+                    stop.stop();
+                }
+                written
+            };
+            // A failed hash does not end LZLab early, because it leaves a temporary file behind if
+            // it is killed.
+            let (sha256, written) = tokio::join!(hash_source(job, hooks, &stop), write);
+            // The error of LZLab comes first: it is the reason why the hash was stopped.
+            let written = LzLabPackReceipt::parse(&written?)?;
+            let sha256 = sha256?;
             pack_duration_ms = elapsed_ms(pack_started);
-            let written = LzLabPackReceipt::parse(&written)?;
 
             // `audit` reads the pair back, checks every sector and all repair data, decodes every
             // block and compares the content with the hash that was taken here.

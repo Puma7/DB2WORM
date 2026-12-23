@@ -598,6 +598,33 @@ async fn a_backup_that_changes_while_it_is_packed_fails_the_job() {
     assert_eq!(new_files(dir.path()), Vec::<String>::new());
 }
 
+/// LZLab leaves its temporary file behind if it is killed, so a failed hash waits for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_hash_of_the_backup_leaves_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, _, _) = sample_backup(dir.path());
+    let script = dir.path().join("lzlab-slow");
+    let real = vendor_dir().join("linux-x64/lzlab").canonicalize().unwrap();
+    // The backup grows after its size was read, so the hash fails while LZLab is still packing.
+    let text = format!(
+        "#!/bin/sh\n[ \"$1\" = pack-protected ] || {{ printf X >> '{source}'; exec '{real}' \"$@\"; }}\n\
+         touch '{part}'\nsleep 1\nrm '{part}'\nexec '{real}' \"$@\"\n",
+        source = source.display(),
+        real = real.display(),
+        part = dir.path().join("private.part").display(),
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let config = LzLabConfig::new(script).with_max_threads(4);
+    let err = pack(config, &source, dir.path()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("changed while it was packed"),
+        "{err}"
+    );
+    assert_eq!(new_files(dir.path()), Vec::<String>::new());
+}
+
 /// A failed or cancelled pack must not leave the hash of a large backup running.
 #[cfg(unix)]
 #[tokio::test]
