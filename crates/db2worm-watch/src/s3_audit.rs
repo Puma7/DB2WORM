@@ -2212,6 +2212,22 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("recovery sidecar 'db.7z.lzf' SHA-256 mismatch"))
         );
+
+        // From now on the cache belongs to bucket B, so its files are not read again each time.
+        let r3 = run_remote_audit_planned_with_cancel(
+            &cfg,
+            &bucket_b,
+            "s3|https://s3.example.test|us-east-1|bucket-b",
+            "DB2WORM",
+            false,
+            now + Duration::minutes(2),
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert_eq!(r3.problems, r2.problems);
+        assert_eq!(bucket_b.sha_call_count(), 2);
     }
 
     #[tokio::test]
