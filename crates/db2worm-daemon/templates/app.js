@@ -341,6 +341,19 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
     }
     return pw;
   }
+  /** An operation ID (ULID) that the page can still show when the server does not answer. */
+  function newOperationId() {
+    const digits = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
+    let time = Date.now();
+    let id = '';
+    for (let i = 0; i < 10; i++) {
+      id = digits[time % 32] + id;
+      time = Math.floor(time / 32);
+    }
+    for (const byte of window.crypto.getRandomValues(new Uint8Array(16))) id += digits[byte & 31];
+    return id;
+  }
+  window.db2wormNewOperationId = newOperationId;
   window.db2wormFormatBytes = formatBytesHuman;
   window.db2wormFormatDuration = formatDurationSecs;
   window.db2wormFormatPhase = formatPhaseLabel;

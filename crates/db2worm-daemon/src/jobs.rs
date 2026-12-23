@@ -405,6 +405,21 @@ pub struct JobOptionsConfig {
     /// Days to keep the copies in `local_backup_copy_dir`. `None` never deletes any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_copy_retention_days: Option<u32>,
+    /// Shorter limit for DIFF and LOG copies. `None` uses `local_copy_retention_days`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_copy_diff_log_retention_days: Option<u32>,
+    /// Most space for all copies of this job in GB; the oldest are removed first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_copy_max_gb: Option<u32>,
+    /// Which backups are copied.
+    #[serde(default)]
+    pub local_copy_content: crate::pipeline::LocalCopyContent,
+    /// Write a copy only when the upload fails.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_copy_only_on_failure: bool,
+    /// Read every copy again after writing it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_copy_verify: bool,
     /// PostgreSQL backup engine mode (`logical_dump` default vs opt-in `physical_base_and_wal` for WAL-PITR).
     #[serde(default)]
     pub pg_backup_mode: crate::config::PostgreSqlBackupMode,
@@ -422,6 +437,11 @@ impl JobOptionsConfig {
             root,
             subfolder_per_database: self.subfolder_per_database,
             retention_days: self.local_copy_retention_days,
+            diff_log_retention_days: self.local_copy_diff_log_retention_days,
+            max_gb: self.local_copy_max_gb,
+            content: self.local_copy_content,
+            only_on_failure: self.local_copy_only_on_failure,
+            verify_after_write: self.local_copy_verify,
         })
     }
 }
@@ -443,6 +463,11 @@ impl Default for JobOptionsConfig {
             broken_chain_behavior: BrokenChainBehavior::GenerateError,
             local_backup_copy_dir: None,
             local_copy_retention_days: None,
+            local_copy_diff_log_retention_days: None,
+            local_copy_max_gb: None,
+            local_copy_content: crate::pipeline::LocalCopyContent::All,
+            local_copy_only_on_failure: false,
+            local_copy_verify: false,
             pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
         }
     }
@@ -1176,6 +1201,17 @@ pub fn validate_multi_server_config_with_legacy(
             ));
         }
         validate_job_schedule(&job.name, &job.schedule)?;
+        if let (Some(full), Some(diff_log)) = (
+            job.options.local_copy_retention_days,
+            job.options.local_copy_diff_log_retention_days,
+        ) && diff_log > full
+            && full > 0
+        {
+            return Err(format!(
+                "Backup job '{}': DIFF and LOG copies cannot be kept longer ({diff_log} days) than full copies ({full} days), because they need their full backup. Next step: shorten the time for DIFF and LOG copies",
+                job.name
+            ));
+        }
         if job.compression.level > 9 {
             return Err(format!(
                 "Backup job '{}' compression level {} out of range (0..=9)",
@@ -4987,6 +5023,28 @@ mod tests {
             validate_multi_server_config_with_legacy(&srv, &[], &conns, &[lzlab_fmt], &[])
                 .unwrap_err()
                 .contains("seven_zip")
+        );
+    }
+
+    #[test]
+    fn diff_and_log_copies_may_not_outlive_their_full_copies() {
+        let check = |full: Option<u32>, diff_log: u32| {
+            let mut job = BackupJobConfig {
+                id: "nightly".to_string(),
+                name: "Nightly".to_string(),
+                enabled: false,
+                ..Default::default()
+            };
+            job.options.local_copy_retention_days = full;
+            job.options.local_copy_diff_log_retention_days = Some(diff_log);
+            validate_multi_server_config(&ServerIdentityConfig::default(), &[], &[job], &[])
+        };
+        assert!(check(Some(14), 14).is_ok());
+        assert!(check(None, 30).is_ok());
+        assert!(
+            check(Some(14), 15)
+                .unwrap_err()
+                .contains("cannot be kept longer")
         );
     }
 }
