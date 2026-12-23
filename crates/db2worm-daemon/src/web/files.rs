@@ -6,7 +6,7 @@ use std::path::Path;
 
 use db2worm_catalog::CatalogBackupRow;
 use db2worm_core::BackupKind;
-use db2worm_restore::files::restorable_file_backups;
+use db2worm_core::file_index::restorable_file_backups;
 
 use crate::file_backup::{
     FILE_SCAN_KEY, FileRestore, default_restore_target, open_catalog, spawn_file_backup,

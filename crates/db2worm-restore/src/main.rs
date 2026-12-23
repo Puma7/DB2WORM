@@ -7,11 +7,12 @@ use db2worm_archiver::{
     ArchiveProgressHooks, LzLabArchiver, LzLabConfig, SevenZipArchiver, SevenZipConfig,
     find_pinned_lzlab_binary,
 };
+use db2worm_core::file_index::restorable_file_backups;
 use db2worm_core::{
     ActionableError, ArchiveCodec, BackupManifest, DatabaseEngine, FILE_BACKUP_DIR, Locale,
     MessageKey, OperationId, SecretString, translate,
 };
-use db2worm_restore::files::{FileRestoreRequest, restorable_file_backups, restore_files};
+use db2worm_restore::files::{FileRestoreRequest, restore_files};
 use db2worm_restore::{
     MsSqlRecoveryClause, MsSqlRestoreScriptOptions, PgRestoreStrategy, RestoreError,
     RestoreStageHooks, build_mssql_best_reachable_from_manifests, build_mssql_plan_from_manifests,
@@ -1337,10 +1338,10 @@ mod tests {
 
     #[tokio::test]
     async fn files_are_listed_and_restored_without_the_old_server() {
-        use db2worm_core::sha256_file;
-        use db2worm_restore::files::{
+        use db2worm_core::file_index::{
             EntryKind, FileIndex, INDEX_ENTRY, INDEX_VERSION, IndexEntry,
         };
+        use db2worm_core::sha256_file;
 
         let dir = tempdir().unwrap();
         let backend = LocalStorageBackend::new(dir.path().join("nas")).unwrap();

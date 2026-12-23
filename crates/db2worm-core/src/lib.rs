@@ -1,5 +1,6 @@
 pub mod disk;
 pub mod error;
+pub mod file_index;
 pub mod hash;
 pub mod i18n;
 pub mod manifest;

@@ -8,8 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
+use db2worm_core::file_index::{
+    EntryKind, FileIndex, INDEX_ENTRY, IndexEntry, archive_name_bytes, mtime_ns,
+};
 use db2worm_core::{BackupKind, DatabaseEngine, check_available_space};
-use db2worm_restore::files::{EntryKind, FileIndex, INDEX_ENTRY, IndexEntry, mtime_ns};
 
 use super::BaseState;
 use super::scan::{FoundEntry, Problem, Scan, reason};
@@ -215,8 +217,7 @@ impl TarWriter {
     fn try_add(&mut self, found: &FoundEntry) -> Result<IndexEntry, PackError> {
         let mut entry = found.entry.clone();
         let mut header = tar::Header::new_gnu();
-        // The name as the system has it; the index holds a readable form.
-        let name = tar_name(found);
+        let name = tar_name(&entry).map_err(PackError::Source)?;
         if entry.kind != EntryKind::File {
             let meta = std::fs::symlink_metadata(&found.source).map_err(PackError::Source)?;
             header.set_metadata(&meta);
@@ -283,27 +284,23 @@ impl TarWriter {
     }
 }
 
-/// Bytes of the path inside the archive. On Unix a name may hold bytes that are no valid text.
-fn tar_name(found: &FoundEntry) -> PathBuf {
-    let readable = Path::new(&found.entry.path);
-    // The folders above come from the readable form, except where that would lose bytes.
-    if !found.entry.path.contains(char::REPLACEMENT_CHARACTER) {
-        return readable.to_path_buf();
+/// The name inside the archive, exactly as the system has it.
+fn tar_name(entry: &IndexEntry) -> io::Result<PathBuf> {
+    let raw = archive_name_bytes(&entry.path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Ok(std::ffi::OsString::from_vec(raw).into())
     }
-    let depth = readable.components().count();
-    let real: Vec<_> = found.source.components().collect();
-    readable
-        .components()
-        .enumerate()
-        .map(|(i, part)| {
-            let from_end = depth - i;
-            real.len()
-                .checked_sub(from_end)
-                .and_then(|at| real.get(at))
-                .filter(|c| c.as_os_str().to_string_lossy() == part.as_os_str().to_string_lossy())
-                .map_or(part.as_os_str(), |c| c.as_os_str())
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(raw).map(PathBuf::from).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the name contains invalid characters; rename the file",
+            )
         })
-        .collect()
+    }
 }
 
 /// Reads exactly as many bytes as the header of the tar entry says, and remembers whether reading

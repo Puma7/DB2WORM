@@ -18,11 +18,11 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration, Utc};
 use db2worm_archiver::{LzLabArchiver, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::{CatalogBackupRow, CatalogStore};
+use db2worm_core::file_index::{EntryKind, FileIndex, INDEX_VERSION, IndexEntry};
 use db2worm_core::{
     AuditEvent, BackupId, BackupKind, DiskGuardConfig, FILE_BACKUP_DIR, OperationId, SecretString,
 };
 use db2worm_notify::ProblemKey;
-use db2worm_restore::files::{EntryKind, FileIndex, INDEX_VERSION, IndexEntry};
 use db2worm_storage::{StorageBackend, join_rel};
 use serde::{Deserialize, Serialize};
 use tracing::warn;

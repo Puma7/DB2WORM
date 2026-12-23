@@ -132,7 +132,7 @@ impl Setup {
     /// Where a file of the job is after a restore.
     fn restored(&self, target: &str, rel: &str) -> PathBuf {
         let source = self.path("src").join(rel);
-        let inside = db2worm_restore::files::archive_path(&source.display().to_string()).unwrap();
+        let inside = db2worm_core::file_index::archive_path(&source.display().to_string()).unwrap();
         self.path(target).join(inside)
     }
 
@@ -414,7 +414,10 @@ async fn links_rights_and_odd_names_survive() {
     symlink("a.txt", setup.path("src/link")).unwrap();
     symlink("/etc", setup.path("src/etc")).unwrap();
     let odd = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
+    // Looks the same as text, but is another file.
+    let twin = std::ffi::OsStr::from_bytes(b"caf\xe8.txt");
     fs::write(setup.path("src").join(odd), "latin1").unwrap();
+    fs::write(setup.path("src").join(twin), "twin").unwrap();
     let long = format!("{}/{}", "d".repeat(120), "f".repeat(200));
     fs::create_dir_all(setup.path("src").join("d".repeat(120))).unwrap();
     fs::write(setup.path("src").join(&long), "long").unwrap();
@@ -431,6 +434,10 @@ async fn links_rights_and_odd_names_survive() {
     assert_eq!(
         fs::read_to_string(at("a.txt").with_file_name(odd)).unwrap(),
         "latin1"
+    );
+    assert_eq!(
+        fs::read_to_string(at("a.txt").with_file_name(twin)).unwrap(),
+        "twin"
     );
     let mode = fs::metadata(at("a.txt")).unwrap().permissions().mode();
     assert_eq!(mode & 0o7777, 0o640, "never setuid");

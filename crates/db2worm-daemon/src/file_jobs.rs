@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
-use db2worm_restore::files::archive_path;
+use db2worm_core::file_index::archive_path;
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DaemonConfig, OperatingMode};

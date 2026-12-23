@@ -4630,7 +4630,7 @@ async fn files_page_saves_runs_restores_and_deletes_a_job() {
     assert!(running.contains("The restore is running"));
     let run = wait_for_jobs(&state, 2).await.remove(0);
     assert_eq!(run.state, "completed", "{run:?}");
-    let inside = db2worm_restore::files::archive_path(&folder).unwrap();
+    let inside = db2worm_core::file_index::archive_path(&folder).unwrap();
     assert!(target.join(inside).join("a.jpg").is_file());
 
     // The backups stay usable without the job, also after a new installation.

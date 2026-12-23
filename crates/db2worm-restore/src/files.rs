@@ -9,16 +9,14 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use chrono::{DateTime, Utc};
 use db2worm_archiver::{SevenZipArchiver, SevenZipConfig};
-use db2worm_core::{
-    ArchiveCodec, BackupId, BackupKind, BackupManifest, DatabaseEngine, SecretString,
-    check_available_space,
+use db2worm_core::file_index::{
+    EntryKind, FileIndex, INDEX_ENTRY, INDEX_VERSION, IndexEntry, archive_name_bytes, archive_path,
+    is_at_or_below, restorable_file_backups, system_time,
 };
+use db2worm_core::{ArchiveCodec, BackupId, BackupManifest, SecretString, check_available_space};
 use db2worm_storage::StorageBackend;
-use serde::{Deserialize, Serialize};
 use tracing::info;
 
 use crate::engine::{
@@ -27,53 +25,10 @@ use crate::engine::{
     stage_and_decrypt_postgres_dump_with_hooks,
 };
 
-/// Name of the index inside the tar file.
-pub const INDEX_ENTRY: &str = ".db2worm/index.json";
-
-pub const INDEX_VERSION: u32 = 1;
-
 /// Phase that the restore reports while it writes the files.
 pub const PHASE_WRITING_FILES: &str = "writing_files";
 
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EntryKind {
-    File,
-    Folder,
-    Link,
-}
-
-/// One file, folder or symbolic link. The short field names keep the index small.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct IndexEntry {
-    /// Path inside the archive, see [`archive_path`].
-    #[serde(rename = "p")]
-    pub path: String,
-    #[serde(rename = "k")]
-    pub kind: EntryKind,
-    #[serde(rename = "s")]
-    pub size: u64,
-    #[serde(rename = "m")]
-    pub mtime_ns: i64,
-    /// Unchanged since the FULL, so its content is only there.
-    #[serde(rename = "b", default, skip_serializing_if = "std::ops::Not::not")]
-    pub is_in_base: bool,
-}
-
-/// All files that existed when the backup ran.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct FileIndex {
-    pub version: u32,
-    pub job_name: String,
-    pub created_at_utc: DateTime<Utc>,
-    /// The FULL that a DIFF builds on.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base_backup_id: Option<BackupId>,
-    pub folders: Vec<String>,
-    pub entries: Vec<IndexEntry>,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RestoredFiles {
@@ -94,83 +49,6 @@ pub struct FileRestoreRequest<'a> {
     pub work_dir: &'a Path,
     /// Original path of one file or folder. `None` restores everything.
     pub only: Option<&'a str>,
-}
-
-/// Path inside the archive for an absolute path of a server: `/srv/a` becomes `srv/a`, `D:\a`
-/// becomes `D/a`, `\\nas\share\a` becomes `UNC/nas/share/a`. Works on every system, so that a
-/// Windows backup can be restored on Linux. `None` for a relative path or one with `..`.
-#[must_use]
-pub fn archive_path(original: &str) -> Option<String> {
-    let raw = original.trim();
-    // `fs::canonicalize` writes `\\?\D:\a` and `\\?\UNC\nas\share`.
-    let raw = raw.strip_prefix(r"\\?\").map_or_else(
-        || raw.to_string(),
-        |rest| {
-            rest.strip_prefix(r"UNC\")
-                .map_or_else(|| rest.to_string(), |share| format!(r"\\{share}"))
-        },
-    );
-    let bytes = raw.as_bytes();
-    let has_drive =
-        bytes.first().is_some_and(u8::is_ascii_alphabetic) && bytes.get(1) == Some(&b':');
-    let (prefix, rest) = if has_drive {
-        let rest = raw[2..].replace('\\', "/");
-        if !rest.is_empty() && !rest.starts_with('/') {
-            return None;
-        }
-        (raw[..1].to_ascii_uppercase(), rest)
-    } else if let Some(share) = raw.strip_prefix(r"\\") {
-        ("UNC".to_string(), share.replace('\\', "/"))
-    } else if raw.starts_with('/') {
-        (String::new(), raw)
-    } else {
-        return None;
-    };
-    let mut parts: Vec<&str> = vec![prefix.as_str()];
-    parts.extend(rest.split('/'));
-    parts.retain(|part| !part.is_empty() && *part != ".");
-    (!parts.contains(&"..")).then(|| parts.join("/"))
-}
-
-/// Paths from Windows ignore upper and lower case.
-fn is_windows_archive_path(path: &str) -> bool {
-    let first = path.split('/').next().unwrap_or_default();
-    first == "UNC" || (first.len() == 1 && first.as_bytes()[0].is_ascii_uppercase())
-}
-
-fn is_at_or_below(path: &str, folder: &str) -> bool {
-    if folder.is_empty() {
-        return true;
-    }
-    let Some(head) = path.get(..folder.len()) else {
-        return false;
-    };
-    let is_same = if is_windows_archive_path(folder) {
-        head.to_lowercase() == folder.to_lowercase()
-    } else {
-        head == folder
-    };
-    is_same && matches!(path.as_bytes().get(folder.len()), None | Some(b'/'))
-}
-
-/// File backups that can be restored, newest first: every FULL, and each DIFF with a FULL before it.
-#[must_use]
-pub fn restorable_file_backups(manifests: &[BackupManifest]) -> Vec<&BackupManifest> {
-    let first_full = manifests
-        .iter()
-        .filter(|m| m.engine == DatabaseEngine::Files && m.backup_kind == BackupKind::Full)
-        .map(|m| m.created_at_utc)
-        .min();
-    let mut usable: Vec<&BackupManifest> = manifests
-        .iter()
-        .filter(|m| {
-            m.engine == DatabaseEngine::Files
-                && (m.backup_kind == BackupKind::Full
-                    || first_full.is_some_and(|full| full < m.created_at_utc))
-        })
-        .collect();
-    usable.sort_by_key(|m| std::cmp::Reverse(m.created_at_utc));
-    usable
 }
 
 pub(crate) fn newest_restorable(manifests: &[BackupManifest]) -> Option<&BackupManifest> {
@@ -375,14 +253,17 @@ impl Unpacker {
     }
 
     fn unpack_blocking(&mut self, tar: &Path, wanted: &[IndexEntry]) -> Result<(), RestoreError> {
-        let mut missing: HashMap<&str, &IndexEntry> =
-            wanted.iter().map(|e| (e.path.as_str(), e)).collect();
+        // By the real bytes: different names can look the same as text.
+        let mut missing: HashMap<Vec<u8>, &IndexEntry> = wanted
+            .iter()
+            .map(|e| (archive_name_bytes(&e.path), e))
+            .collect();
         let mut archive = tar::Archive::new(File::open(tar)?);
         for entry in archive.entries_with_seek()? {
             self.stop_if_cancelled()?;
             let mut entry = entry?;
-            let name = String::from_utf8_lossy(&entry.path_bytes()).into_owned();
-            let Some(known) = missing.remove(name.trim_end_matches('/')) else {
+            let raw = entry.path_bytes().into_owned();
+            let Some(known) = missing.remove(raw.strip_suffix(b"/").unwrap_or(&raw)) else {
                 continue;
             };
             let written = match self.destination(&entry) {
@@ -395,10 +276,10 @@ impl Unpacker {
                     return Err(RestoreError::Cancelled);
                 }
                 Err(err) if err.kind() == io::ErrorKind::StorageFull => return Err(err.into()),
-                Err(err) => self.done.failed.push((name, err.to_string())),
+                Err(err) => self.done.failed.push((known.path.clone(), err.to_string())),
             }
         }
-        let mut lost: Vec<&str> = missing.into_keys().collect();
+        let mut lost: Vec<&str> = missing.into_values().map(|e| e.path.as_str()).collect();
         lost.sort_unstable();
         self.done.failed.extend(
             lost.into_iter()
@@ -558,56 +439,13 @@ fn create_link(to: &Path, dest: &Path) -> io::Result<()> {
     }
 }
 
-fn system_time(ns: i64) -> SystemTime {
-    let offset = Duration::from_nanos(ns.unsigned_abs());
-    let time = if ns >= 0 {
-        UNIX_EPOCH.checked_add(offset)
-    } else {
-        UNIX_EPOCH.checked_sub(offset)
-    };
-    time.unwrap_or(UNIX_EPOCH)
-}
-
-/// Nanoseconds since 1970, as stored in [`IndexEntry::mtime_ns`].
-#[must_use]
-pub fn mtime_ns(time: SystemTime) -> i64 {
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(after) => i64::try_from(after.as_nanos()).unwrap_or(i64::MAX),
-        Err(before) => i64::try_from(before.duration().as_nanos()).map_or(i64::MIN, |ns| -ns),
-    }
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    use chrono::Utc;
     use tempfile::tempdir;
 
     use super::*;
-
-    #[test]
-    fn archive_paths_of_all_systems() {
-        for (original, expected) in [
-            ("/srv/images/", Some("srv/images")),
-            ("/srv/./a//b", Some("srv/a/b")),
-            ("/", Some("")),
-            (r"d:\Images\2026", Some("D/Images/2026")),
-            (r"D:\", Some("D")),
-            ("D:/a", Some("D/a")),
-            (r"\\nas\share\a", Some("UNC/nas/share/a")),
-            (r"\\?\D:\a", Some("D/a")),
-            (r"\\?\UNC\nas\share", Some("UNC/nas/share")),
-            ("D:a", None),
-            ("images", None),
-            ("/srv/../etc", None),
-            ("", None),
-        ] {
-            assert_eq!(archive_path(original).as_deref(), expected, "{original}");
-        }
-        assert!(is_at_or_below("srv/a", "srv/a"));
-        assert!(is_at_or_below("srv/a/b", "srv/a"));
-        assert!(!is_at_or_below("srv/ab", "srv/a"));
-        assert!(is_at_or_below("D/Images/x", "D/images"));
-    }
 
     fn entry(path: &str, kind: EntryKind, size: u64) -> IndexEntry {
         IndexEntry {
@@ -694,12 +532,5 @@ mod tests {
         })
         .unwrap();
         assert!(write(INDEX_ENTRY, &newer).contains("update DB2WORM"));
-    }
-
-    #[test]
-    fn times_before_1970_survive() {
-        for ns in [0, 5, -5, 1_800_000_000_123_456_789] {
-            assert_eq!(mtime_ns(system_time(ns)), ns);
-        }
     }
 }

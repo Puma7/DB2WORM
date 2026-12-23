@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use db2worm_restore::files::{EntryKind, IndexEntry, archive_path, mtime_ns};
+use db2worm_core::file_index::{EntryKind, IndexEntry, archive_name, archive_path, mtime_ns};
 
 use super::BaseState;
 use crate::file_jobs::FileJobConfig;
@@ -167,7 +167,7 @@ fn walk(
                 Ok(mut children) => {
                     children.sort_by_key(|c| std::cmp::Reverse(c.file_name()));
                     for child in children {
-                        let name = child.file_name().to_string_lossy().into_owned();
+                        let name = archive_name(child.file_name().as_encoded_bytes());
                         let path = if in_archive.is_empty() {
                             name.clone()
                         } else {
