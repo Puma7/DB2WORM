@@ -67,6 +67,7 @@ use crate::config_history::{
     ConfigDiffLine, build_redacted_rollback_diff, capture_config_snapshot_if_changed,
     list_config_snapshots, redact_config_for_display, rollback_config_to_snapshot,
 };
+use crate::coverage::KnownDatabases;
 use crate::discovery::{DetectedDbServer, LocalDiscoveryReport, discover_local_db_servers};
 use crate::disk_need::{copy_folder_need, staging_need, staging_shortages, unencrypted_cloud_copy};
 use crate::doctor::{
@@ -136,8 +137,13 @@ mod settings;
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
 mod wizards;
+mod worm_guard;
 
-use self::{auth::*, benchmarks::*, dashboard::*, jobs::*, restore::*, settings::*, wizards::*};
+pub(crate) use self::restore::spawn_catalog_reconstruction;
+use self::{
+    auth::*, benchmarks::*, dashboard::*, jobs::*, restore::*, settings::*, wizards::*,
+    worm_guard::*,
+};
 
 const SESSION_COOKIE_NAME: &str = "db2worm_session";
 const THEME_COOKIE_NAME: &str = "db2worm_theme";
@@ -930,6 +936,9 @@ pub struct SettingsForm {
     pub locale: String,
     pub theme: String,
     pub mode: String,
+    /// Mode that the page showed when it was loaded.
+    pub mode_shown: Option<String>,
+    pub confirm_leave_production: Option<String>,
     pub quota_gb: String,
     pub retention_days: String,
     pub worm_lock_days: String,
@@ -986,6 +995,7 @@ pub struct SettingsForm {
     pub dead_man_switch_url: Option<String>,
     pub update_channel: Option<String>,
     pub confirm_worm_locked_space: Option<String>,
+    pub confirm_worm_lock_weakened: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1334,6 +1344,8 @@ struct RestoreTaskView {
     last_checkdb_badge_class: String,
     last_checkdb_label: String,
     last_error: String,
+    /// Databases behind the failover fence. They are not mirrored until "Mirror again".
+    promoted_databases: Vec<String>,
     can_promote: bool,
     is_mssql: bool,
 }
@@ -1564,6 +1576,7 @@ struct DashboardTemplate {
     hotspare_checkdb_state: String,
     watcher_present: bool,
     watcher_healthy: bool,
+    watcher_silent: bool,
     watcher_checked_at: String,
     watcher_manifests_total: usize,
     watcher_problems_count: usize,
@@ -1852,6 +1865,7 @@ struct HistoryTemplate {
 #[derive(Template)]
 #[template(path = "settings.html")]
 struct SettingsTemplate {
+    unsaved_databases: Vec<crate::coverage::UnsavedDatabase>,
     is_de: bool,
     lang: String,
     theme: String,
@@ -2060,6 +2074,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/restore/tasks/run", post(run_restore_task_handler))
         .route("/restore/tasks/verify", post(verify_restore_task_handler))
         .route("/restore/tasks/promote", post(promote_restore_task_handler))
+        .route("/restore/tasks/mirror-again", post(mirror_again_handler))
         .route(
             "/api/restore/tasks/preview",
             post(preview_restore_task_handler),
@@ -2134,6 +2149,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/databases/discover", post(discover_databases_handler))
         .route("/api/worm/estimate", post(worm_estimate_api_handler))
         .route("/actions/backup-now", post(backup_now_action_handler))
+        .route(
+            "/actions/ignored-databases",
+            post(save_ignored_databases_handler),
+        )
         .route("/actions/restore-test", post(restore_test_action_handler))
         .route("/actions/reconstruct", post(reconstruct_action_handler))
         .route("/actions/worm-probe", post(worm_probe_action_handler))

@@ -7,6 +7,8 @@ pub(super) struct ConditionalStagingGuard {
     dir: PathBuf,
     armed: bool,
     committed: Arc<AtomicBool>,
+    /// The database server is writing. Whoever drops the guard now does not know the result.
+    is_producing: bool,
 }
 
 impl ConditionalStagingGuard {
@@ -15,7 +17,12 @@ impl ConditionalStagingGuard {
             dir,
             armed: true,
             committed: Arc::new(AtomicBool::new(false)),
+            is_producing: false,
         }
+    }
+
+    pub(super) fn set_producing(&mut self, is_producing: bool) {
+        self.is_producing = is_producing;
     }
 
     pub(super) fn committed_flag(&self) -> Arc<AtomicBool> {
@@ -29,8 +36,14 @@ impl ConditionalStagingGuard {
 
 impl Drop for ConditionalStagingGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            // A preserved directory waits for its upload. A packer that was killed leaves large
+            // temporary files there.
+            db2worm_archiver::remove_pack_temp_files(&self.dir);
+        }
         if self.armed
             && !self.committed.load(Ordering::Acquire)
+            && !(self.is_producing && !is_safe_orphaned_non_log_staging_dir(&self.dir))
             && std::fs::remove_dir_all(&self.dir).is_err()
         {
             // On Windows, a freshly-killed 7-Zip or aborted SQL Server session may hold a
@@ -216,9 +229,29 @@ pub async fn execute_backup_pipeline_with_options(
     // chains remain intact (#20, #115). For `BackupKind::Log`, drain pending LOG segments
     // fail-closed first; if a pending FULL hits `CircuitBreakerTripped`, warn and STILL proceed
     // with the LOG backup so SQL Server's `.ldf` transaction log is never starved!
-    if !opts.preflight_already_verified && !copy_only {
+    let adopted = if copy_only {
+        0
+    } else {
+        adopt_leftovers(
+            cfg,
+            producer,
+            catalog,
+            database_name,
+            backup_kind,
+            opts,
+            active_lzlab.as_ref(),
+        )
+        .await?
+    };
+    let mut missed_copies = Vec::new();
+    // With a copy folder the new backup is worth taking during an outage; the older file stays in
+    // the journal and is uploaded first once the storage is back.
+    let is_bridged_outage = |err: &PipelineError| {
+        opts.preflight_already_verified && opts.local_copy.is_some() && err.is_storage_failure()
+    };
+    if (!opts.preflight_already_verified || adopted > 0) && !copy_only {
         if backup_kind == BackupKind::Log {
-            replay_pending_uploads_filtered(
+            let replayed_logs = replay_pending_uploads_filtered(
                 cfg,
                 archiver,
                 backend,
@@ -231,9 +264,17 @@ pub async fn execute_backup_pipeline_with_options(
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
                 PendingReplayKindFilter::LogOnly,
-                &mut Vec::new(),
+                &mut missed_copies,
             )
-            .await?;
+            .await;
+            match replayed_logs {
+                Err(err) if is_bridged_outage(&err) => {
+                    warn!(operation_id = %op_id, db = database_name, error = %err, "Could not upload an earlier LOG backup yet; the new one still goes to the copy folder");
+                }
+                other => {
+                    other?;
+                }
+            }
             if let Err(err) = replay_pending_uploads_filtered(
                 cfg,
                 archiver,
@@ -247,7 +288,7 @@ pub async fn execute_backup_pipeline_with_options(
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
                 PendingReplayKindFilter::NonLogOnly,
-                &mut Vec::new(),
+                &mut missed_copies,
             )
             .await
             {
@@ -261,12 +302,12 @@ pub async fn execute_backup_pipeline_with_options(
                         error = %err,
                         "Pending non-LOG upload hit stuck-.part circuit breaker; proceeding with LOG backup so transaction-log truncation is not starved"
                     );
-                } else {
+                } else if !is_bridged_outage(&err) {
                     return Err(err);
                 }
             }
         } else {
-            replay_pending_uploads_with_options(
+            let replayed = replay_pending_uploads_with_options(
                 cfg,
                 archiver,
                 backend,
@@ -278,9 +319,22 @@ pub async fn execute_backup_pipeline_with_options(
                 Some(disk_guard),
                 opts.progress.as_ref(),
                 opts.override_stuck_part_breaker,
-                &mut Vec::new(),
+                &mut missed_copies,
             )
-            .await?;
+            .await;
+            match replayed {
+                // The caller has already uploaded everything it could. A new FULL restarts the
+                // chain, so a file found just now must not hold it up; it stays in the journal.
+                Err(err)
+                    if (opts.preflight_already_verified && backup_kind == BackupKind::Full)
+                        || is_bridged_outage(&err) =>
+                {
+                    warn!(operation_id = %op_id, db = database_name, error = %err, "Could not upload an earlier backup yet; the new backup still runs");
+                }
+                other => {
+                    other?;
+                }
+            }
         }
     }
 
@@ -298,12 +352,17 @@ pub async fn execute_backup_pipeline_with_options(
     let mut staging_guard = ConditionalStagingGuard::new(staging_dir.clone());
     // Write deterministic tier marker BEFORE producing files so startup cleanup can safely
     // remove orphaned FULL/DIFF/COPY_ONLY directories while always preserving irreplaceable LOGs.
+    let identity = producer.source_identity(database_name);
     let marker_payload = StagingMarker {
         backup_kind,
         copy_only,
         operation_id: op_id,
         created_at_utc: Utc::now(),
-        engine: None,
+        engine: identity.as_ref().map(|(engine, _)| *engine),
+        owner: identity.map(|(_, source_id)| StagingOwner {
+            database_name: database_name.to_string(),
+            source_id,
+        }),
     };
     if let Ok(json) = serde_json::to_string(&marker_payload) {
         let _ = std::fs::write(staging_dir.join(STAGING_MARKER_FILE), json);
@@ -375,6 +434,7 @@ pub async fn execute_backup_pipeline_with_options(
         &staging_dir,
         &on_irreplaceable_log_committed,
     );
+    staging_guard.set_producing(true);
     let produce_result = if let Some(ref p) = opts.progress
         && !requested_irreplaceable_log
     {
@@ -386,6 +446,7 @@ pub async fn execute_backup_pipeline_with_options(
     } else {
         produce_fut.await
     };
+    staging_guard.set_producing(false);
     let produced = match produce_result {
         Ok(p) => p,
         Err(err) => {
@@ -414,7 +475,7 @@ pub async fn execute_backup_pipeline_with_options(
                              Operation ID: {op_id}\n\
                              Backup ID: {backup_id}\n\
                              Error: {err}\n\
-                             Action required: inspect or archive this .bak before deleting; SQL Server already updated the differential base for subsequent DIFF backups.\n"
+                             Next step: none if the file is complete. The next backup of this database uploads it, or a new FULL replaces and removes it. Do not delete it before that: later DIFF backups build on it.\n"
                         ),
                     )
                 } else {
@@ -429,7 +490,7 @@ pub async fn execute_backup_pipeline_with_options(
                              Operation ID: {op_id}\n\
                              Backup ID: {backup_id}\n\
                              Error: {err}\n\
-                             Action required: inspect the .trn file before deleting; removing it creates an LSN gap.\n"
+                             Next step: none if the file is complete, because the next backup of this database uploads it. If this folder is still here after that, run a DIFF or FULL backup before you delete it; without the file there is a gap in the LOG chain.\n"
                         ),
                     )
                 };
@@ -1427,6 +1488,14 @@ pub async fn execute_backup_pipeline_with_options(
         let manifests: Vec<BackupManifest> = rows.iter().map(|r| r.manifest.clone()).collect();
         (rows, manifests, pending)
     };
+    if is_committed_regular_mssql_full {
+        remove_superseded_fulls(
+            cfg,
+            opts,
+            manifest.source_id.as_deref(),
+            manifest.created_at_utc,
+        );
+    }
 
     // 7b. Run optional post-backup SQL hook ONLY after WORM upload, cleanup, and cataloging succeeded
     // so a hook error can NEVER delete an already-truncated regular `.trn` (#114)!
@@ -1633,7 +1702,8 @@ pub async fn execute_backup_pipeline_with_options(
         retention_deleted,
         retention_aborted_no_fresh_full,
         after_backup_sql_error,
-        local_copy_error,
+        local_copy_error: local_copy_error
+            .or_else(|| missed_copies.pop().map(|(_, detail)| detail)),
     })
 }
 

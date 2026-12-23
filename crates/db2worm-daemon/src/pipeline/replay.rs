@@ -848,6 +848,7 @@ pub async fn replay_pending_uploads_filtered(
                         rec.local_native_path.display()
                     )));
                 }
+                db2worm_archiver::remove_pack_temp_files(&rec.staging_dir);
                 let base_stem = format!(
                     "{}_{}_{}_{}",
                     sanitize_identifier(&rec.database_name),

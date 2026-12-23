@@ -31,6 +31,9 @@ pub enum MsSqlError {
     #[error("Backup header could not be read or parsed for '{0}'")]
     MissingBackupHeader(String),
 
+    #[error("The backup in '{0}' is incomplete: SQL Server was interrupted while writing it")]
+    IncompleteBackup(String),
+
     #[error("SQL Server operation '{operation}' timed out after {timeout_secs}s{hint}", hint = db2worm_core::long_command_timeout_hint(*timeout_secs))]
     Timeout {
         operation: String,

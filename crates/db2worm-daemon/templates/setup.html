@@ -718,6 +718,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
               <span>{% if is_de %}Ich bestätige, dass auf diesem frischen Server <strong>kein konkurrierendes Backup-Tool</strong> (z. B. SqlBak, Veeam, SQL-Agent-Backup-Jobs) läuft. Bestehende TEST-Installationen wechseln über <em>Einstellungen → Vom Testbetrieb zum Produktivbetrieb</em>.{% else %}I confirm <strong>no competing backup tool</strong> (e.g., SqlBak, Veeam, SQL Agent backup jobs) is running on this fresh server. Existing TEST installations switch via <em>Settings → From Test to Production</em>.{% endif %}</span>
             </label>
           </div>
+          <div id="w1-leave-production-wrap" class="alert alert-warn hidden" style="margin-top:10px; margin-bottom:0;">
+            <label class="check-row">
+              <input id="w1_confirm_leave_production" type="checkbox" autocomplete="off" />
+              <span>{% if is_de %}Ja, den Produktivbetrieb beenden. DB2WORM sichert dann nur noch einmal täglich, ohne Zwischenstände und Protokolle.{% else %}Yes, leave production. DB2WORM then only backs up once a day, without DIFF and LOG backups.{% endif %}</span>
+            </label>
+          </div>
           <label class="check-row" style="margin-top:10px;">
             <input id="w1_start_now" type="checkbox" checked />
             <span>{% if is_de %}Erstes Backup direkt nach dem Speichern im Hintergrund starten{% else %}Start first backup in background right after saving{% endif %}</span>
@@ -756,6 +762,12 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <label class="check-row">
           <input id="w1_confirm_worm_space" type="checkbox" />
           <span><strong>{% if is_de %}Bestätigt: &ge;50 % des freien NAS-Kontingents werden WORM-gesperrt — jetzt aktivieren{% else %}Confirmed: &ge;50% of free NAS quota will be WORM-locked — activate now{% endif %}</strong></span>
+        </label>
+      </div>
+      <div id="w1-worm-weakened-wrap" class="alert alert-warn hidden" style="margin-top:12px;">
+        <label class="check-row">
+          <input id="w1_confirm_worm_weakened" type="checkbox" />
+          <span>{% if is_de %}<strong>Schwächere WORM-Sperre bestätigen:</strong> Neue Backups sind schlechter geschützt. Schon gesperrte behalten ihre Sperre.{% else %}<strong>Confirm the weaker WORM lock:</strong> New backups are less protected. Backups that are already locked keep their lock.{% endif %}</span>
         </label>
       </div>
       <div id="w1-apply-res" class="inline-result" role="status" aria-live="polite"></div>
@@ -1719,7 +1731,10 @@ ELSE
       pre.textContent = [
         'wal_level = replica',
         'archive_mode = on',
-        "archive_command = 'db2wormd archive-wal --config \"" + cfgPath + "\" --wal-path \"%p\" --wal-file \"%f\" --database \"" + dbLabel + "\"'"
+        // As installed on Linux: the user postgres may not read the files of DB2WORM.
+        cfgPath === '/etc/db2worm/db2worm.toml'
+          ? "# {% if is_de %}Vorher einmal auf diesem Server aufrufen{% else %}Run once on this server first{% endif %}: sudo db2worm wal-setup\narchive_command = 'sudo -n -u db2worm /usr/local/bin/db2worm archive-wal \"%f\" \"" + dbLabel + "\" < \"%p\"'"
+          : "archive_command = 'db2wormd archive-wal --config \"" + cfgPath + "\" --wal-path \"%p\" --wal-file \"%f\" --database \"" + dbLabel + "\"'"
       ].join('\n');
     }
   }
@@ -2221,6 +2236,7 @@ ELSE
     const mode = document.querySelector('input[name="w1_mode"]:checked')?.value || 'test';
     const wrap = document.getElementById('w1-cutover-confirm-wrap');
     if (wrap) wrap.classList.toggle('hidden', alreadyProd || mode !== 'production');
+    document.getElementById('w1-leave-production-wrap')?.classList.toggle('hidden', !alreadyProd || mode !== 'test');
     updateW1WormEstimate();
   }
 
@@ -2748,14 +2764,20 @@ ELSE
         telegram_chat_id: document.getElementById('w1_tg_chat').value,
         webhook_urls: document.getElementById('w1_webhooks').value,
         mode: document.querySelector('input[name="w1_mode"]:checked')?.value || 'test',
+        mode_shown: '{% if cfg_mode == "production" %}production{% else %}test{% endif %}',
+        confirm_leave_production: !!document.getElementById('w1_confirm_leave_production')?.checked,
         confirm_no_competing_backup_tool: !!document.getElementById('w1_confirm_no_competing')?.checked,
         worm_lock_days: Number(document.getElementById('w1_worm_lock_days')?.value || 0),
         quota_gb: Number(document.getElementById('w1_quota_gb')?.value || 0) || null,
         estimated_db_size_gb: Number(document.getElementById('w1_est_db_gb')?.value || 0) || null,
         confirm_worm_locked_space: !!document.getElementById('w1_confirm_worm_space')?.checked,
+        confirm_worm_lock_weakened: !!document.getElementById('w1_confirm_worm_weakened')?.checked,
         start_first_backup: !!document.getElementById('w1_start_now')?.checked
       });
       showBox('w1-apply-res', !!d.ok, d.summary || 'Done', ['server_role=' + d.server_role, 'op=' + d.operation_id]);
+      if (d.worm_lock_confirm_required) {
+        document.getElementById('w1-worm-weakened-wrap')?.classList.remove('hidden');
+      }
       if (d.worm_confirm_required) {
         const confirmWrap = document.getElementById('w1-worm-confirm-wrap');
         if (confirmWrap) confirmWrap.classList.remove('hidden');

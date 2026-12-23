@@ -236,9 +236,13 @@ jobs:
           $prevComputer = $env:COMPUTERNAME
           $env:COMPUTERNAME = "DB2WORM-Server"
           try {
-            .\target\release\db2wormd.exe init-config --force --output dist-win\db2worm.toml --data-dir "C:\ProgramData\DB2WORM\data"
+            .\target\release\db2wormd.exe init-config --force --output dist-win\db2worm.toml --data-dir "C:\ProgramData\DB2WORM\data" --time-zone-at-first-start
           } finally {
             $env:COMPUTERNAME = $prevComputer
+          }
+          # The service enters the time zone of the customer's server at its first start.
+          if (-not (Select-String -Path dist-win\db2worm.toml -Pattern '^timezone = ""' -Quiet)) {
+            throw "dist-win\db2worm.toml contains the time zone of the build machine"
           }
           # Verify embedded Win32 PE FileVersion so MSI MajorUpgrade (afterInstallExecute) always updates executables (#125).
           foreach ($exe in @("db2wormd.exe", "db2worm-restore.exe", "db2worm-watch.exe")) {
@@ -378,7 +382,9 @@ jobs:
           chmod +x dist-linux/install.sh dist-linux/db2worm dist-linux/7zz dist-linux/lzlab
           # Runs on the build machine what the service runs before its first LZLab backup.
           dist-linux/lzlab self-test
-          tar -czf "db2worm-${TAG}-linux-x64.tar.gz" -C dist-linux .
+          # As root, tar restores the owner: without these options the files would belong to the user
+          # who has the build machine's ID on the target server.
+          tar --owner=0 --group=0 --numeric-owner -czf "db2worm-${TAG}-linux-x64.tar.gz" -C dist-linux .
           tar_entries="$(tar -tzf "db2worm-${TAG}-linux-x64.tar.gz")"
           for req in LICENSE COMMERCIAL-LICENSE.md 7-Zip-License.txt install.sh db2worm lzlab LZLab-License.md LZLab-Third-Party-Notices.txt; do
             grep -qxE "(\./)?${req}" <<< "${tar_entries}" || { echo "Linux tarball missing ${req}" >&2; exit 1; }

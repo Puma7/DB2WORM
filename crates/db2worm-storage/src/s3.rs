@@ -38,7 +38,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 /// Connect timeout for establishing an S3 TLS/TCP session.
 const DEFAULT_S3_CONNECT_TIMEOUT_SECS: u64 = 30;
-/// Idle read timeout per HTTP chunk/response (bounded to 90 s so silent blackholes fail over and
+/// Idle read timeout per HTTP chunk/response except uploads (bounded to 90 s so silent blackholes fail over and
 /// retry cleanly instead of hanging for 5 minutes while still tolerating slow WAN parts).
 const DEFAULT_S3_READ_TIMEOUT_SECS: u64 = 90;
 /// Default S3 multipart part size (8 MiB: above AWS's 5 MiB minimum and bounded RAM, #27).
@@ -56,36 +56,78 @@ const S3_PART_PREFETCH_CHANNEL_CAPACITY: usize = 2;
 const MAX_CONFIGURED_S3_PART_BYTES: usize = 64 * 1024 * 1024;
 const MAX_S3_MULTIPART_PARTS: u64 = 10_000;
 
-static SHARED_S3_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+/// Slowest upload rate per request that is still accepted (16 KiB/s, about 0.8 Mbit/s for all
+/// [`S3_MULTIPART_CONCURRENCY`] parts together). Slower requests are retried, then fail.
+const MIN_S3_UPLOAD_BYTES_PER_SEC: u64 = 16 * 1024;
 
-fn s3_http_client_builder() -> reqwest::ClientBuilder {
+static SHARED_S3_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+static SHARED_S3_UPLOAD_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum S3ClientKind {
+    /// Metadata requests and downloads: idle read timeout.
+    General,
+    /// Requests with a large body. The read timeout of `reqwest` also runs while the body is being
+    /// sent, so it would cap the whole upload; [`s3_upload_timeout`] limits each request instead.
+    Upload,
+}
+
+/// Time limit for one upload request with a body of `body_bytes`.
+fn s3_upload_timeout(body_bytes: u64) -> Duration {
+    Duration::from_secs(
+        DEFAULT_S3_CONNECT_TIMEOUT_SECS
+            + DEFAULT_S3_READ_TIMEOUT_SECS
+            + body_bytes / MIN_S3_UPLOAD_BYTES_PER_SEC,
+    )
+}
+
+fn s3_http_client_builder(kind: S3ClientKind) -> reqwest::ClientBuilder {
     // Disable redirects (prevents credential/SSRF leakage, #43), enable TCP keepalive + TCP_NODELAY
     // for rapid blackhole detection and high WAN throughput, and cap idle sockets for low RAM.
-    reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(DEFAULT_S3_CONNECT_TIMEOUT_SECS))
-        .read_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(15))
         .tcp_keepalive_interval(Duration::from_secs(5))
         .tcp_keepalive_retries(3)
         .pool_max_idle_per_host(12)
-        .pool_idle_timeout(Duration::from_secs(90))
+        .pool_idle_timeout(Duration::from_secs(90));
+    match kind {
+        S3ClientKind::General => {
+            builder.read_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
+        }
+        // Keepalive probes stop while sent data is unacknowledged. Without this limit Linux would
+        // notice a dead connection in the middle of a part only after about 15 minutes.
+        #[cfg(target_os = "linux")]
+        S3ClientKind::Upload => {
+            builder.tcp_user_timeout(Duration::from_secs(DEFAULT_S3_READ_TIMEOUT_SECS))
+        }
+        #[cfg(not(target_os = "linux"))]
+        S3ClientKind::Upload => builder,
+    }
 }
 
-fn shared_s3_http_client() -> Result<reqwest::Client, StorageError> {
-    if let Some(client) = SHARED_S3_HTTP_CLIENT.get() {
+fn shared_s3_http_client(kind: S3ClientKind) -> Result<reqwest::Client, StorageError> {
+    let shared = match kind {
+        S3ClientKind::General => &SHARED_S3_HTTP_CLIENT,
+        S3ClientKind::Upload => &SHARED_S3_UPLOAD_CLIENT,
+    };
+    if let Some(client) = shared.get() {
         return Ok(client.clone());
     }
-    let built = s3_http_client_builder()
+    let built = s3_http_client_builder(kind)
         .build()
         .map_err(|e| StorageError::S3(format!("S3 HTTP client init failed: {e}")))?;
-    Ok(SHARED_S3_HTTP_CLIENT.get_or_init(|| built).clone())
+    Ok(shared.get_or_init(|| built).clone())
 }
 
-fn build_s3_http_client(ca_cert_path: Option<&Path>) -> Result<reqwest::Client, StorageError> {
+fn build_s3_http_client(
+    ca_cert_path: Option<&Path>,
+    kind: S3ClientKind,
+) -> Result<reqwest::Client, StorageError> {
     let Some(path) = ca_cert_path else {
-        return shared_s3_http_client();
+        return shared_s3_http_client(kind);
     };
     const MAX_CA_PEM_BYTES: u64 = 1024 * 1024;
     let meta = std::fs::metadata(path).map_err(|e| {
@@ -119,7 +161,7 @@ fn build_s3_http_client(ca_cert_path: Option<&Path>) -> Result<reqwest::Client, 
             path.display()
         )));
     }
-    let mut builder = s3_http_client_builder();
+    let mut builder = s3_http_client_builder(kind);
     for cert in certs {
         builder = builder.add_root_certificate(cert);
     }
@@ -266,6 +308,7 @@ pub fn extract_host_from_endpoint(endpoint: &str) -> Result<String, StorageError
 pub struct S3ObjectLockBackend {
     config: S3Config,
     http: reqwest::Client,
+    http_upload: reqwest::Client,
     endpoint: ParsedEndpoint,
     encoded_bucket: String,
     part_size: usize,
@@ -297,10 +340,13 @@ impl S3ObjectLockBackend {
                 .multipart_part_size_bytes
                 .min(MAX_CONFIGURED_S3_PART_BYTES)
         };
-        let http = build_s3_http_client(config.ca_cert_path.as_deref())?;
+        let ca_cert = config.ca_cert_path.as_deref();
+        let http = build_s3_http_client(ca_cert, S3ClientKind::General)?;
+        let http_upload = build_s3_http_client(ca_cert, S3ClientKind::Upload)?;
         Ok(Self {
             config,
             http,
+            http_upload,
             endpoint,
             encoded_bucket,
             part_size,
@@ -692,7 +738,11 @@ impl S3ObjectLockBackend {
         }
         // Convert Vec<u8> into a Bytes-backed RequestBuilder once so retries clone in O(1).
         let expected_bytes = data.len() as u64;
-        let base_req = self.http.put(&url).body(data);
+        let base_req = self
+            .http_upload
+            .put(&url)
+            .timeout(s3_upload_timeout(expected_bytes))
+            .body(data);
         let mut use_if_none_match = no_replace;
         let mut fallback_used = false;
         let mut budget = self.outage_budget();
@@ -970,7 +1020,7 @@ impl S3ObjectLockBackend {
                             ),
                             ("x-amz-checksum-sha256".to_string(), part_b64.clone()),
                         ];
-                        let http = self.http.clone();
+                        let http = self.http_upload.clone();
                         let uri_ref = uri.clone();
                         let host_header = self.endpoint.host_header.clone();
                         let region = self.config.region.clone();
@@ -979,7 +1029,10 @@ impl S3ObjectLockBackend {
                         let this_part_num = part_number;
                         // Convert `Vec<u8>` into a reusable `Bytes`-backed RequestBuilder once so
                         // outage retries clone in O(1) while re-signing fresh SigV4 timestamps.
-                        let base_req = http.put(&part_url).body(bytes);
+                        let base_req = http
+                            .put(&part_url)
+                            .timeout(s3_upload_timeout(part_len))
+                            .body(bytes);
                         in_flight.push(async move {
                             let mut part_budget = OutageBudget::new(outage_policy);
                             loop {
@@ -1292,11 +1345,44 @@ impl S3ObjectLockBackend {
                         )
                         .await?;
                         // S3 may return HTTP 200 OK with an XML `<Error>` payload on CompleteMultipartUpload (#120)!
-                        let complete_xml = final_resp.text().await.map_err(|e| {
-                            StorageError::S3(format!(
-                                "S3 CompleteMultipartUpload body read failed: {e}"
-                            ))
-                        })?;
+                        let complete_xml = match final_resp.text().await {
+                            Ok(xml) => xml,
+                            // S3 answers 200 before it is done and may already have stored the
+                            // object. Asking again tells: 404/412 leads to the check above.
+                            Err(err) => {
+                                if let Some(backoff) = complete_budget.next_delay() {
+                                    warn!(
+                                        path = %rel_dest,
+                                        error = %err,
+                                        attempt = complete_budget.consecutive_attempts(),
+                                        backoff_ms = backoff.as_millis() as u64,
+                                        "S3 CompleteMultipartUpload answer was cut off; retrying"
+                                    );
+                                    tokio::time::sleep(backoff).await;
+                                    continue;
+                                }
+                                if self
+                                    .is_upload_already_committed(
+                                        rel_dest,
+                                        total_bytes,
+                                        &uploaded_full_sha,
+                                    )
+                                    .await
+                                    .unwrap_or(false)
+                                {
+                                    info!(
+                                        path = %rel_dest,
+                                        total_bytes,
+                                        "Confirmed S3 object already committed with matching SHA-256 after a cut-off CompleteMultipartUpload answer"
+                                    );
+                                    throttle.finish(total_bytes);
+                                    return Ok(total_bytes);
+                                }
+                                return Err(StorageError::S3(format!(
+                                    "S3 CompleteMultipartUpload body read failed: {err}"
+                                )));
+                            }
+                        };
                         if matches!(
                             extract_s3_xml_error_code(&complete_xml).as_deref(),
                             Some("InternalError" | "SlowDown" | "ServiceUnavailable")
@@ -3802,21 +3888,21 @@ M2TZpbrIIBaQrhurZGM=
         let dir = tempfile::tempdir().expect("tempdir");
         let missing = dir.path().join("missing-ca.pem");
         assert!(matches!(
-            build_s3_http_client(Some(&missing)),
+            build_s3_http_client(Some(&missing), S3ClientKind::General),
             Err(StorageError::S3(_))
         ));
 
         let empty = dir.path().join("empty-ca.pem");
         std::fs::write(&empty, b"").expect("write empty");
         assert!(matches!(
-            build_s3_http_client(Some(&empty)),
+            build_s3_http_client(Some(&empty), S3ClientKind::General),
             Err(StorageError::S3(_))
         ));
 
         let invalid = dir.path().join("invalid-ca.pem");
         std::fs::write(&invalid, b"not a pem certificate").expect("write invalid");
         assert!(matches!(
-            build_s3_http_client(Some(&invalid)),
+            build_s3_http_client(Some(&invalid), S3ClientKind::General),
             Err(StorageError::S3(_))
         ));
 
@@ -4037,6 +4123,162 @@ M2TZpbrIIBaQrhurZGM=
             "uncommitted multipart upload must be aborted"
         );
         server.abort();
+    }
+
+    /// Mock S3 that needs `part_delay` for every `UploadPart`, stores the finished object and cuts
+    /// off the answer to every `CompleteMultipartUpload` that it accepted (later ones get 404).
+    async fn slow_cut_off_backend(
+        stored: Vec<u8>,
+        part_delay: Duration,
+        outage_tolerance_secs: u64,
+    ) -> (
+        S3ObjectLockBackend,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let completes = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&completes);
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let hits = Arc::clone(&hits);
+                let stored = stored.clone();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut needed = usize::MAX;
+                    while raw.len() < needed {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&tmp[..n]);
+                        if needed == usize::MAX
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&raw[..pos]).to_ascii_lowercase();
+                            let body: usize = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.strip_prefix("content-length:")?.trim().parse().ok()
+                                })
+                                .unwrap_or(0);
+                            needed = pos + 4 + body;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&raw).to_string();
+                    let line = head.lines().next().unwrap_or_default();
+                    let ok = |len: usize| {
+                        format!(
+                            "HTTP/1.1 200 OK\r\nETag: \"e\"\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                        )
+                        .into_bytes()
+                    };
+                    let resp = if line.starts_with("POST ") && line.contains("uploads=") {
+                        let xml = b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>";
+                        [ok(xml.len()), xml.to_vec()].concat()
+                    } else if line.starts_with("PUT ") {
+                        tokio::time::sleep(part_delay).await;
+                        ok(0)
+                    } else if line.starts_with("POST ") && hits.fetch_add(1, Ordering::SeqCst) == 0
+                    {
+                        // Promises 500 bytes, sends a few and closes the connection.
+                        [ok(500), b"<CompleteMulti".to_vec()].concat()
+                    } else if line.starts_with("HEAD ") {
+                        ok(stored.len())
+                    } else if line.starts_with("GET ") {
+                        [ok(stored.len()), stored].concat()
+                    } else {
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec()
+                    };
+                    let _ = sock.write_all(&resp).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        let backend = S3ObjectLockBackend::new(S3Config {
+            endpoint: format!("http://{addr}"),
+            region: "eu-central-1".to_string(),
+            bucket: "worm".to_string(),
+            prefix: "db2worm".to_string(),
+            access_key_id: "ak".to_string(),
+            secret_access_key: SecretString::new("sk".to_string()),
+            object_lock_mode: None,
+            retention_days: 0,
+            allow_insecure_http: true,
+            multipart_part_size_bytes: 1000,
+            ca_cert_path: None,
+            outage_tolerance_secs,
+        })
+        .expect("backend");
+        (backend, completes, server)
+    }
+
+    #[tokio::test]
+    async fn s3_cut_off_complete_answer_counts_as_stored_only_with_matching_content() {
+        use std::sync::atomic::Ordering;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.7z");
+        let ours = vec![0x33u8; 2400];
+        std::fs::write(&file, &ours).expect("write");
+        // Without and with an outage budget (the retry then gets 404 NoSuchUpload).
+        for (tolerance, expected_calls) in [(0, 1), (DEFAULT_OUTAGE_TOLERANCE_SECS, 2)] {
+            let (backend, completes, server) =
+                slow_cut_off_backend(ours.clone(), Duration::ZERO, tolerance).await;
+            let written = backend
+                .write_file_from_local(&file, "db/a.7z")
+                .await
+                .expect("the stored object matches");
+            assert_eq!(written, 2400);
+            assert_eq!(completes.load(Ordering::SeqCst), expected_calls);
+            server.abort();
+        }
+
+        let (backend, _, server) =
+            slow_cut_off_backend(vec![0x99u8; 2400], Duration::ZERO, 0).await;
+        backend
+            .write_file_from_local(&file, "db/a.7z")
+            .await
+            .expect_err("a foreign object must not count as stored");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn s3_slow_upload_is_not_cut_by_the_read_timeout() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("a.7z");
+        let ours = vec![0x33u8; 2400];
+        std::fs::write(&file, &ours).expect("write");
+        let (mut backend, _, server) =
+            slow_cut_off_backend(ours, Duration::from_millis(900), 0).await;
+        backend.http = s3_http_client_builder(S3ClientKind::General)
+            .read_timeout(Duration::from_millis(300))
+            .build()
+            .expect("client");
+        backend
+            .write_file_from_local(&file, "db/a.7z")
+            .await
+            .expect("a slow part may take longer than the read timeout");
+        backend
+            .write_bytes("db/b.json", b"{}")
+            .await
+            .expect("a slow PUT may take longer than the read timeout");
+        server.abort();
+
+        // 16 MiB parts pass at 16 KiB/s each, small objects still fail quickly.
+        assert_eq!(s3_upload_timeout(0), Duration::from_secs(120));
+        assert_eq!(
+            s3_upload_timeout(16 * 1024 * 1024),
+            Duration::from_secs(120 + 1024)
+        );
     }
 
     /// Mock S3 that stores the object on the first conditional write but answers 503, so that the

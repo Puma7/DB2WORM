@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::PlannedWatchAudit;
 use crate::audit::{
     AuditCounters, AuditedBucket, MAX_MANIFEST_BYTES, MAX_SCAN_DEPTH, SKIPPED_NAS_DIRS,
-    WatchAuditReport, WatchConfig, WatchError, build_active_checks, evaluate_inventory_and_plan,
-    is_backup_archive_filename, manifest_bucket_key, manifest_server_key, write_file_atomic,
+    ScrubBudget, WatchAuditReport, WatchConfig, WatchError, build_active_checks,
+    evaluate_inventory_and_plan, is_backup_archive_filename, manifest_bucket_key,
+    write_file_atomic,
 };
 
 /// Read-only S3 Object Lock target parameters for independent remote auditing in `db2worm-watch`.
@@ -138,6 +139,78 @@ fn eval_s3_lock_outcome(
     }
 }
 
+/// Clock difference tolerated between the backup server, which computes the end of the lock, and the
+/// storage, whose upload time the minimum is measured from.
+const MIN_LOCK_CLOCK_SKEW_MINUTES: i64 = 60;
+
+/// Upload facts of one object that its S3 Object Lock is judged by.
+struct LockExpectation<'a> {
+    cfg: &'a WatchConfig,
+    /// End of the lock according to the manifest. The backup server writes it, so it cannot reveal
+    /// a lock that this server made too short.
+    manifest_until: Option<DateTime<Utc>>,
+    created_at_utc: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+}
+
+impl LockExpectation<'_> {
+    /// Returns whether the object is locked now, and the problem with its lock if there is one.
+    /// `uploaded_at` is the time the storage recorded, which the backup server cannot backdate.
+    fn check(
+        &self,
+        subject: &str,
+        status: Option<ArtifactWormStatus>,
+        uploaded_at: Option<DateTime<Utc>>,
+    ) -> (bool, Option<String>) {
+        let live_until = status.as_ref().and_then(|s| s.retain_until_utc);
+        let outcome = eval_s3_lock_outcome(status, self.manifest_until, self.now_utc);
+        let locked = matches!(outcome, S3LockOutcome::ActiveCompliance { .. });
+        if let S3LockOutcome::Unprotected { detail } = outcome {
+            let past_grace = is_past_worm_grace(
+                self.now_utc,
+                self.created_at_utc,
+                self.cfg.worm_lock_grace_minutes,
+            );
+            let problem = past_grace.then(|| {
+                format!(
+                    "{subject} is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
+                    self.cfg.worm_lock_grace_minutes
+                )
+            });
+            return (false, problem);
+        }
+        let problem = self
+            .below_minimum_msg(subject, live_until, uploaded_at)
+            .or_else(|| {
+                lock_deadline_shortened_msg(subject, self.manifest_until, live_until, self.now_utc)
+            });
+        (locked, problem)
+    }
+
+    /// Reports a lock shorter than the watcher's own minimum until that minimum is over.
+    fn below_minimum_msg(
+        &self,
+        subject: &str,
+        live_until: Option<DateTime<Utc>>,
+        uploaded_at: Option<DateTime<Utc>>,
+    ) -> Option<String> {
+        let min_until = self
+            .cfg
+            .min_worm_lock_until(uploaded_at.unwrap_or(self.created_at_utc))?;
+        let live_until = live_until?;
+        (self.now_utc < min_until
+            && live_until + Duration::minutes(MIN_LOCK_CLOCK_SKEW_MINUTES) < min_until)
+            .then(|| {
+                format!(
+                    "{subject} S3 Object Lock ends too early ({}): this watcher requires at least {} days, until {}. If nobody shortened the lock on purpose, check the backup server for unauthorized access",
+                    live_until.to_rfc3339(),
+                    self.cfg.min_worm_lock_days,
+                    min_until.to_rfc3339()
+                )
+            })
+    }
+}
+
 fn is_past_worm_grace(
     now_utc: DateTime<Utc>,
     created_at_utc: DateTime<Utc>,
@@ -233,7 +306,7 @@ pub async fn run_s3_audit_planned(
 /// Independent S3 Object Lock audit with cooperative shutdown cancellation.
 /// Connects strictly read-only (`object_lock_mode: None, retention_days: 0`), verifying manifests,
 /// archive sizes, optional streaming SHA-256 scrubs, LZLab parity sidecars, MS SQL LSN chains,
-/// and live `HeadObject` Compliance lock headers when `cfg.require_worm_locked` is enabled.
+/// and live `HeadObject` Compliance lock headers when `cfg.checks_worm_locks()` is enabled.
 pub async fn run_s3_audit_planned_with_cancel(
     cfg: &WatchConfig,
     s3: &WatchS3Config,
@@ -322,7 +395,9 @@ pub async fn run_remote_audit_planned_with_cancel(
         active_checks.push("s3_skip_sha256_scrub".to_string());
     }
 
-    let files = collect_remote_files(backend, &root_prefix, cancel).await?;
+    let mut files = collect_remote_files(backend, &root_prefix, cancel).await?;
+    // Never checked first, then the oldest check, so that a time limit reaches every archive.
+    files.sort_by_cached_key(|(rel, _)| cache.entries.get(rel).map(|e| e.verified_at_epoch));
     let file_index: HashMap<&str, &RemoteEntry> = files
         .iter()
         .map(|(rel, entry)| (rel.as_str(), entry))
@@ -334,7 +409,7 @@ pub async fn run_remote_audit_planned_with_cancel(
     let mut manifest_referenced_archives: HashSet<String> = HashSet::new();
     let mut discovered_archives: Vec<(String, DateTime<Utc>)> = Vec::new();
     let mut by_db: BTreeMap<String, AuditedBucket> = BTreeMap::new();
-    let mut latest_server_free_by_server: BTreeMap<String, (DateTime<Utc>, u64)> = BTreeMap::new();
+    let mut scrub_budget = ScrubBudget::new(cfg);
 
     let scrub_ttl_secs = cfg.verify_scrub_ttl_hours.saturating_mul(3600);
     let now_epoch = now_utc.timestamp();
@@ -435,35 +510,22 @@ pub async fn run_remote_audit_planned_with_cancel(
             manifest_referenced_archives.insert(join_rel(parent_dir, &sc.file_name));
         }
 
-        let past_grace = is_past_worm_grace(
+        let lock_expectation = LockExpectation {
+            cfg,
+            manifest_until: manifest.worm_lock_until_utc,
+            created_at_utc: manifest.created_at_utc,
             now_utc,
-            manifest.created_at_utc,
-            cfg.worm_lock_grace_minutes,
-        );
+        };
 
-        if cfg.require_worm_locked {
+        if cfg.checks_worm_locks() {
             match await_cancellable(cancel, backend.verify_artifact_lock_status(rel_key)).await {
                 Ok(Ok(status)) => {
-                    match eval_s3_lock_outcome(status, manifest.worm_lock_until_utc, now_utc) {
-                        S3LockOutcome::ActiveCompliance { retain_until } => {
-                            if let Some(msg) = lock_deadline_shortened_msg(
-                                &format!("Manifest '{rel_key}'"),
-                                manifest.worm_lock_until_utc,
-                                Some(retain_until),
-                                now_utc,
-                            ) {
-                                problems.push(msg);
-                            }
-                        }
-                        S3LockOutcome::MaturedCompliance => {}
-                        S3LockOutcome::Unprotected { detail } if past_grace => {
-                            problems.push(format!(
-                                "Manifest '{rel_key}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
-                                cfg.worm_lock_grace_minutes
-                            ));
-                        }
-                        S3LockOutcome::Unprotected { .. } => {}
-                    }
+                    let (_, problem) = lock_expectation.check(
+                        &format!("Manifest '{rel_key}'"),
+                        status,
+                        entry.modified_at_utc,
+                    );
+                    problems.extend(problem);
                 }
                 Ok(Err(StorageError::NotFound(_))) => {
                     problems.push(format!(
@@ -494,31 +556,19 @@ pub async fn run_remote_audit_planned_with_cancel(
         };
 
         // Live S3 Object Lock verification on the archive object (never stale-cached).
-        if cfg.require_worm_locked {
+        if cfg.checks_worm_locks() {
             match await_cancellable(cancel, backend.verify_artifact_lock_status(&archive_rel)).await
             {
                 Ok(Ok(status)) => {
-                    match eval_s3_lock_outcome(status, manifest.worm_lock_until_utc, now_utc) {
-                        S3LockOutcome::ActiveCompliance { retain_until } => {
-                            counters.worm_immutable_archives += 1;
-                            if let Some(msg) = lock_deadline_shortened_msg(
-                                &format!("Archive '{}'", manifest.archive_file_name),
-                                manifest.worm_lock_until_utc,
-                                Some(retain_until),
-                                now_utc,
-                            ) {
-                                problems.push(msg);
-                            }
-                        }
-                        S3LockOutcome::MaturedCompliance => {}
-                        S3LockOutcome::Unprotected { detail } if past_grace => {
-                            problems.push(format!(
-                                "Archive '{}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
-                                manifest.archive_file_name, cfg.worm_lock_grace_minutes
-                            ));
-                        }
-                        S3LockOutcome::Unprotected { .. } => {}
+                    let (locked, problem) = lock_expectation.check(
+                        &format!("Archive '{}'", manifest.archive_file_name),
+                        status,
+                        arch_entry.modified_at_utc,
+                    );
+                    if locked {
+                        counters.worm_immutable_archives += 1;
                     }
+                    problems.extend(problem);
                 }
                 Ok(Err(StorageError::NotFound(_))) => {
                     problems.push(format!(
@@ -542,6 +592,12 @@ pub async fn run_remote_audit_planned_with_cancel(
         }
 
         let arch_mod_ms = arch_entry.modified_at_utc.map(|t| t.timestamp_millis());
+        let is_fresh = |c: &CachedRemoteDigest| {
+            scrub_ttl_secs > 0
+                && now_epoch >= c.verified_at_epoch
+                && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
+        };
+        let scrub_allowed = scrub_budget.allows_next();
         // Extract owned cached digest BEFORE any mutable cache invalidation below so borrows stay disjoint.
         let cached_digest = if arch_entry.size_bytes == manifest.archive_size_bytes {
             cache
@@ -551,11 +607,9 @@ pub async fn run_remote_audit_planned_with_cancel(
                     c.archive_file_name == manifest.archive_file_name
                         && c.size_bytes == arch_entry.size_bytes
                         && c.modified_epoch_ms == arch_mod_ms
-                        && scrub_ttl_secs > 0
-                        && now_epoch >= c.verified_at_epoch
-                        && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
+                        && (!scrub_allowed || is_fresh(c))
                 })
-                .map(|c| c.computed_sha256.clone())
+                .map(|c| (c.computed_sha256.clone(), is_fresh(c)))
         } else {
             None
         };
@@ -573,9 +627,16 @@ pub async fn run_remote_audit_planned_with_cancel(
 
         let actual_sha = if archive_corrupt_reason.is_some() || skip_sha256_scrub {
             None
-        } else if let Some(sha) = cached_digest {
+        } else if let Some((sha, fresh)) = cached_digest {
+            counters.scrub_pending += usize::from(!fresh);
             Some(sha)
+        } else if !scrub_allowed {
+            // New or changed: without a cache entry it comes first in the next audit.
+            counters.scrub_pending += 1;
+            cache_dirty |= cache.entries.remove(rel_key).is_some();
+            None
         } else {
+            let started = std::time::Instant::now();
             match await_cancellable(cancel, backend.compute_remote_sha256(&archive_rel)).await {
                 Ok(Ok((sha, streamed_len))) => {
                     if streamed_len != manifest.archive_size_bytes {
@@ -597,6 +658,9 @@ pub async fn run_remote_audit_planned_with_cancel(
                             },
                         );
                         cache_dirty = true;
+                        if scrub_budget.hashed(started) {
+                            persist_cache_if_dirty(&cache_path, &cache, true);
+                        }
                         Some(sha)
                     }
                 }
@@ -642,7 +706,7 @@ pub async fn run_remote_audit_planned_with_cancel(
             match file_index.get(sidecar_rel.as_str()).copied() {
                 Some(sc_entry) => {
                     let mut sidecar_missing = false;
-                    if cfg.require_worm_locked {
+                    if cfg.checks_worm_locks() {
                         match await_cancellable(
                             cancel,
                             backend.verify_artifact_lock_status(&sidecar_rel),
@@ -650,36 +714,17 @@ pub async fn run_remote_audit_planned_with_cancel(
                         .await
                         {
                             Ok(Ok(status)) => {
-                                match eval_s3_lock_outcome(
+                                let (_, problem) = lock_expectation.check(
+                                    &format!(
+                                        "Degraded parity protection for '{}': recovery sidecar '{}'",
+                                        manifest.archive_file_name, sc.file_name
+                                    ),
                                     status,
-                                    manifest.worm_lock_until_utc,
-                                    now_utc,
-                                ) {
-                                    S3LockOutcome::ActiveCompliance { retain_until } => {
-                                        if let Some(msg) = lock_deadline_shortened_msg(
-                                            &format!(
-                                                "Degraded parity protection for '{}': recovery sidecar '{}'",
-                                                manifest.archive_file_name, sc.file_name
-                                            ),
-                                            manifest.worm_lock_until_utc,
-                                            Some(retain_until),
-                                            now_utc,
-                                        ) {
-                                            sidecar_degraded = true;
-                                            problems.push(msg);
-                                        }
-                                    }
-                                    S3LockOutcome::MaturedCompliance => {}
-                                    S3LockOutcome::Unprotected { detail } if past_grace => {
-                                        sidecar_degraded = true;
-                                        problems.push(format!(
-                                            "Degraded parity protection for '{}': recovery sidecar '{}' is NOT S3 Object Lock COMPLIANCE-protected ({detail}) after {} min grace period",
-                                            manifest.archive_file_name,
-                                            sc.file_name,
-                                            cfg.worm_lock_grace_minutes
-                                        ));
-                                    }
-                                    S3LockOutcome::Unprotected { .. } => {}
+                                    sc_entry.modified_at_utc,
+                                );
+                                if let Some(msg) = problem {
+                                    sidecar_degraded = true;
+                                    problems.push(msg);
                                 }
                             }
                             Ok(Err(StorageError::NotFound(_))) => {
@@ -727,14 +772,18 @@ pub async fn run_remote_audit_planned_with_cancel(
                                 c.archive_file_name == sc.file_name
                                     && c.size_bytes == sc_entry.size_bytes
                                     && c.modified_epoch_ms == sc_mod_ms
-                                    && scrub_ttl_secs > 0
-                                    && now_epoch >= c.verified_at_epoch
-                                    && (now_epoch - c.verified_at_epoch) < scrub_ttl_secs
+                                    && (!scrub_allowed || is_fresh(c))
                             })
-                            .map(|c| c.computed_sha256.clone());
-                        let sc_sha_opt = if let Some(sha) = sc_cached_digest {
+                            .map(|c| (c.computed_sha256.clone(), is_fresh(c)));
+                        // Checked together with its archive, so that it cannot fall behind.
+                        let sc_sha_opt = if let Some((sha, fresh)) = sc_cached_digest {
+                            counters.scrub_pending += usize::from(!fresh);
                             Some(sha)
+                        } else if !scrub_allowed {
+                            counters.scrub_pending += 1;
+                            None
                         } else {
+                            let started = std::time::Instant::now();
                             match await_cancellable(
                                 cancel,
                                 backend.compute_remote_sha256(&sidecar_rel),
@@ -753,6 +802,9 @@ pub async fn run_remote_audit_planned_with_cancel(
                                         },
                                     );
                                     cache_dirty = true;
+                                    if scrub_budget.hashed(started) {
+                                        persist_cache_if_dirty(&cache_path, &cache, true);
+                                    }
                                     Some(sha)
                                 }
                                 Ok(Err(err)) => {
@@ -810,17 +862,6 @@ pub async fn run_remote_audit_planned_with_cancel(
             continue;
         }
 
-        let server_key = manifest_server_key(&manifest);
-        match latest_server_free_by_server.get(&server_key) {
-            Some((ts, _)) if *ts >= manifest.created_at_utc => {}
-            _ => {
-                latest_server_free_by_server.insert(
-                    server_key,
-                    (manifest.created_at_utc, manifest.server_free_bytes),
-                );
-            }
-        }
-
         let (bucket_key, display_name) = manifest_bucket_key(&manifest);
         let engine = manifest.engine;
         by_db
@@ -867,7 +908,6 @@ pub async fn run_remote_audit_planned_with_cancel(
         active_checks,
         problems,
         &by_db,
-        &latest_server_free_by_server,
     )
 }
 
@@ -1244,6 +1284,133 @@ mod tests {
                 .contains(&"s3_skip_sha256_scrub".to_string())
         );
         assert_eq!(backend.sha_call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn s3_scrub_limit_leaves_the_rest_for_the_next_audit() {
+        let dir = tempdir().unwrap();
+        let now = Utc::now();
+        let backend = MockS3Backend::default();
+        for db in ["a", "b"] {
+            let archive = format!("payload-{db}").into_bytes();
+            let sidecar = b"sidecar".to_vec();
+            let created = now - Duration::minutes(5);
+            let manifest = make_manifest(
+                db,
+                "x.7z",
+                &archive,
+                created,
+                None,
+                Some(make_sidecar("x.7z.lzf", &sidecar)),
+            );
+            let json = manifest.to_pretty_json().unwrap().into_bytes();
+            backend.put(&format!("{db}/FULL/x.7z"), archive, created, None);
+            backend.put(&format!("{db}/FULL/x.7z.lzf"), sidecar, created, None);
+            backend.put(
+                &format!("{db}/FULL/x.7z.manifest.json"),
+                json,
+                created,
+                None,
+            );
+        }
+        let cfg = WatchConfig {
+            state_dir: dir.path().to_path_buf(),
+            max_full_age_hours: 10_000,
+            // Used up by the first archive; its sidecar belongs to it.
+            scrub_time_limit: Some(std::time::Duration::from_nanos(1)),
+            ..WatchConfig::default()
+        };
+        let later = now + Duration::hours(200);
+        for (at, pending, sha_calls) in [(now, 2, 2), (now, 0, 4), (later, 2, 6), (later, 0, 8)] {
+            let audit = run_remote_audit_planned_with_cancel(
+                &cfg, &backend, TEST_SCOPE, "", false, at, None,
+            );
+            let report = audit.await.unwrap().report;
+            assert!(report.healthy, "{:?}", report.problems);
+            assert_eq!(report.scrub_pending, pending);
+            assert_eq!(backend.sha_call_count(), sha_calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn s3_audit_flags_locks_below_the_minimum_even_when_the_manifest_agrees() {
+        let now = Utc::now();
+        let uploaded = now - Duration::hours(3);
+        let audit = |lock_until: DateTime<Utc>, created: DateTime<Utc>, min_days: u32, at| async move {
+            let dir = tempdir().unwrap();
+            let backend = MockS3Backend::default();
+            let arch = b"archive-payload".to_vec();
+            let sc_bytes = b"sidecar-payload".to_vec();
+            let manifest = make_manifest(
+                "db1",
+                "db.7z",
+                &arch,
+                created,
+                Some(lock_until),
+                Some(make_sidecar("db.7z.lzf", &sc_bytes)),
+            );
+            let manifest_bytes = manifest.to_pretty_json().unwrap().into_bytes();
+            for (name, bytes) in [
+                ("db.7z", arch),
+                ("db.7z.manifest.json", manifest_bytes),
+                ("db.7z.lzf", sc_bytes),
+            ] {
+                backend.put(
+                    &format!("DB2WORM/db1/FULL/{name}"),
+                    bytes,
+                    uploaded,
+                    compliance_lock(lock_until),
+                );
+            }
+            let cfg = WatchConfig {
+                state_dir: dir.path().to_path_buf(),
+                min_worm_lock_days: min_days,
+                ..WatchConfig::default()
+            };
+            run_remote_audit_planned_with_cancel(
+                &cfg, &backend, TEST_SCOPE, "DB2WORM", true, at, None,
+            )
+            .await
+            .unwrap()
+            .report
+        };
+        let too_early = |problems: &[String]| {
+            problems
+                .iter()
+                .filter(|p| p.contains("ends too early"))
+                .count()
+        };
+
+        // A taken-over server locks for one day and writes the same date into the manifest.
+        let short = uploaded + Duration::days(1);
+        let rep = audit(short, uploaded, 30, now).await;
+        assert!(!rep.healthy);
+        assert_eq!(too_early(&rep.problems), 3, "{:?}", rep.problems);
+        assert_eq!(rep.degraded_sidecars, 1);
+        assert!(rep.active_checks.contains(&"min_worm_lock=30d".to_string()));
+
+        // Backdating the manifest does not help: the storage's own upload time counts.
+        let rep = audit(short, uploaded - Duration::days(40), 30, now).await;
+        assert_eq!(too_early(&rep.problems), 3, "{:?}", rep.problems);
+
+        // The alarm stays after the short lock has run out, until the minimum is over.
+        let rep = audit(short, uploaded, 30, uploaded + Duration::days(10)).await;
+        assert_eq!(too_early(&rep.problems), 3, "{:?}", rep.problems);
+        let rep = audit(short, uploaded, 30, uploaded + Duration::days(31)).await;
+        assert_eq!(too_early(&rep.problems), 0, "{:?}", rep.problems);
+
+        // Without a minimum the watcher only has the manifest to compare with.
+        let rep = audit(short, uploaded, 0, now).await;
+        assert_eq!(too_early(&rep.problems), 0, "{:?}", rep.problems);
+
+        // A full lock passes, also when the server clock runs slightly behind the storage.
+        let slow_clock = uploaded + Duration::days(30) - Duration::minutes(59);
+        let rep = audit(slow_clock, uploaded, 30, now).await;
+        assert!(rep.healthy, "{:?}", rep.problems);
+        assert_eq!(rep.worm_immutable_archives, 1);
+        let too_short = uploaded + Duration::days(30) - Duration::minutes(61);
+        let rep = audit(too_short, uploaded, 30, now).await;
+        assert_eq!(too_early(&rep.problems), 3, "{:?}", rep.problems);
     }
 
     #[tokio::test]

@@ -1426,6 +1426,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -1443,6 +1444,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -1460,6 +1462,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -1477,6 +1480,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -1494,6 +1498,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -1510,7 +1515,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
     std::fs::create_dir_all(&legacy_diff).unwrap();
     std::fs::write(legacy_diff.join("legacydiff_DIFF.bak"), b"diff").unwrap();
 
-    // 4. Orphaned regular LOG with marker -> MUST be preserved!
+    // 4. Regular LOG run that ended before SQL Server wrote a file -> cleaned, nothing to lose
     let regular_log = staging.join(mk_name("logdb"));
     std::fs::create_dir_all(&regular_log).unwrap();
     std::fs::write(
@@ -1521,6 +1526,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -1538,6 +1544,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -1603,6 +1610,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -1613,8 +1621,8 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
 
     let removed = cleanup_stale_staging_dirs(&data_dir, std::slice::from_ref(&custom_staging));
     assert_eq!(
-        removed, 5,
-        "expected COPY_ONLY FULL, PG FULL, DIFF, legacy DIFF, and custom COPY_ONLY FULL cleaned"
+        removed, 6,
+        "expected COPY_ONLY FULL, PG FULL, DIFF, legacy DIFF, empty LOG, and custom COPY_ONLY FULL cleaned"
     );
     assert!(!copy_only_full_dir.exists());
     assert!(!pg_full_dir.exists());
@@ -1624,7 +1632,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
     assert!(regular_mssql_full_dir.exists());
     assert!(upgraded_diff_to_full.exists());
     assert!(legacy_full.exists());
-    assert!(regular_log.exists());
+    assert!(!regular_log.exists());
     assert!(trn_dir.exists());
     assert!(attention_dir.exists());
     assert!(pending_dir.exists());
@@ -1642,6 +1650,7 @@ async fn cleanup_stale_staging_dirs_cleans_orphaned_full_diff_and_preserves_logs
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: None,
+            owner: None,
         })
         .unwrap(),
     )
@@ -2113,6 +2122,7 @@ async fn early_native_cleanup_deletes_bak_before_worm_upload_and_preserves_pendi
             operation_id: OperationId::new(),
             created_at_utc: Utc::now(),
             engine: Some(DatabaseEngine::PostgreSql),
+            owner: None,
         })
         .unwrap(),
     )

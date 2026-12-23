@@ -338,6 +338,10 @@ pub struct DaemonConfig {
     pub jobs: Vec<BackupJobConfig>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restore_tasks: Vec<RestoreMirrorTaskConfig>,
+    /// Databases that deliberately have no backup, so nothing points them out:
+    /// `connection-id/database`, or just the name for every server.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignored_databases: Vec<String>,
     #[serde(default)]
     pub updates: UpdateConfig,
     /// Overrides for the bundled LZLab program (`.lzl` archives and `.lzf` repair data).
@@ -533,6 +537,7 @@ impl Default for DaemonConfig {
             connections: Vec::new(),
             jobs: Vec::new(),
             restore_tasks: Vec::new(),
+            ignored_databases: Vec::new(),
             updates: UpdateConfig::default(),
             lzlab: LzLabDaemonConfig::default(),
             watcher_status_path: None,
@@ -613,6 +618,17 @@ impl DaemonConfig {
         if self.is_unused() {
             self.server.schedule_time_basis = ScheduleTimeBasis::Local;
         }
+    }
+
+    /// Enters the time zone of this machine when the configuration of an installer left it empty and
+    /// nothing is planned yet. Otherwise an empty zone keeps meaning UTC.
+    #[must_use]
+    pub fn fill_empty_time_zone(&mut self) -> bool {
+        let fill = self.server.timezone.trim().is_empty() && self.is_unused();
+        if fill {
+            self.server.timezone = crate::local_time::system_time_zone_name();
+        }
+        fill
     }
 
     /// Whether the vault entry `key` encrypts archives (the default key or one chosen in a job).
@@ -1074,6 +1090,43 @@ mod tests {
     use db2worm_notify::{SmtpConfig, SmtpTlsMode};
 
     use super::*;
+
+    #[test]
+    fn only_an_unused_server_gets_the_time_zone_of_the_machine() {
+        let mut cfg = DaemonConfig::default();
+        cfg.server.timezone = "Europe/Berlin".to_string();
+        assert!(!cfg.fill_empty_time_zone());
+        assert_eq!(cfg.server.timezone, "Europe/Berlin");
+        cfg.server.timezone = String::new();
+        assert!(cfg.fill_empty_time_zone());
+        assert_eq!(
+            cfg.server.timezone,
+            crate::local_time::system_time_zone_name()
+        );
+        // With plans, an empty zone keeps its meaning (UTC).
+        cfg.server.timezone = String::new();
+        cfg.jobs.push(crate::jobs::BackupJobConfig::default());
+        assert!(!cfg.fill_empty_time_zone());
+        assert!(cfg.server.timezone.is_empty());
+    }
+
+    #[test]
+    fn saving_the_time_zone_keeps_a_relative_data_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db2worm.toml");
+        let mut cfg = DaemonConfig {
+            data_dir: PathBuf::from("data"),
+            ..Default::default()
+        };
+        cfg.server.timezone = String::new();
+        cfg.save(&path).unwrap();
+        let running = crate::load_service_config(&path).unwrap();
+        assert_eq!(running.data_dir, dir.path().join("data"));
+        let saved = DaemonConfig::load(&path).unwrap();
+        assert_eq!(saved.data_dir, PathBuf::from("data"));
+        assert_eq!(saved.server.timezone, running.server.timezone);
+        assert!(!saved.server.timezone.is_empty());
+    }
 
     #[test]
     fn an_unused_server_schedules_in_its_own_time_zone() {
