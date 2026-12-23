@@ -94,9 +94,12 @@ struct Cli {
     /// Minimum free GiB reported by the database server staging volume before raising a low-disk alert (0 disables).
     #[arg(long, env = "DB2WORM_MIN_SERVER_FREE_GB", default_value_t = 50)]
     min_server_free_gb: u64,
-    /// Hours before cached SHA-256 scrub digests are re-hashed from NAS disk (0 = re-hash every run).
-    #[arg(long, env = "DB2WORM_SCRUB_TTL_HOURS", default_value_t = 168)]
-    scrub_ttl_hours: i64,
+    /// Hours before an archive is read again and compared with its checksum (0 = in every run). Default: 24 on a NAS, 168 on S3, where reading can cost egress fees.
+    #[arg(long, env = "DB2WORM_SCRUB_TTL_HOURS")]
+    scrub_ttl_hours: Option<i64>,
+    /// Longest time in hours that an archive may stay without such a check before the watcher raises an alarm (0 = no alarm). Must not be shorter than the hours above. Default: two days more than those.
+    #[arg(long, env = "DB2WORM_SCRUB_MAX_AGE_HOURS")]
+    scrub_max_age_hours: Option<i64>,
     /// Longest time one audit spends on re-hashing archives, in minutes (0 = no limit). The rest follows in the next audit. Default: 15 with an interval, 120 for a single run.
     #[arg(long, env = "DB2WORM_SCRUB_MAX_MINUTES")]
     scrub_max_minutes: Option<u64>,
@@ -160,6 +163,25 @@ struct Cli {
 fn scrub_time_limit(cli_minutes: Option<u64>, interval_secs: u64) -> Option<Duration> {
     let minutes = cli_minutes.unwrap_or(if interval_secs == 0 { 120 } else { 15 });
     (minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60)))
+}
+
+/// Hours after which contents are checked again, and hours without a check that raise an alarm.
+fn scrub_hours(cli: &Cli, is_s3: bool) -> Result<(i64, i64), String> {
+    let ttl = cli
+        .scrub_ttl_hours
+        .unwrap_or(if is_s3 { 168 } else { 24 })
+        .max(0);
+    let max_age = match cli.scrub_max_age_hours {
+        None => ttl.saturating_add(48),
+        Some(hours) if hours <= 0 => 0,
+        Some(hours) if hours < ttl => {
+            return Err(format!(
+                "--scrub-max-age-hours ({hours}) must not be shorter than --scrub-ttl-hours ({ttl}): archives would count as overdue before their next check"
+            ));
+        }
+        Some(hours) => hours,
+    };
+    Ok((ttl, max_age))
 }
 
 fn parse_smtp_tls_mode(raw: &str) -> SmtpTlsMode {
@@ -439,6 +461,9 @@ async fn handle_fatal_audit_error(
         orphaned_archives: 0,
         degraded_sidecars: 0,
         scrub_pending: 0,
+        scrub_overdue: 0,
+        oldest_check_at_utc: None,
+        contents_not_checked: false,
         total_used_bytes: 0,
         active_checks: vec!["fatal_error".to_string()],
         problems: problems.clone(),
@@ -502,8 +527,10 @@ async fn main() -> ExitCode {
     let locale = Locale::parse_or_default(&cli.lang);
     let interval_secs = cli.interval_secs;
     let smtp = build_smtp_config(&cli);
-    let s3_cfg = match build_s3_config(&cli) {
-        Ok(cfg) => cfg,
+    let config = build_s3_config(&cli)
+        .and_then(|s3_cfg| scrub_hours(&cli, s3_cfg.is_some()).map(|hours| (s3_cfg, hours)));
+    let (s3_cfg, (scrub_ttl_hours, scrub_max_age_hours)) = match config {
+        Ok(config) => config,
         Err(detail) => {
             let op_id = OperationId::new();
             let actionable = ActionableError::new(
@@ -537,7 +564,8 @@ async fn main() -> ExitCode {
         require_worm_locked: cli.require_worm_locked,
         worm_lock_grace_minutes: cli.worm_lock_grace_minutes.max(0),
         min_worm_lock_days: cli.min_worm_lock_days,
-        verify_scrub_ttl_hours: cli.scrub_ttl_hours.max(0),
+        verify_scrub_ttl_hours: scrub_ttl_hours,
+        scrub_max_age_hours,
         scrub_time_limit: scrub_time_limit(cli.scrub_max_minutes, interval_secs),
         diff_daytime_start_hour_utc: cli.diff_daytime_start_hour.min(23),
         diff_daytime_end_hour_utc: cli.diff_daytime_end_hour.min(23),
@@ -1755,6 +1783,8 @@ mod tests {
             backup_root: nas,
             state_dir: tmp.path().join("state"),
             max_full_age_hours: 10_000,
+            verify_scrub_ttl_hours: 168,
+            scrub_max_age_hours: 0,
             ..Default::default()
         };
         let none = WatchConfig {
@@ -1801,6 +1831,105 @@ mod tests {
         let waiting = run_nas_audit(&none, later).unwrap();
         assert_eq!(waiting.problems, found.problems);
         assert_eq!(waiting.scrub_pending, 2);
+    }
+
+    #[test]
+    fn contents_are_checked_daily_and_a_check_that_falls_behind_raises_an_alarm() {
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        write_backup(&nas, "a", BackupKind::Full, "a.lzl", b"aaaa", None);
+        let cfg = WatchConfig {
+            backup_root: nas,
+            state_dir: tmp.path().join("state"),
+            max_full_age_hours: 10_000,
+            ..Default::default()
+        };
+        let stuck = WatchConfig {
+            scrub_time_limit: Some(Duration::ZERO),
+            ..cfg.clone()
+        };
+        let start = Utc::now();
+        let at = |hours: i64| start + chrono::Duration::hours(hours);
+        let same_second = |a: Option<chrono::DateTime<Utc>>, b: chrono::DateTime<Utc>| {
+            assert_eq!(a.map(|t| t.timestamp()), Some(b.timestamp()));
+        };
+
+        // Never checked: counts from when the watcher first saw it.
+        for hours in [0, 30, 72] {
+            let report = run_nas_audit(&stuck, at(hours)).unwrap();
+            assert!(report.healthy, "{hours} h: {:?}", report.problems);
+            assert_eq!((report.scrub_pending, report.scrub_overdue), (1, 0));
+            same_second(report.oldest_check_at_utc, start);
+        }
+        let late = run_nas_audit(&stuck, at(73)).unwrap();
+        assert!(!late.healthy);
+        assert_eq!(
+            (late.scrub_overdue, late.alert_decision.as_str()),
+            (1, "send_new_alert")
+        );
+        // The same alarm is not sent again with every audit.
+        let still_late = run_nas_audit(&stuck, at(74)).unwrap();
+        assert_eq!(still_late.alert_decision, "suppress_duplicate");
+        let checked = run_nas_audit(&cfg, at(75)).unwrap();
+        assert!(checked.healthy, "{:?}", checked.problems);
+        assert_eq!(checked.alert_decision, "send_recovery");
+        same_second(checked.oldest_check_at_utc, at(75));
+
+        // Damage that changes neither size nor times is found with the next daily check.
+        let cache_path = cfg.state_dir.join("verified_cache.json");
+        let mut cache: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&cache_path).unwrap()).unwrap();
+        let archive = cfg.backup_root.join("a").join("FULL").join("a.lzl");
+        let modified = std::fs::metadata(&archive).unwrap().modified().unwrap();
+        std::fs::write(&archive, b"aXaa").unwrap();
+        let file = std::fs::File::options().write(true).open(&archive).unwrap();
+        file.set_modified(modified).unwrap();
+        drop(file);
+        #[cfg(unix)]
+        {
+            // A test cannot set the change time of a file, so the cache gets the new one.
+            use std::os::unix::fs::MetadataExt as _;
+            let meta = std::fs::metadata(&archive).unwrap();
+            let ctime = meta.ctime() * 1_000_000_000 + meta.ctime_nsec();
+            cache["entries"]["a/FULL/a.lzl.manifest.json"]["ctime_ns"] = ctime.into();
+        }
+        // A cache of an older version has no ages.
+        cache.as_object_mut().unwrap().remove("check_ages").unwrap();
+        std::fs::write(&cache_path, cache.to_string()).unwrap();
+        assert!(run_nas_audit(&cfg, at(75 + 23)).unwrap().healthy);
+        let found = run_nas_audit(&cfg, at(75 + 24)).unwrap();
+        assert!(
+            found.problems.iter().any(|p| p.contains("MISMATCH")),
+            "{:?}",
+            found.problems
+        );
+    }
+
+    #[test]
+    fn hours_between_checks_depend_on_the_storage_and_an_impossible_limit_is_refused() {
+        let hours = |args: &[&str], is_s3| {
+            let args = [&["db2worm-watch"], args].concat();
+            scrub_hours(&Cli::try_parse_from(args).unwrap(), is_s3)
+        };
+        assert_eq!(hours(&[], false), Ok((24, 72)));
+        assert_eq!(hours(&[], true), Ok((168, 216)));
+        // A setting from before the alarm keeps its value and causes none.
+        assert_eq!(hours(&["--scrub-ttl-hours", "168"], false), Ok((168, 216)));
+        assert_eq!(hours(&["--scrub-max-age-hours", "24"], false), Ok((24, 24)));
+        assert_eq!(hours(&["--scrub-max-age-hours", "0"], true), Ok((168, 0)));
+        assert!(hours(&["--scrub-max-age-hours", "23"], false).is_err());
+    }
+
+    #[test]
+    fn a_status_file_of_an_older_version_still_loads() {
+        let old = serde_json::json!({
+            "operation_id": OperationId::new(), "checked_at_utc": Utc::now(),
+            "manifests_total": 1, "manifests_verified_now": 1, "worm_readonly_archives": 0,
+            "worm_immutable_archives": 0, "orphaned_archives": 0, "total_used_bytes": 1,
+            "active_checks": [], "problems": [], "healthy": true, "alert_decision": "healthy_noop"
+        });
+        let report: WatchAuditReport = serde_json::from_value(old).unwrap();
+        assert!(report.oldest_check_at_utc.is_none() && !report.contents_not_checked);
     }
 
     #[test]

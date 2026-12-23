@@ -1048,7 +1048,11 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 Some(run.progress()),
             ))
             .await;
-            run.finish(&cat, summary.failed_dbs.is_empty());
+            if summary.cancelled {
+                run.finish_cancelled(&cat);
+            } else {
+                run.finish(&cat, summary.failed_dbs.is_empty());
+            }
             println!("{}", serde_json::to_string_pretty(&summary)?);
             if !summary.failed_dbs.is_empty() {
                 return Err(format!(
@@ -1148,7 +1152,13 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             );
             run.progress().set_phase("archiving_wal", None);
             let outcome = Box::pin(archive_postgres_wal_segment(
-                &cfg, &cat, &wal_path, &wal_file, &db_name, op_id,
+                &cfg,
+                &cat,
+                &wal_path,
+                &wal_file,
+                &db_name,
+                op_id,
+                Some(run.progress()),
             ))
             .await;
             // A busy server archives thousands of WAL files a day, so only slow ones are kept.

@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::run_profile::{
-    LoadSample, LoadTotals, PHASE_CHECKDB, PHASE_RESTORE_DIFF, PHASE_RESTORE_FILES,
-    PHASE_RESTORE_FINISH, PHASE_RESTORE_FULL, PHASE_RESTORE_LOG, RunKind, RunProfile, RunStep,
+    LoadSample, LoadTotals, PHASE_BENCHMARK, PHASE_CHECKDB, PHASE_LZLAB_RECOMMEND,
+    PHASE_LZLAB_SELF_TEST, PHASE_PG_CHECK, PHASE_PROMOTING, PHASE_RESTORE_DIFF,
+    PHASE_RESTORE_FILES, PHASE_RESTORE_FINISH, PHASE_RESTORE_FULL, PHASE_RESTORE_LOG,
+    PHASE_TEST_UPLOAD, PHASE_UPLOAD_BENCHMARK, PHASE_WORM_PROBE, RunKind, RunProfile, RunStep,
 };
 use crate::scheduler::ScheduledAction;
 
@@ -31,9 +33,9 @@ const RESTORE_PHASES: &[&str] = &[
     PHASE_RESTORE_DIFF,
     PHASE_RESTORE_LOG,
     PHASE_RESTORE_FINISH,
-    "promoting",
+    PHASE_PROMOTING,
 ];
-const CHECK_PHASES: &[&str] = &[PHASE_CHECKDB];
+const CHECK_PHASES: &[&str] = &[PHASE_CHECKDB, PHASE_PG_CHECK];
 
 pub(super) struct RunRowView {
     pub(super) url: String,
@@ -180,15 +182,23 @@ fn phase_label(phase: &str, encrypted: bool, locale: Locale) -> String {
         ),
         (PHASE_RESTORE_LOG, _) => ("Protokollsicherungen einspielen", "Restore the log backups"),
         (PHASE_RESTORE_FINISH, _) => ("Einspielen abschließen", "Complete the restore"),
-        ("promoting", _) => (
+        (PHASE_PROMOTING, _) => (
             "Datenbank in Betrieb nehmen",
             "Bring the database into service",
         ),
         ("archiving_wal", _) => ("WAL-Datei archivieren", "Archive the WAL file"),
-        ("upload_benchmark", _) => ("Upload messen", "Measure the upload"),
-        ("checkdb", _) => ("Datenbank prüfen (CHECKDB)", "Check the database (CHECKDB)"),
+        (PHASE_UPLOAD_BENCHMARK, _) => ("Upload messen", "Measure the upload"),
+        (PHASE_LZLAB_RECOMMEND, _) => ("LZLab-Einstellungen messen", "Measure LZLab settings"),
+        (PHASE_LZLAB_SELF_TEST, _) => ("Selbsttest von LZLab", "Self-test of LZLab"),
+        (PHASE_WORM_PROBE, _) => ("Löschschutz prüfen", "Check the deletion protection"),
+        (PHASE_TEST_UPLOAD, _) => ("Testdatei hochladen", "Upload a test file"),
+        (PHASE_PG_CHECK, _) => (
+            "Probeweise einspielen und prüfen (pg_restore)",
+            "Restore a test copy and check it (pg_restore)",
+        ),
+        (PHASE_CHECKDB, _) => ("Datenbank prüfen (CHECKDB)", "Check the database (CHECKDB)"),
         ("restore_test", _) => ("Restore-Test", "Restore test"),
-        ("benchmark", _) => ("Kompressionstest", "Compression test"),
+        (PHASE_BENCHMARK, _) => ("Kompressionstest", "Compression test"),
         (other, _) => return other.to_string(),
     };
     match locale {
@@ -225,21 +235,47 @@ fn kind_label(profile: &RunProfile, locale: Locale) -> String {
         RunKind::Takeover => ("Notfall-Übernahme", "Emergency takeover"),
         RunKind::Failover => ("Failover", "Failover"),
         RunKind::Benchmark => ("Test der Geschwindigkeit", "Speed test"),
+        RunKind::Check => ("Prüfung", "Check"),
         RunKind::Catalog => ("Katalog neu aufbauen", "Rebuild the catalog"),
     };
     say!(locale, "{de}", "{en}")
 }
 
 /// Name of the job without the prefix that says what [`kind_label`] already says.
-fn run_name(profile: &RunProfile) -> String {
+fn run_name(profile: &RunProfile, locale: Locale) -> String {
     let name = profile.job_name.as_deref().unwrap_or_default();
+    // Jobs have English names, and a stored name must not depend on the language of that day.
+    if name == crate::CUTOVER_JOB_NAME {
+        return say!(
+            locale,
+            "Vom Testbetrieb zum Produktivbetrieb",
+            "From Test to Production"
+        );
+    }
+    if [RunKind::Benchmark, RunKind::Check].contains(&profile.kind()) {
+        let step = profile.steps.iter().rfind(|step| {
+            [
+                PHASE_BENCHMARK,
+                PHASE_UPLOAD_BENCHMARK,
+                PHASE_LZLAB_RECOMMEND,
+                PHASE_LZLAB_SELF_TEST,
+                PHASE_WORM_PROBE,
+                PHASE_TEST_UPLOAD,
+            ]
+            .contains(&step.phase.as_str())
+        });
+        return step.map_or_else(String::new, |step| phase_label(&step.phase, false, locale));
+    }
     match profile.kind() {
         RunKind::Restore => name
             .strip_prefix("Disaster Restore (")
             .and_then(|rest| rest.strip_suffix(')')),
         RunKind::Standby => name.strip_prefix("Hotspare: "),
         RunKind::Takeover => name.strip_prefix("Takeover: "),
-        RunKind::Failover | RunKind::Catalog => Some(""),
+        RunKind::Failover => [crate::FAILOVER_JOB_PREFIX, crate::CATCH_UP_JOB_PREFIX]
+            .iter()
+            .find_map(|prefix| name.strip_prefix(prefix)),
+        RunKind::Catalog => Some(""),
         _ => None,
     }
     .unwrap_or(name)
@@ -254,7 +290,8 @@ fn now_view(profile: &RunProfile, locale: Locale) -> Option<NowView> {
         })?;
     let mut parts = Vec::new();
     if let Some(percent) = profile.progress.percent {
-        parts.push(format!("{percent:.0} %"));
+        // Rounded down like in `app.js`, so that 100 % is not shown before the end.
+        parts.push(format!("{:.0} %", percent.floor()));
     }
     if let Some(secs) = profile.progress.remaining_secs {
         let time = rough_duration(secs, locale);
@@ -319,9 +356,9 @@ fn run_row(
             chrome.theme
         ),
         time: clock.format(profile.started_at_utc, "%Y-%m-%d %H:%M"),
-        name: run_name(profile),
+        name: run_name(profile, locale),
         kind: kind_label(profile, locale),
-        is_backup: profile.action != ScheduledAction::RestoreTest,
+        is_backup: profile.is_backup(),
         state,
         state_class,
         total: duration_label(profile.duration_ms, locale),
@@ -510,8 +547,7 @@ pub(super) fn load_run_rows(
 ) -> Vec<(String, RunProfile)> {
     let mut runs = state.coordinator.live_run_profiles();
     runs.retain(|(_, run)| {
-        (run.action != ScheduledAction::RestoreTest) == backups
-            && (include_logs || run.action != ScheduledAction::Log)
+        run.is_backup() == backups && (include_logs || run.action != ScheduledAction::Log)
     });
     let finished = state
         .catalog
@@ -715,11 +751,11 @@ mod unit_tests {
             percent: Some(42.6),
             remaining_secs: Some(1_490),
         };
-        assert_eq!(run_name(&run), "shop");
+        assert_eq!(run_name(&run, Locale::De), "shop");
         assert_eq!(kind_label(&run, Locale::De), "Wiederherstellung");
         let now = now_view(&run, Locale::De).unwrap();
         assert_eq!(now.step, "Vollsicherung einspielen");
-        assert_eq!(now.progress, "43 % · noch etwa 25 min · seit 1 min 00 s");
+        assert_eq!(now.progress, "42 % · noch etwa 25 min · seit 1 min 00 s");
         assert_eq!(now.percent.as_deref(), Some("42.6"));
 
         run.steps[1].phase = PHASE_RESTORE_FILES.to_string();
@@ -735,6 +771,40 @@ mod unit_tests {
         let sums = sum_steps(&run.steps, run.duration_ms);
         let found = findings(&run, &sums, Locale::De);
         assert!(found[1].contains("leeren Datenbankdateien"), "{found:?}");
+    }
+
+    #[test]
+    fn names_say_which_mirror_and_follow_the_language_of_the_page() {
+        let mut run = profile(vec![step(PHASE_UPLOAD_BENCHMARK, "", 0, 1_000)]);
+        let mut name = |kind, job_name: Option<&str>, locale| {
+            run.kind = Some(kind);
+            run.job_name = job_name.map(str::to_string);
+            run_name(&run, locale)
+        };
+        for (job_name, expected) in [
+            ("Hotspare Failover Promote: erp", "erp"),
+            ("Catch up and take over: erp", "erp"),
+        ] {
+            assert_eq!(
+                name(RunKind::Failover, Some(job_name), Locale::En),
+                expected
+            );
+        }
+        // The first release candidates stored the name in the language of the page.
+        for stored in [None, Some("Upload-Test")] {
+            assert_eq!(
+                name(RunKind::Benchmark, stored, Locale::En),
+                "Measure the upload"
+            );
+            assert_eq!(
+                name(RunKind::Benchmark, stored, Locale::De),
+                "Upload messen"
+            );
+        }
+        assert_eq!(
+            name(RunKind::Backup, Some("Guided Cutover"), Locale::De),
+            "Vom Testbetrieb zum Produktivbetrieb"
+        );
     }
 
     #[test]

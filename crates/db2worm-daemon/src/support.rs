@@ -593,6 +593,9 @@ impl SupportRedactor {
         if trimmed.starts_with("Backup server") && trimmed.contains("free space") {
             return "Backup server free space critically low".to_string();
         }
+        if trimmed.starts_with("The contents of some archives") {
+            return "Checksum checks of some archives are overdue".to_string();
+        }
         if trimmed.starts_with("S3 backup quota") {
             return "S3 backup quota nearly full".to_string();
         }
@@ -1733,6 +1736,8 @@ pub struct RedactedWatcherStatus {
     pub worm_immutable_archives: usize,
     pub orphaned_archives: usize,
     pub degraded_sidecars: usize,
+    pub oldest_check_at_utc: Option<DateTime<Utc>>,
+    pub contents_not_checked: bool,
     pub total_used_bytes: u64,
     pub healthy: bool,
     pub alert_decision: String,
@@ -2839,6 +2844,8 @@ pub async fn generate_support_bundle(
             worm_immutable_archives: ws.worm_immutable_archives,
             orphaned_archives: ws.orphaned_archives,
             degraded_sidecars: ws.degraded_sidecars,
+            oldest_check_at_utc: ws.oldest_check_at_utc,
+            contents_not_checked: ws.contents_not_checked,
             total_used_bytes: ws.total_used_bytes,
             healthy: ws.healthy,
             alert_decision: ws.alert_decision,
@@ -3984,6 +3991,12 @@ mod tests {
                 "Archive 'SecretDb_FULL.7z' S3 Object Lock retain-until (2026-12-20T00:00:00Z) is earlier than manifest expectation (2027-01-20T00:00:00Z)"
             ),
             "Backup archive S3 Object Lock retain-until earlier than expected"
+        );
+        assert_eq!(
+            r.summarize_watcher_problem(
+                "The contents of some archives or recovery sidecars have not been checked for more than 72 h"
+            ),
+            "Checksum checks of some archives are overdue"
         );
         assert_eq!(
             r.summarize_watcher_problem("S3 backup quota nearly full: 96% used"),

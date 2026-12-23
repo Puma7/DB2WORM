@@ -455,6 +455,10 @@ pub(super) async fn dashboard_handler(
     let watcher_silent = watcher_snap.as_ref().is_some_and(|ws| {
         crate::health_verdict::is_watcher_silent(ws.checked_at_utc, chrono::Utc::now())
     });
+    let watcher_contents = watcher_snap
+        .as_ref()
+        .map(|ws| watcher_contents_label(ws, locale))
+        .unwrap_or_default();
     let (
         watcher_present,
         watcher_healthy,
@@ -549,6 +553,7 @@ pub(super) async fn dashboard_handler(
         watcher_healthy,
         watcher_silent,
         watcher_checked_at,
+        watcher_contents,
         watcher_manifests_total,
         watcher_problems_count,
         watcher_degraded_sidecars,
@@ -650,6 +655,35 @@ pub(super) fn restore_duration_label(secs: u64, locale: Locale) -> String {
     say!(locale, "dauerte {duration}", "took {duration}")
 }
 
+/// How old the oldest check of the archive contents was at the last audit.
+fn watcher_contents_label(ws: &WatcherStatusSnapshot, locale: Locale) -> String {
+    if ws.contents_not_checked {
+        return say!(
+            locale,
+            "Inhalte werden nicht geprüft",
+            "Contents are not checked"
+        );
+    }
+    let Some(oldest) = ws.oldest_check_at_utc else {
+        return String::new();
+    };
+    let hours = (ws.checked_at_utc - oldest).num_hours().max(0);
+    if hours < 48 {
+        say!(
+            locale,
+            "Inhalte: älteste Prüfung vor {hours} h",
+            "Contents: oldest check {hours} h ago"
+        )
+    } else {
+        let days = hours / 24;
+        say!(
+            locale,
+            "Inhalte: älteste Prüfung vor {days} Tagen",
+            "Contents: oldest check {days} days ago"
+        )
+    }
+}
+
 fn restore_test_label(
     test: Option<&db2worm_catalog::RestoreTestRecord>,
     locale: Locale,
@@ -666,6 +700,7 @@ fn restore_test_label(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_history_url(
     base_path: &str,
     lang: Option<&str>,
@@ -674,6 +709,7 @@ pub(super) fn build_history_url(
     outcome_filter: &str,
     sort_by: AuditSortField,
     sort_dir: SortDirection,
+    shows_log_runs: bool,
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(l) = lang {
@@ -696,6 +732,9 @@ pub(super) fn build_history_url(
         parts.push(format!("sort={}", sort_by.as_str()));
         parts.push(format!("dir={}", sort_dir.as_str()));
     }
+    if shows_log_runs {
+        parts.push("runs=all".to_string());
+    }
     if parts.is_empty() {
         base_path.to_string()
     } else {
@@ -703,6 +742,7 @@ pub(super) fn build_history_url(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn history_column_sort_url(
     lang: &str,
     theme: &str,
@@ -711,6 +751,7 @@ pub(super) fn history_column_sort_url(
     target_field: AuditSortField,
     active_field: AuditSortField,
     active_dir: SortDirection,
+    shows_log_runs: bool,
 ) -> String {
     let next_dir = if target_field == active_field {
         match active_dir {
@@ -730,6 +771,7 @@ pub(super) fn history_column_sort_url(
         outcome_filter,
         target_field,
         next_dir,
+        shows_log_runs,
     )
 }
 
@@ -772,37 +814,42 @@ pub(super) async fn history_handler(
     let st_bg = Arc::clone(&state);
     let q_bg = (!search_query.is_empty()).then(|| search_query.clone());
     let shows_log_runs = params.runs.as_deref() == Some("all");
-    let (raw_events, run_profiles, other_profiles) = tokio::task::spawn_blocking(move || {
-        let events = st_bg
-            .catalog
-            .lock()
-            .map(|c| {
-                c.query_audit_events(&AuditEventQuery {
-                    search_query: q_bg.as_deref(),
-                    outcome: parsed_outcome,
-                    sort_by,
-                    sort_dir,
-                    limit: MAX_HISTORY_VIEW_EVENTS,
+    let (raw_events, run_profiles, other_profiles, hides_other_runs) =
+        tokio::task::spawn_blocking(move || {
+            let events = st_bg
+                .catalog
+                .lock()
+                .map(|c| {
+                    c.query_audit_events(&AuditEventQuery {
+                        search_query: q_bg.as_deref(),
+                        outcome: parsed_outcome,
+                        sort_by,
+                        sort_dir,
+                        limit: MAX_HISTORY_VIEW_EVENTS,
+                    })
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|ev| {
+                        let has_run_profile = c
+                            .has_run_profile(&ev.operation_id.to_string())
+                            .unwrap_or(false);
+                        (ev, has_run_profile)
+                    })
+                    .collect::<Vec<_>>()
                 })
-                .unwrap_or_default()
-                .into_iter()
-                .map(|ev| {
-                    let has_run_profile = c
-                        .has_run_profile(&ev.operation_id.to_string())
-                        .unwrap_or(false);
-                    (ev, has_run_profile)
-                })
-                .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        (
-            events,
-            runs::load_run_rows(&st_bg, true, shows_log_runs),
-            runs::load_run_rows(&st_bg, false, shows_log_runs),
-        )
-    })
-    .await
-    .unwrap_or_default();
+                .unwrap_or_default();
+            (
+                events,
+                runs::load_run_rows(&st_bg, true, shows_log_runs),
+                runs::load_run_rows(&st_bg, false, shows_log_runs),
+                !shows_log_runs
+                    && runs::load_run_rows(&st_bg, false, true)
+                        .iter()
+                        .any(|(_, run)| run.is_minor()),
+            )
+        })
+        .await
+        .unwrap_or_default();
 
     let events: Vec<EventRowView> = raw_events
         .into_iter()
@@ -875,6 +922,17 @@ pub(super) async fn history_handler(
         &outcome_filter,
         sort_by,
         sort_dir,
+        false,
+    );
+    let toggle_runs_url = build_history_url(
+        "/history",
+        Some(&chrome.lang),
+        Some(&chrome.theme),
+        &search_query,
+        &outcome_filter,
+        sort_by,
+        sort_dir,
+        !shows_log_runs,
     );
     let sort_url_time = history_column_sort_url(
         &chrome.lang,
@@ -884,6 +942,7 @@ pub(super) async fn history_handler(
         AuditSortField::Time,
         sort_by,
         sort_dir,
+        shows_log_runs,
     );
     let sort_url_op_id = history_column_sort_url(
         &chrome.lang,
@@ -893,6 +952,7 @@ pub(super) async fn history_handler(
         AuditSortField::OperationId,
         sort_by,
         sort_dir,
+        shows_log_runs,
     );
     let sort_url_action = history_column_sort_url(
         &chrome.lang,
@@ -902,6 +962,7 @@ pub(super) async fn history_handler(
         AuditSortField::Action,
         sort_by,
         sort_dir,
+        shows_log_runs,
     );
     let sort_url_outcome = history_column_sort_url(
         &chrome.lang,
@@ -911,12 +972,15 @@ pub(super) async fn history_handler(
         AuditSortField::Outcome,
         sort_by,
         sort_dir,
+        shows_log_runs,
     );
 
     render_template(HistoryTemplate {
         runs: runs::run_rows(&run_profiles, &chrome, &clock, locale),
         other_runs: runs::run_rows(&other_profiles, &chrome, &clock, locale),
         shows_log_runs,
+        hides_other_runs,
+        toggle_runs_url,
         is_de: locale == Locale::De,
         lang: chrome.lang,
         theme: chrome.theme,

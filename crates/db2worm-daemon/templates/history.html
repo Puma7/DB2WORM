@@ -10,9 +10,9 @@
     </div>
     <div class="toolbar-right">
       {% if shows_log_runs %}
-      <a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}#runs">{% if is_de %}Häufige kleine Läufe ausblenden{% else %}Hide frequent small runs{% endif %}</a>
+      <a class="btn btn-secondary btn-sm" href="{{ toggle_runs_url }}#runs">{% if is_de %}Häufige kleine Läufe ausblenden{% else %}Hide frequent small runs{% endif %}</a>
       {% else %}
-      <a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}&runs=all#runs">{% if is_de %}Auch LOG-Läufe anzeigen{% else %}Show LOG runs too{% endif %}</a>
+      <a class="btn btn-secondary btn-sm" href="{{ toggle_runs_url }}#runs">{% if is_de %}Auch LOG-Läufe anzeigen{% else %}Show LOG runs too{% endif %}</a>
       {% endif %}
     </div>
   </div>
@@ -53,10 +53,11 @@
   </div>
   {% endif %}
 </div>
-{% if !other_runs.is_empty() %}
+{% if !other_runs.is_empty() || hides_other_runs %}
 <div class="card" id="other-runs">
   <h2>{% if is_de %}Letzte Wiederherstellungen, Hotspare-Läufe und Tests{% else %}Latest restores, hotspare runs and tests{% endif %}</h2>
-  {% if !shows_log_runs %}<div class="card-subtitle">{% if is_de %}Hotspare-Läufe, die nichts Neues fanden oder nur LOG-Sicherungen einspielten, sind ausgeblendet. „Auch LOG-Läufe anzeigen“ oben blendet sie ein.{% else %}Hotspare runs that found nothing new or only applied LOG backups are hidden. “Show LOG runs too” above shows them.{% endif %}</div>{% endif %}
+  {% if hides_other_runs %}<div class="card-subtitle">{% if is_de %}Hotspare-Läufe, die nichts Neues fanden oder nur LOG-Sicherungen einspielten, sind ausgeblendet.{% else %}Hotspare runs that found nothing new or only applied LOG backups are hidden.{% endif %} <a href="{{ toggle_runs_url }}#other-runs">{% if is_de %}Alle anzeigen{% else %}Show all{% endif %}</a></div>{% endif %}
+  {% if !other_runs.is_empty() %}
   <div class="table-wrap run-table">
     <table>
       <thead>
@@ -68,7 +69,7 @@
           <th>{% if is_de %}Herunterladen{% else %}Download{% endif %}</th>
           <th>{% if is_de %}Prüfen &amp; entpacken{% else %}Check &amp; extract{% endif %}</th>
           <th>{% if is_de %}Einspielen{% else %}Restore{% endif %}</th>
-          <th>CHECKDB</th>
+          <th>{% if is_de %}Datenbank prüfen{% else %}Database check{% endif %}</th>
           <th>{% if is_de %}CPU max.{% else %}CPU max{% endif %}</th>
           <th>{% if is_de %}RAM max.{% else %}RAM max{% endif %}</th>
         </tr>
@@ -91,6 +92,7 @@
       </tbody>
     </table>
   </div>
+  {% endif %}
 </div>
 {% endif %}
 <div class="card">
@@ -114,6 +116,7 @@
   <form method="get" action="/history" class="toolbar">
     <input type="hidden" name="lang" value="{{ lang }}" />
     <input type="hidden" name="theme" value="{{ theme }}" />
+    {% if shows_log_runs %}<input type="hidden" name="runs" value="all" />{% endif %}
     <div class="toolbar-grow">
       <input name="q" value="{{ search_query }}" placeholder="{% if is_de %}Nach Operation-ID, Aktion, Fehlercode oder Detail suchen…{% else %}Search operation_id, action, error code, or detail…{% endif %}" />
     </div>
@@ -135,7 +138,7 @@
     </select>
     <button type="submit" data-tip="{% if is_de %}Ereignisliste filtern und sortieren{% else %}Filter and sort audit events{% endif %}">{{ btn_search }}</button>
     {% if has_active_filters %}
-    <a class="btn btn-secondary" href="/history?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Zurücksetzen{% else %}Clear{% endif %}</a>
+    <a class="btn btn-secondary" href="/history?lang={{ lang }}&theme={{ theme }}{% if shows_log_runs %}&runs=all{% endif %}">{% if is_de %}Zurücksetzen{% else %}Clear{% endif %}</a>
     {% endif %}
   </form>
 

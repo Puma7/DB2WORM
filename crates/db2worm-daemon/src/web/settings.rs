@@ -1,4 +1,8 @@
 use super::*;
+use crate::run_profile::{
+    PHASE_LZLAB_RECOMMEND, PHASE_LZLAB_SELF_TEST, PHASE_TEST_UPLOAD, PHASE_UPLOAD_BENCHMARK,
+    PHASE_WORM_PROBE, RunKind,
+};
 
 pub(super) async fn render_settings_page_async(
     cfg: DaemonConfig,
@@ -2297,31 +2301,44 @@ pub(super) async fn benchmark_storage_upload_handler(
             .flatten()
     };
 
-    // On its own task, so closing the page does not leave a test file on the storage.
-    let backups_before = state.coordinator.running_jobs_count();
-    let run = crate::CommandRun::start(
-        OperationId::new(),
-        ScheduledAction::RestoreTest,
-        crate::run_profile::RunKind::Benchmark,
-        Some(say!(ui_locale, "Upload-Test", "Upload test")),
-    );
-    run.progress().set_phase("upload_benchmark", None);
-    let task_pw = smb_pw.clone();
-    let outcome = tokio::spawn(async move {
-        run_storage_ab_upload_benchmark_with_options(
-            &bench_cfg,
-            task_pw.as_ref(),
-            payload_mib,
-            profile_b_enc_override,
-        )
-        .await
-    })
+    // On its own task, so closing the page loses neither the measurement nor its records and
+    // leaves no test file on the storage.
+    tokio::spawn(run_and_record_upload_benchmark(
+        state,
+        bench_cfg,
+        smb_pw,
+        payload_mib,
+        profile_b_enc_override,
+        ui_locale,
+    ))
     .await
     .unwrap_or_else(|err| {
-        Err(PipelineError::Producer(format!(
-            "Upload benchmark task failed: {err}"
-        )))
-    });
+        tracing::error!(error = %err, "The upload benchmark ended unexpectedly");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
+async fn run_and_record_upload_benchmark(
+    state: Arc<AppState>,
+    bench_cfg: DaemonConfig,
+    smb_pw: Option<SecretString>,
+    payload_mib: u32,
+    profile_b_enc_override: Option<SmbTransportEncryption>,
+    ui_locale: Locale,
+) -> Response {
+    let backups_before = state.coordinator.running_jobs_count();
+    let run = start_check(
+        OperationId::new(),
+        RunKind::Benchmark,
+        PHASE_UPLOAD_BENCHMARK,
+    );
+    let outcome = run_storage_ab_upload_benchmark_with_options(
+        &bench_cfg,
+        smb_pw.as_ref(),
+        payload_mib,
+        profile_b_enc_override,
+    )
+    .await;
     match outcome {
         Ok(mut report) => {
             if backups_before + state.coordinator.running_jobs_count() > 0 {
@@ -5132,6 +5149,13 @@ pub(super) async fn cutover_action_handler(
         .into_response()
 }
 
+/// Records the time and server load of a check or test that ran for one request.
+fn start_check(op_id: OperationId, kind: RunKind, phase: &str) -> crate::CommandRun {
+    let run = crate::CommandRun::start(op_id, ScheduledAction::RestoreTest, kind, None);
+    run.progress().set_phase(phase, None);
+    run
+}
+
 pub(super) async fn worm_probe_action_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -5151,6 +5175,7 @@ pub(super) async fn worm_probe_action_handler(
         .map(SecretString::new)
         .or_else(|| resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD"));
 
+    let run = start_check(op_id, RunKind::Check, PHASE_WORM_PROBE);
     let result: Result<(WormProtectionLevel, Option<u64>, Vec<String>), String> = async {
         let preflight = check_network_gate(&cfg).await.map_err(|e| e.to_string())?;
         let backend = open_configured_storage_interactive(&cfg, smb_pw.as_ref(), None)
@@ -5248,6 +5273,7 @@ pub(super) async fn worm_probe_action_handler(
         Ok((clamped, pending_grace, preflight.warnings))
     }
     .await;
+    run.finish(&state.catalog, result.is_ok());
 
     match result {
         Ok((level, pending_grace, warnings)) => {
@@ -5336,8 +5362,11 @@ pub(super) async fn test_upload_action_handler(
         .map(SecretString::new)
         .or_else(|| resolve_secret(&cfg.data_dir, "DB2WORM_SMB_PASSWORD"));
 
+    let run = start_check(OperationId::new(), RunKind::Check, PHASE_TEST_UPLOAD);
     match upload_worm_test_file(&cfg, smb_pw.as_ref(), None, form.note.as_deref()).await {
         Ok(report) => {
+            run.renamed(report.operation_id)
+                .finish(&state.catalog, true);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -5381,6 +5410,7 @@ pub(super) async fn test_upload_action_handler(
         }
         Err(err) => {
             let op_id = OperationId::new();
+            run.renamed(op_id).finish(&state.catalog, false);
             let safe_err = redact_secret(&err.to_string(), smb_pw.as_ref());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -6578,7 +6608,10 @@ pub(super) async fn test_lzlab_handler(
         }
     };
 
-    match archiver.run_self_test().await {
+    let run = start_check(op_id, RunKind::Check, PHASE_LZLAB_SELF_TEST);
+    let outcome = archiver.run_self_test().await;
+    run.finish(&state.catalog, outcome.is_ok());
+    match outcome {
         Ok(report) => {
             let data_dir = cfg.data_dir.clone();
             let rep_for_cache = report.clone();
@@ -6820,6 +6853,7 @@ pub(super) async fn recommend_lzlab_handler(
         .include_lz4
         .unwrap_or_else(|| st.capabilities.supports_lz4());
 
+    let run = start_check(op_id, RunKind::Benchmark, PHASE_LZLAB_RECOMMEND);
     let scratch_root = cfg.data_dir.join("lzlab_recommend_tmp");
     if let Err(err) = std::fs::create_dir_all(&scratch_root) {
         return Json(serde_json::json!({
@@ -6872,6 +6906,7 @@ pub(super) async fn recommend_lzlab_handler(
         .recommend(&sample_path, &scratch_root, &opts, &hooks)
         .await;
     drop(_sample_cleanup);
+    run.finish(&state.catalog, rec_res.is_ok());
 
     match rec_res {
         Ok(report) => {

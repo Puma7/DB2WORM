@@ -197,6 +197,39 @@ async fn full_backup_pipeline_and_automated_restore_test_succeed_offline() {
     assert!(!recorded[0].passed);
     assert!(!recorded[0].checkdb_passed);
 
+    // A run started by the service logs under its own ID, so that the history can link to it. Every
+    // database it tests keeps its own row.
+    let run_id = OperationId::new();
+    let run = crate::CommandRun::start(
+        run_id,
+        crate::ScheduledAction::RestoreTest,
+        crate::run_profile::RunKind::RestoreTest,
+        None,
+    );
+    for _ in 0..2 {
+        execute_automated_restore_test_with_timelines_and_progress(
+            &cfg,
+            &backend,
+            Some(&archiver),
+            &catalog,
+            "OrdersDB",
+            None,
+            Some(&password),
+            Some(&live_ok),
+            None,
+            Some(&run.progress()),
+        )
+        .await
+        .unwrap();
+    }
+    {
+        let cat = catalog.lock().unwrap();
+        assert_eq!(cat.list_restore_tests(10).unwrap().len(), 5);
+        let events = cat.list_audit_events(None, 100).unwrap();
+        let of_run = |e: &&AuditEvent| e.operation_id == run_id;
+        assert_eq!(events.iter().filter(of_run).count(), 2);
+    }
+
     // Restore-test extraction dirs under `<data_dir>/restore_tests` must be cleaned up automatically (#65)!
     assert_eq!(cleanup_stale_restore_test_dirs(&cfg.data_dir), 0);
 
@@ -3497,6 +3530,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
             None,
             WormProtectionLevel::Configured,
             OperationId::new(),
+            None
         )
         .await
         .is_err()
@@ -3513,6 +3547,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
             None,
             WormProtectionLevel::Configured,
             OperationId::new(),
+            None
         )
         .await
         .is_err()
@@ -3529,6 +3564,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
             None,
             WormProtectionLevel::Configured,
             OperationId::new(),
+            None
         )
         .await
         .is_err()
@@ -3547,6 +3583,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
             None,
             WormProtectionLevel::Configured,
             OperationId::new(),
+            None
         )
         .await
         .is_err()
@@ -3567,6 +3604,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
                 None,
                 WormProtectionLevel::Configured,
                 OperationId::new(),
+                None
             )
             .await
             .is_err()
@@ -3585,6 +3623,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -3630,6 +3669,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -3660,6 +3700,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
             None,
             WormProtectionLevel::Configured,
             OperationId::new(),
+            None
         )
         .await
         .is_err()
@@ -3696,6 +3737,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
             None,
             WormProtectionLevel::Configured,
             OperationId::new(),
+            None,
         )
         .await;
         assert_eq!(res.is_ok(), accepted, "id {id}, {name}: {res:?}");
@@ -3731,6 +3773,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -3759,6 +3802,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -3775,6 +3819,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -3795,6 +3840,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -3819,6 +3865,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -3837,6 +3884,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();
@@ -3943,6 +3991,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
             Some(&SecretString::new("pw")),
             WormProtectionLevel::Configured,
             OperationId::new(),
+            None
         )
         .await,
         Err(PipelineError::UnencryptedArchiveRejected)
@@ -3964,6 +4013,7 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
         None,
         WormProtectionLevel::Configured,
         OperationId::new(),
+        None,
     )
     .await
     .unwrap();

@@ -37,6 +37,7 @@ use tracing::{info, warn};
 
 use crate::config::DaemonConfig;
 use crate::jobs::{DbmsConnectionConfig, RestoreMirrorMode, RestoreMirrorTaskConfig};
+use crate::run_profile::{PHASE_PG_CHECK, PHASE_PROMOTING};
 use crate::schedule_clock::ScheduleClock;
 
 /// Host-level admin opt-in environment variable specifying the confined directory for OS scripts (#93).
@@ -255,7 +256,8 @@ use self::disaster::attach_mssql_stopat_clause;
 #[cfg(test)]
 use self::executor::{
     CORRUPTION_FOUND, begin_mssql_reseed, execute_single_mssql_standby_db,
-    execute_single_postgres_standby_db, resolve_mssql_relocate_dirs, step_recovery_for_mode,
+    execute_single_postgres_standby_db, execute_single_postgres_standby_db_with_progress,
+    resolve_mssql_relocate_dirs, step_recovery_for_mode,
 };
 use self::executor::{
     RESTORED_AND_CHECKED, StandbyProgressScopeGuard, StandbyWorkGuard,

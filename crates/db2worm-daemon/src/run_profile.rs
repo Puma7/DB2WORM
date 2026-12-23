@@ -43,6 +43,16 @@ pub const PHASE_RESTORE_FINISH: &str = "restore_finish";
 /// Restore of a database whose steps are not known, or not known yet.
 pub const PHASE_RESTORING_DB: &str = "restoring_db";
 pub const PHASE_CHECKDB: &str = "checkdb";
+/// Restore of a PostgreSQL dump into a database of its own to check it, with `amcheck` if available.
+pub const PHASE_PG_CHECK: &str = "pg_check";
+/// A restored or mirrored database becomes the main database.
+pub const PHASE_PROMOTING: &str = "promoting";
+pub const PHASE_BENCHMARK: &str = "benchmark";
+pub const PHASE_UPLOAD_BENCHMARK: &str = "upload_benchmark";
+pub const PHASE_LZLAB_RECOMMEND: &str = "lzlab_recommend";
+pub const PHASE_LZLAB_SELF_TEST: &str = "lzlab_self_test";
+pub const PHASE_WORM_PROBE: &str = "worm_probe";
+pub const PHASE_TEST_UPLOAD: &str = "test_upload";
 pub const PHASE_UPLOADING: &str = "uploading";
 pub const PHASE_VERIFYING_REMOTE: &str = "verifying_remote";
 
@@ -57,6 +67,8 @@ pub enum RunKind {
     Takeover,
     Failover,
     Benchmark,
+    /// A test of the storage or of a tool that an operator started.
+    Check,
     Catalog,
 }
 
@@ -143,8 +155,8 @@ impl LoadSample {
                 cpu: cpu(|s| s.own.cpu),
                 mem: bytes(|s| s.own.mem),
             },
-            // Not an average: the next step starts again at 0.
-            progress: samples.iter().rev().find_map(|s| s.progress),
+            // Not an average: the next step starts again at 0, or has no progress at all.
+            progress: last.progress,
         })
     }
 }
@@ -261,6 +273,12 @@ impl RunProfile {
         self.kind.unwrap_or_else(|| RunKind::of(self.action, ""))
     }
 
+    /// Everything that is not a backup runs as [`ScheduledAction::RestoreTest`].
+    #[must_use]
+    pub fn is_backup(&self) -> bool {
+        self.action != ScheduledAction::RestoreTest
+    }
+
     /// Runs that come many times a day and are hidden in the history at first: LOG backups, and
     /// syncs that found nothing or only LOG backups.
     #[must_use]
@@ -274,6 +292,7 @@ impl RunProfile {
                         PHASE_RESTORE_FULL,
                         PHASE_RESTORE_DIFF,
                         PHASE_CHECKDB,
+                        PHASE_PG_CHECK,
                         PHASE_RESTORING_DB,
                     ]
                     .contains(&step.phase.as_str())
@@ -293,6 +312,16 @@ struct Recording {
     last_sample_ms: u64,
     /// Position in the file that is being downloaded.
     downloaded: u64,
+    /// While SQL Server creates the files of a full restore.
+    creating_files: Option<CreatingFiles>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CreatingFiles {
+    /// Size of the backup, which belongs to the step after this one.
+    backup_bytes: Option<u64>,
+    /// When SQL Server last said that it had not restored anything yet.
+    last_seen_ms: u64,
 }
 
 impl Recording {
@@ -323,6 +352,7 @@ impl Recording {
             samples_per_point: 1,
             last_sample_ms: 0,
             downloaded: 0,
+            creating_files: None,
         };
         recording.push_step(PHASE_PREFLIGHT, 0);
         recording
@@ -340,6 +370,7 @@ impl Recording {
     }
 
     fn enter(&mut self, phase: &str, now_ms: u64) {
+        self.close_unseen_full_restore(now_ms);
         if let Some(step) = self.profile.steps.get_mut(self.current) {
             if step.phase == phase && step.database == self.database {
                 return;
@@ -359,6 +390,28 @@ impl Recording {
         self.push_step(phase, now_ms);
     }
 
+    /// A small backup can be restored between two looks. The time after the last look that saw no
+    /// progress then counts as the restore, so that the backup is not charged to the empty files.
+    fn close_unseen_full_restore(&mut self, now_ms: u64) {
+        let Some(creating) = self.creating_files.take() else {
+            return;
+        };
+        let Some(files) = self.profile.steps.get_mut(self.current) else {
+            return;
+        };
+        files.end_ms = Some(creating.last_seen_ms);
+        let restore = RunStep {
+            phase: PHASE_RESTORE_FULL.to_string(),
+            database: files.database.clone(),
+            start_ms: creating.last_seen_ms,
+            end_ms: Some(now_ms),
+            bytes: creating.backup_bytes,
+            load: LoadTotals::default(),
+        };
+        self.current = self.profile.steps.len();
+        self.profile.steps.push(restore);
+    }
+
     /// Splits the restore of a full backup by what SQL Server reports: it stays at 0 % while it
     /// creates the files, and at 100 % while it completes the restore.
     fn enter_full_restore_stage(&mut self, percent: f64, now_ms: u64) {
@@ -370,10 +423,22 @@ impl Recording {
             && self.profile.progress.percent.is_none()
         {
             step.phase = PHASE_RESTORE_FILES.to_string();
-        } else if step.phase == PHASE_RESTORE_FILES && percent > 0.0 {
-            let bytes = step.bytes.take();
-            self.enter(PHASE_RESTORE_FULL, now_ms);
-            self.profile.steps[self.current].bytes = bytes;
+            self.creating_files = Some(CreatingFiles {
+                backup_bytes: step.bytes.take(),
+                last_seen_ms: now_ms,
+            });
+        } else if step.phase == PHASE_RESTORE_FILES {
+            if percent <= 0.0 {
+                if let Some(ref mut creating) = self.creating_files {
+                    creating.last_seen_ms = now_ms;
+                }
+            } else if percent >= 100.0 {
+                self.enter(PHASE_RESTORE_FINISH, now_ms);
+            } else {
+                let bytes = self.creating_files.take().and_then(|c| c.backup_bytes);
+                self.enter(PHASE_RESTORE_FULL, now_ms);
+                self.profile.steps[self.current].bytes = bytes;
+            }
         }
         if percent >= 100.0 && self.profile.steps[self.current].phase == PHASE_RESTORE_FULL {
             self.enter(PHASE_RESTORE_FINISH, now_ms);
@@ -488,6 +553,9 @@ impl Recording {
 
     fn finish(&mut self, state: &str, now_ms: u64) {
         self.flush_pending();
+        if state == "completed" {
+            self.close_unseen_full_restore(now_ms);
+        }
         for step in &mut self.profile.steps {
             step.end_ms.get_or_insert(now_ms);
         }
@@ -837,6 +905,38 @@ mod tests {
         assert_eq!(bytes, [None, Some(77), None]);
         assert_eq!(r.profile.samples[0].progress, Some(12.0));
 
+        // The restore was over before SQL Server reported any progress.
+        for next in [PHASE_CHECKDB, PHASE_RESTORE_LOG] {
+            let mut r = recording();
+            r.set_database(Some("shop".to_string()), 50);
+            r.enter(PHASE_RESTORE_FULL, 100);
+            r.add_bytes(&[PHASE_RESTORE_FULL], 77);
+            r.enter_full_restore_stage(0.0, 1_000);
+            assert_eq!(r.profile.steps.last().unwrap().bytes, None);
+            r.enter_full_restore_stage(0.0, 2_000);
+            r.enter(next, 2_600);
+            r.finish("completed", 5_000);
+            let shop = Some("shop");
+            assert_eq!(
+                times(&r)[2..],
+                [
+                    (PHASE_RESTORE_FILES, shop, 100, Some(2_000)),
+                    (PHASE_RESTORE_FULL, shop, 2_000, Some(2_600)),
+                    (next, shop, 2_600, Some(5_000)),
+                ]
+            );
+            assert_eq!(r.profile.steps[3].bytes, Some(77));
+        }
+        let restore_until = |state: &str| {
+            let mut r = recording();
+            r.enter(PHASE_RESTORE_FULL, 100);
+            r.enter_full_restore_stage(0.0, 1_000);
+            r.finish(state, 1_500);
+            r.current_phase().to_string()
+        };
+        assert_eq!(restore_until("completed"), PHASE_RESTORE_FULL);
+        assert_eq!(restore_until("failed"), PHASE_RESTORE_FILES);
+
         // Without VIEW SERVER STATE nothing is reported, and the restore stays one step.
         let mut r = recording();
         r.enter(PHASE_RESTORE_FULL, 100);
@@ -998,6 +1098,18 @@ mod tests {
         assert!((samples[10].cpu - 30.0).abs() < 0.2);
         // The peak survives in the totals.
         assert_eq!(r.profile.load.cpu_max, 40.0);
+    }
+
+    #[test]
+    fn progress_does_not_leak_into_the_next_step() {
+        let mut r = recording();
+        r.samples_per_point = 2;
+        r.enter(PHASE_RESTORE_FULL, 0);
+        r.profile.progress.percent = Some(80.0);
+        r.add_sample(sample(1_000, 1.0));
+        r.enter("cleanup", 1_100);
+        r.add_sample(sample(2_000, 1.0));
+        assert_eq!(r.profile.samples[0].progress, None);
     }
 
     #[test]

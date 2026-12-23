@@ -510,11 +510,30 @@ class StandbyTests(PageChecks, LabTestCase):
         expect(box).to_contain_text("Eine neue Datenbank erscheint erst auf dem Datenbankserver")
         job["phase"] = "restoring_db"
         page.clock.fast_forward("30:00")
-        expect(box).to_contain_text("Datenbank wird wiederhergestellt")
+        expect(box).to_contain_text("Datenbank wird wiederhergestellt (nicht mehr abbrechbar)")
         expect(box).not_to_contain_text("Eine neue Datenbank erscheint")
-        job.update(state="completed", summary={"succeeded_dbs": ["erp"]})
+        job.update(
+            operation_id="op1",
+            has_run_profile=True,
+            db_progress={"step": "restore_full", "part": 1, "parts": 1, "percent": 42.9, "remaining_secs": 5460},
+        )
+        page.clock.fast_forward("30:00")
+        expect(box).to_contain_text("42 % · noch etwa 1 h 31 min")
+        job.update(state="completed", db_progress=None, summary={"succeeded_dbs": ["erp"]})
         page.clock.fast_forward("30:00")
         expect(box).to_contain_text("✓ erp")
+        # The way to the steps stays after the end and keeps the language.
+        link = box.locator("a.run-link")
+        expect(link).to_have_count(1)
+        self.assertRegex(link.get_attribute("href"), r"^/history/run/op1\?.*lang=de")
+
+    def test_history_keeps_showing_all_runs_when_the_language_changes(self):
+        page = self.open("/history?runs=all&q=erp", "en")
+        expect(page.locator("input[name=runs]")).to_have_value("all")
+        href = page.locator("a[href*='lang=de']").first.get_attribute("href")
+        self.assertIn("runs=all", href)
+        self.assertIn("q=erp", href)
+        self.assert_clean(page)
 
 
 class SecondServerGuideTests(LabTestCase):

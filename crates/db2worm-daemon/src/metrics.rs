@@ -484,6 +484,22 @@ pub fn render_prometheus_metrics(
             "db2worm_watcher_last_check_timestamp_seconds {}",
             ws.checked_at_utc.timestamp()
         );
+
+        if let Some(oldest) = ws.oldest_check_at_utc {
+            let _ = writeln!(
+                out,
+                "# HELP db2worm_watcher_oldest_content_check_timestamp_seconds Unix timestamp of the oldest last checksum check of all archives."
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE db2worm_watcher_oldest_content_check_timestamp_seconds gauge"
+            );
+            let _ = writeln!(
+                out,
+                "db2worm_watcher_oldest_content_check_timestamp_seconds {}",
+                oldest.timestamp()
+            );
+        }
     }
 
     out
@@ -581,6 +597,8 @@ mod tests {
                 worm_immutable_archives: 14,
                 orphaned_archives: 1,
                 degraded_sidecars: 0,
+                oldest_check_at_utc: Some(now - chrono::Duration::hours(20)),
+                contents_not_checked: false,
                 total_used_bytes: 250 * GIB,
                 problems: vec!["Orphaned archive".to_string()],
                 healthy: false,
@@ -636,6 +654,10 @@ mod tests {
         assert!(text.contains("db2worm_watcher_problems_total 1"));
         assert!(text.contains("db2worm_watcher_worm_immutable_archives 14"));
         assert!(text.contains("db2worm_watcher_orphaned_archives 1"));
+        assert!(text.contains(&format!(
+            "db2worm_watcher_oldest_content_check_timestamp_seconds {}",
+            (now - chrono::Duration::hours(20)).timestamp()
+        )));
 
         // Zero-quota, corrupt standby_state.json & empty optional sections branch
         let mut minimal = report;

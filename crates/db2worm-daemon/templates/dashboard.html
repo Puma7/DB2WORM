@@ -356,7 +356,7 @@
       {% endif %}
       <div class="small" style="margin-top:4px;">{{ watcher_summary_detail }}</div>
     </div>
-    <span class="small muted mono">{{ watcher_checked_at }} · {{ watcher_manifests_total }} {% if is_de %}Manifeste{% else %}manifests{% endif %}</span>
+    <span class="small muted mono">{{ watcher_checked_at }}{% if watcher_contents != "" %} · {{ watcher_contents }}{% endif %} · {{ watcher_manifests_total }} {% if is_de %}Manifeste{% else %}manifests{% endif %}</span>
   </div>
 </div>
 {% endif %}

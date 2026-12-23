@@ -171,7 +171,14 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
     if progress.is_some_and(crate::JobProgressHandle::is_cancelled) {
         return Err(PipelineError::Cancelled);
     }
-    let op_id = OperationId::new();
+    // The history links its entries to the run by this ID.
+    let op_id = progress.map_or_else(OperationId::new, crate::JobProgressHandle::operation_id);
+    // A run can test several databases, and each has a row of its own under a unique ID.
+    let test_id = if progress.is_some() {
+        OperationId::new()
+    } else {
+        op_id
+    };
     let started = Instant::now();
     let work_parent = verifier
         .map(|v| v.staging_work_parent(&cfg.data_dir))
@@ -179,7 +186,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
     if let Some(v) = verifier {
         v.prepare_work_parent(&work_parent, &cfg.data_dir).await;
     }
-    let work_dir = work_parent.join(format!("_restore_test_{op_id}"));
+    let work_dir = work_parent.join(format!("_restore_test_{test_id}"));
     let _cleanup_guard = DirCleanupGuard(work_dir.clone());
     struct RestoreProgressGuard<'a>(Option<&'a crate::JobProgressHandle>);
     impl Drop for RestoreProgressGuard<'_> {
@@ -376,7 +383,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                     let duration_secs = started.elapsed().as_secs();
                     Ok(RestoreTestRecord {
                         source_id: timeline.source_id.clone(),
-                        operation_id: op_id,
+                        operation_id: test_id,
                         database_name: timeline.database_name.clone(),
                         tested_at_utc: Utc::now(),
                         target_point_in_time_utc: plan.covered_until_utc,
@@ -455,6 +462,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                             ) {
                                 return Err(PipelineError::Cancelled);
                             }
+                            p.clear_transfer_progress();
                             p.set_phase("restoring_db", Some(test_db.clone()));
                         }
                         let live_detail = live
@@ -494,7 +502,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                     let duration_secs = started.elapsed().as_secs();
                     Ok(RestoreTestRecord {
                         source_id: timeline.source_id.clone(),
-                        operation_id: op_id,
+                        operation_id: test_id,
                         database_name: manifest.database_name.clone(),
                         tested_at_utc: Utc::now(),
                         target_point_in_time_utc: manifest.created_at_utc,
@@ -579,6 +587,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                     {
                         return Err(PipelineError::Cancelled);
                     }
+                    p.clear_transfer_progress();
                     p.set_phase("restoring_db", Some(test_db.clone()));
                 }
                 let live_detail = live
@@ -610,7 +619,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             let duration_secs = started.elapsed().as_secs();
             Ok(RestoreTestRecord {
                 source_id: timeline.source_id.clone(),
-                operation_id: op_id,
+                operation_id: test_id,
                 database_name: plan.database_name.clone(),
                 tested_at_utc: Utc::now(),
                 target_point_in_time_utc: plan.covered_until_utc,
@@ -655,7 +664,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             if let Ok(cat) = catalog.lock() {
                 let failed_rec = RestoreTestRecord {
                     source_id: source_id.map(str::to_string),
-                    operation_id: op_id,
+                    operation_id: test_id,
                     database_name: database_name.to_string(),
                     tested_at_utc: Utc::now(),
                     target_point_in_time_utc: Utc::now(),
