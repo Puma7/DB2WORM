@@ -83,6 +83,8 @@ Once a day DB2WORM also lists the databases on your servers and points out those
 
 Manage multiple MS SQL Server (2019/2022/2025) and PostgreSQL (14+) instances and independent named `[[jobs]]` — each with database checklists (`All Non-System` or `Selected`), custom schedules, 7-Zip/ZIP/Uncompressed profiles, optional pre/post hooks, 1-by-1 execution, `CHECKSUM`, and `RESTORE VERIFYONLY`.
 
+Running and recent runs come first, 10 per page. **Newer** and **Older** turn the pages, **Active only** hides finished runs, and older runs are in the history. The jobs follow below. **+ New Backup Job** and **Edit** open the form at the end of the page, **Close** folds it away without saving.
+
 <p align="center">
   <img src="docs/assets/ui-backup-jobs.png" alt="DB2WORM Multi-Server Backup Jobs Overview" width="100%" />
 </p>

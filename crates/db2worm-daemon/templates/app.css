@@ -730,6 +730,13 @@ details.card-details summary::after {
 }
 details.card-details[open] summary::after { transform: rotate(90deg); }
 
+/* Looks like a closed card and opens its content as a page */
+a.card-link { display: flex; padding: 14px 20px; margin-bottom: 14px; justify-content: space-between; gap: 10px; color: var(--text); font-weight: 700; font-size: 0.96rem; text-decoration: none; }
+a.card-link::after { content: "\25B8"; color: var(--muted); font-size: 0.9rem; }
+a.card-link:hover { border-color: var(--accent); }
+.pager { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 12px; }
+.pager > a { margin-left: auto; color: var(--accent); }
+
 .details-body { margin-top: 16px; }
 /* Divider between the few needed and the many optional parts of a form */
 .field-hint a { color: var(--accent); }
