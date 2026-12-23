@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Order of the Backup Jobs Page (`db2worm-daemon`):** Running and recent runs come first, 10 per page, then the backup jobs, then the form for a new job. The form is closed until you open it.
 
 ### Fixed
+- **Syncs Without News No Longer Fill the Job List (`db2worm-daemon`):** A standby server looks for new backups every few minutes, and each look stayed in the list of recent runs. Now only the newest one per mirror stays; the history can still show all of them. The list also names what a run was for instead of `restore_test`.
 - **Relay Alert Only During a Transfer (`db2worm-daemon`):** After a pause Tailscale often starts on a relay and switches to a direct link once data flows. A standby server that looks for new backups every few minutes would have raised an alert each time. DB2WORM now looks at the path while data moves, also during downloads, and only then warns.
 - **No False Error About the Archive Password on a Standby Server (`db2worm-daemon`):** `doctor` failed on a standby server without an archive password, even if the main server does not encrypt its backups. It now reports success while the syncs work, and otherwise a hint.
 - **Form for a New Job Could Not Be Closed (`db2worm-daemon`):** Without any backup job, "Close" opened the same form again.
