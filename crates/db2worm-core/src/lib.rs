@@ -47,8 +47,8 @@ pub use disk::{
 };
 pub use error::CoreError;
 pub use hash::{
-    HASH_BUFFER_SIZE_BYTES, Sha256StreamHasher, sha256_file, sha256_file_with_cancel,
-    verify_file_sha256,
+    HASH_BUFFER_SIZE_BYTES, Sha256StreamHasher, sha256_file, sha256_file_until,
+    sha256_file_with_cancel, verify_file_sha256,
 };
 pub use i18n::{Locale, MessageKey, translate};
 pub use manifest::{

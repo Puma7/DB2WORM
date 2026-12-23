@@ -912,14 +912,14 @@ mod tests {
             cfg
         }
 
-        /// The bundled program, but `command` runs `body` instead.
+        /// The bundled program, but `command` (a shell pattern) runs `body` instead.
         fn broken(dir: &Path, command: &str, body: &str) -> PathBuf {
             let script = dir.join("lzlab-broken");
             let real = bundled();
             std::fs::write(
                 &script,
                 format!(
-                    "#!/bin/sh\nif [ \"$1\" = {command} ]; then {body}; fi\nexec '{}' \"$@\"\n",
+                    "#!/bin/sh\ncase \"$1\" in {command}) {body} ;; esac\nexec '{}' \"$@\"\n",
                     real.display()
                 ),
             )
@@ -959,7 +959,7 @@ mod tests {
 
             // A check that cannot run does not settle the failure.
             let body = "echo 'no space left' >&2; exit 3";
-            let full = config(dir.path(), broken(dir.path(), "pack-verified", body));
+            let full = config(dir.path(), broken(dir.path(), "pack-*", body));
             let check = run_check(&full, now()).await;
             assert_eq!(check.outcome, CheckOutcome::NotRun, "{}", check.detail);
             assert!(LzlHealth::load(dir.path()).has_failed_check());

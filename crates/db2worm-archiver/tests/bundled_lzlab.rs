@@ -266,7 +266,7 @@ async fn passwords_that_lzlab_would_read_differently_are_rejected() {
 async fn the_password_is_not_on_the_command_line() {
     let dir = tempfile::tempdir().unwrap();
     let (source, size, sha256) = sample_backup(dir.path());
-    let (config, log) = recording(dir.path(), "");
+    let (config, log) = recording(dir.path(), "none", "");
     let lzlab = LzLabArchiver::new(config).unwrap();
     let password = SecretString::new("Visible-In-Ps-4711");
     let hooks = ArchiveProgressHooks::default();
@@ -298,8 +298,8 @@ async fn the_password_is_not_on_the_command_line() {
         .await
         .unwrap();
     let log = std::fs::read_to_string(log).unwrap();
-    // Packing, opening the new archive again, and unpacking.
-    assert_eq!(log.matches("--passphrase-stdin").count(), 3, "{log}");
+    // Packing, the audit, opening the new archive again, and unpacking.
+    assert_eq!(log.matches("--passphrase-stdin").count(), 4, "{log}");
     assert!(!log.contains("4711"), "{log}");
 }
 
@@ -375,10 +375,10 @@ async fn streaming_and_calibration_work() {
     assert!(!report.candidates.is_empty());
 }
 
-/// Runs the real program and records each call. `after_pack` is shell code that runs after a
-/// successful `pack-verified`, with the new files in `$lzl` and `$lzr`.
+/// Runs the real program and records each call. `after` is shell code that runs after a successful
+/// `command`, with the new files in `$lzl` and `$lzr` and the output in `$out`.
 #[cfg(unix)]
-fn recording(dir: &Path, after_pack: &str) -> (LzLabConfig, PathBuf) {
+fn recording(dir: &Path, command: &str, after: &str) -> (LzLabConfig, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
     let log = dir.join("calls.log");
     let script = dir.join("lzlab-recording");
@@ -391,9 +391,9 @@ echo "$*" >> '{log}'
 for arg in "$@"; do
   case "$arg" in *.lzl*) lzl=$arg ;; *.lzr*) lzr=$arg ;; esac
 done
-if [ "$1" != pack-verified ]; then exec '{real}' "$@"; fi
+if [ "$1" != {command} ]; then exec '{real}' "$@"; fi
 out=$('{real}' "$@") || exit $?
-{after_pack}
+{after}
 echo "$out"
 "#,
             log = log.display(),
@@ -438,79 +438,233 @@ async fn pack(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_pair_is_verified_once_with_the_automatic_thread_count() {
+async fn a_pair_is_verified_once_with_the_chosen_thread_count() {
     let dir = tempfile::tempdir().unwrap();
-    let (source, _, _) = sample_backup(dir.path());
-    let (config, log) = recording(dir.path(), "");
+    let (source, _, sha256) = sample_backup(dir.path());
+    let (config, log) = recording(dir.path(), "none", "");
     let auto = recommended_auto_threads();
+    let several = config.clone().with_max_threads(6);
 
-    let packed = pack(config.clone(), &source, dir.path()).await.unwrap();
+    // Several threads: the backup is hashed while it is packed, then the pair is audited.
+    let packed = pack(several, &source, dir.path()).await.unwrap();
+    assert_eq!(packed.original_sha256, sha256);
     assert_eq!(
         sha256_file(&packed.archive_path).unwrap(),
         (packed.archive_sha256.clone(), packed.archive_size_bytes)
     );
-    let packs = calls(&log, "pack-verified");
+    let packs = calls(&log, "pack-protected");
     assert_eq!(packs.len(), 1);
     assert!(
-        packs[0].starts_with(&format!(
-            "pack-verified --audit-threads {auto} -- compact 2 {auto} "
-        )),
+        packs[0].starts_with("pack-protected --audit-threads 6 -- compact 2 6 "),
         "{}",
         packs[0]
     );
-    assert!(calls(&log, "audit").is_empty());
+    let audits = calls(&log, "audit");
+    assert_eq!(audits.len(), 1);
+    assert!(
+        audits[0].starts_with(&format!(
+            "audit --audit-threads 6 --source-sha256 {sha256} -- "
+        )),
+        "{}",
+        audits[0]
+    );
+    assert!(calls(&log, "pack-verified").is_empty());
     assert!(calls(&log, "plan").is_empty());
 
-    // A chosen pack count also applies to the verification.
+    // The automatic count applies to packing and verification.
     std::fs::remove_file(&log).unwrap();
-    pack(config.clone().with_max_threads(6), &source, dir.path())
-        .await
-        .unwrap();
-    assert!(
-        calls(&log, "pack-verified")[0]
-            .starts_with("pack-verified --audit-threads 6 -- compact 2 6 ")
-    );
+    pack(config.clone(), &source, dir.path()).await.unwrap();
+    let command = if auto > 1 {
+        "pack-protected"
+    } else {
+        "pack-verified"
+    };
+    assert!(calls(&log, command)[0].starts_with(&format!(
+        "{command} --audit-threads {auto} -- compact 2 {auto} "
+    )));
 
-    // Configured counts are passed on unchanged and do not alter the archive.
+    // One thread: one step after the other. Configured counts are passed on unchanged and do not
+    // alter the archive.
     std::fs::remove_file(&log).unwrap();
     let explicit = config.with_max_threads(1).with_audit_threads(3);
     let again = pack(explicit, &source, dir.path()).await.unwrap();
-    assert!(
-        calls(&log, "pack-verified")[0]
-            .starts_with("pack-verified --audit-threads 3 -- compact 2 1 ")
-    );
+    let packs = calls(&log, "pack-verified");
+    assert_eq!(packs.len(), 1);
+    assert!(packs[0].starts_with("pack-verified --audit-threads 3 -- compact 2 1 "));
+    assert!(calls(&log, "audit").is_empty());
+    assert_eq!(again.original_sha256, sha256);
     assert_eq!(again.archive_sha256, packed.archive_sha256);
     assert_eq!(again.sidecar_sha256, packed.sidecar_sha256);
 }
 
+/// Writes one wrong byte into a new file.
+#[cfg(unix)]
+fn overwrite(file: &str) -> String {
+    format!(r#"printf X | dd of="${file}" bs=1 seek=100 conv=notrunc 2>/dev/null"#)
+}
+
 #[cfg(unix)]
 #[tokio::test]
-async fn files_that_change_after_the_verification_fail_the_job() {
-    for (after_pack, expected) in [
+async fn files_that_change_after_a_step_fail_the_job() {
+    let longer = r#"printf X >> "$lzl""#.to_string();
+    let cases = [
+        // After the last check by LZLab, with one thread and with several.
+        (1, "pack-verified", overwrite("lzl"), "changed after"),
+        (1, "pack-verified", overwrite("lzr"), "changed after"),
+        (1, "pack-verified", longer.clone(), "changed after"),
+        (4, "audit", overwrite("lzl"), "changed after"),
+        (4, "audit", overwrite("lzr"), "changed after"),
+        (4, "audit", longer.clone(), "changed after"),
+        // Between packing and the audit.
+        (4, "pack-protected", overwrite("lzl"), "`audit` exited"),
+        (4, "pack-protected", overwrite("lzr"), "`audit` exited"),
+        (4, "pack-protected", longer, "`audit` exited"),
+        // Missing or wrong reports.
         (
-            r#"printf X | dd of="$lzl" bs=1 seek=100 conv=notrunc 2>/dev/null"#,
-            "changed after",
+            1,
+            "pack-verified",
+            r#"out="${out% sidecar_bytes=*}""#.to_string(),
+            "sidecar_bytes",
         ),
         (
-            r#"printf X | dd of="$lzr" bs=1 seek=100 conv=notrunc 2>/dev/null"#,
+            4,
+            "pack-protected",
+            r#"out="${out% sidecar_bytes=*}""#.to_string(),
+            "sidecar_bytes",
+        ),
+        (4, "audit", "out=".to_string(), "external_hash"),
+        (
+            4,
+            "audit",
+            r#"out="external_hash=false ${out#*external_hash=true }""#.to_string(),
+            "did not compare",
+        ),
+        (
+            4,
+            "audit",
+            format!("out='external_hash=true archive_sha256={}'", "a".repeat(64)),
             "changed after",
         ),
-        (r#"printf X >> "$lzl""#, "changed after"),
-        (r#"out="${out% sidecar_bytes=*}""#, "sidecar_bytes"),
-    ] {
+    ];
+    for (threads, command, after, expected) in cases {
+        let label = format!("{threads} threads, {command}, {after}");
         let dir = tempfile::tempdir().unwrap();
         let (source, _, _) = sample_backup(dir.path());
-        let (config, _) = recording(dir.path(), after_pack);
-        let err = pack(config, &source, dir.path()).await.unwrap_err();
-        assert!(matches!(err, LzLabError::VerificationFailed(_)), "{err}");
-        assert!(err.to_string().contains(expected), "{err}");
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .filter(|name| name.contains(".lzl") || name.contains(".lzr"))
-            .collect();
-        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let (config, _) = recording(dir.path(), command, &after);
+        let err = pack(config.with_max_threads(threads), &source, dir.path())
+            .await
+            .unwrap_err();
+        assert!(err.is_damage(), "{label}: {err}");
+        assert!(err.to_string().contains(expected), "{label}: {err}");
+        assert_eq!(new_files(dir.path()), Vec::<String>::new(), "{label}");
     }
+}
+
+/// Archives, repair data and parts of them in `dir`.
+#[cfg(unix)]
+fn new_files(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".lzl") || name.contains(".lzr") || name.contains(".part"))
+        .collect()
+}
+
+/// The backup is read twice at the same time. Both reads must have seen the same content.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_backup_that_changes_while_it_is_packed_fails_the_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, size, _) = sample_backup(dir.path());
+    let other = dir.path().join("other.bak");
+    let mut bytes = std::fs::read(&source).unwrap();
+    bytes[usize::try_from(size / 2).unwrap()] ^= 1;
+    std::fs::write(&other, bytes).unwrap();
+    // The program packs another file than the one that was hashed.
+    let script = dir.path().join("lzlab-swapped");
+    let real = vendor_dir().join("linux-x64/lzlab").canonicalize().unwrap();
+    let text = format!(
+        "#!/bin/sh\n[ \"$1\" = pack-protected ] || exec '{real}' \"$@\"\n\
+         exec '{real}' \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" \"$7\" '{other}' \"$9\" \"${{10}}\" \"${{11}}\"\n",
+        real = real.display(),
+        other = other.display(),
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let config = LzLabConfig::new(script).with_max_threads(4);
+    let err = pack(config, &source, dir.path()).await.unwrap_err();
+    assert!(err.is_damage(), "{err}");
+    assert!(err.to_string().contains("source SHA-256 mismatch"), "{err}");
+    assert_eq!(new_files(dir.path()), Vec::<String>::new());
+}
+
+/// LZLab leaves its temporary file behind if it is killed, so a failed hash waits for it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_hash_of_the_backup_leaves_no_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, _, _) = sample_backup(dir.path());
+    let script = dir.path().join("lzlab-slow");
+    let real = vendor_dir().join("linux-x64/lzlab").canonicalize().unwrap();
+    // The backup grows after its size was read, so the hash fails while LZLab is still packing.
+    let text = format!(
+        "#!/bin/sh\n[ \"$1\" = pack-protected ] || {{ printf X >> '{source}'; exec '{real}' \"$@\"; }}\n\
+         touch '{part}'\nsleep 1\nrm '{part}'\nexec '{real}' \"$@\"\n",
+        source = source.display(),
+        real = real.display(),
+        part = dir.path().join("private.part").display(),
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let config = LzLabConfig::new(script).with_max_threads(4);
+    let err = pack(config, &source, dir.path()).await.unwrap_err();
+    assert!(
+        err.to_string().contains("changed while it was packed"),
+        "{err}"
+    );
+    assert_eq!(new_files(dir.path()), Vec::<String>::new());
+}
+
+/// A failed or cancelled pack must not leave the hash of a large backup running.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_pack_stops_the_hash_of_the_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("large.bak");
+    // Sparse: takes no space, but hashing it takes many seconds.
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len(64 << 30)
+        .unwrap();
+    let script = dir.path().join("lzlab-failing");
+    let real = vendor_dir().join("linux-x64/lzlab").canonicalize().unwrap();
+    let text = format!(
+        "#!/bin/sh\n[ \"$1\" = pack-protected ] || exec '{}' \"$@\"\necho broken >&2\nexit 3\n",
+        real.display()
+    );
+    std::fs::write(&script, text).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let config = LzLabConfig::new(script).with_max_threads(4);
+    let err = pack(config, &source, dir.path()).await.unwrap_err();
+    assert!(
+        matches!(&err, LzLabError::CommandFailed { command, code: Some(3), .. } if command == "pack-protected"),
+        "{err}"
+    );
+    // The file is closed as soon as the hash stops.
+    let is_open = || {
+        std::fs::read_dir("/proc/self/fd")
+            .into_iter()
+            .flatten()
+            .filter_map(|fd| std::fs::read_link(fd.ok()?.path()).ok())
+            .any(|target| target == source)
+    };
+    for _ in 0..100 {
+        if !is_open() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the backup is still being read");
 }
 
 #[cfg(unix)]
@@ -518,7 +672,7 @@ async fn files_that_change_after_the_verification_fail_the_job() {
 async fn automatic_threads_shrink_until_the_memory_limit_fits() {
     let dir = tempfile::tempdir().unwrap();
     let (source, size, _) = sample_backup(dir.path());
-    let (config, log) = recording(dir.path(), "");
+    let (config, log) = recording(dir.path(), "none", "");
     let plan = |config: LzLabConfig| async move {
         LzLabArchiver::new(config)
             .unwrap()
