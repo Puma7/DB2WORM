@@ -3333,6 +3333,18 @@ async fn finalize_standby_alerts(
     if next_state != loaded_state || !state_path.is_file() {
         let _ = next_state.save(&state_path);
     }
+    // Nobody else notices when the standby server itself fails, because it only reads. A server
+    // that makes backups pings after those, and a good sync must not cover up a missing backup.
+    if cfg.server.role == crate::jobs::ServerRole::Hotspare
+        && !summary.cancelled
+        && !summary.results.is_empty()
+        && summary.failed_dbs.is_empty()
+        && !next_state.blocks_heartbeat()
+        && let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg))
+        && let Err(err) = notifier.ping_dead_man_switch(summary.operation_id).await
+    {
+        warn!(operation_id = %summary.operation_id, error = %err, "Dead-man's-switch ping failed");
+    }
     summary
 }
 
@@ -5115,6 +5127,75 @@ mod tests {
             body(&store),
             "No longer watched (promoted, or without backups for weeks): erp"
         );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn only_a_healthy_standby_server_sends_a_sign_of_life() {
+        use super::{
+            CatalogStore, DaemonConfig, Mutex, OperationId, StandbyTaskRunSummary,
+            finalize_standby_alerts,
+        };
+        use crate::jobs::ServerRole;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let pings = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = std::sync::Arc::clone(&pings);
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let _ = socket.read(&mut [0u8; 2048]).await;
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        // Whether a look at the storage with this outcome was followed by a ping.
+        let pinged = async |role: ServerRole, error: Option<&str>, has_looked: bool| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut cfg = DaemonConfig {
+                data_dir: dir.path().to_path_buf(),
+                ..Default::default()
+            };
+            cfg.server.role = role;
+            cfg.notify.dead_man_switch_url = Some(format!("http://{addr}/ping"));
+            cfg.notify.allow_insecure_local_urls = true;
+            let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+            let result = crate::standby::StandbyDbRunResult {
+                source_database: "erp".to_string(),
+                target_database: "erp".to_string(),
+                sync_action: "up_to_date".to_string(),
+                applied_steps: 0,
+                covered_until_utc: None,
+                checkdb_ran: false,
+                checkdb_passed: None,
+                checkdb_summary: None,
+                error: error.map(str::to_string),
+            };
+            let summary = StandbyTaskRunSummary {
+                operation_id: OperationId::new(),
+                task_id: "mirror".to_string(),
+                task_name: "Mirror".to_string(),
+                results: if has_looked { vec![result] } else { Vec::new() },
+                succeeded_dbs: Vec::new(),
+                failed_dbs: error
+                    .map(|e| vec![("erp".to_string(), e.to_string())])
+                    .unwrap_or_default(),
+                alert_decision: String::new(),
+                cancelled: false,
+            };
+            let before = pings.load(std::sync::atomic::Ordering::SeqCst);
+            finalize_standby_alerts(&cfg, &catalog, summary).await;
+            pings.load(std::sync::atomic::Ordering::SeqCst) > before
+        };
+        assert!(pinged(ServerRole::Hotspare, None, true).await);
+        assert!(!pinged(ServerRole::Hotspare, Some("sync down"), true).await);
+        assert!(!pinged(ServerRole::Hotspare, None, false).await);
+        // It would cover up that this server's own backups are missing.
+        assert!(!pinged(ServerRole::Combined, None, true).await);
     }
 
     #[tokio::test]

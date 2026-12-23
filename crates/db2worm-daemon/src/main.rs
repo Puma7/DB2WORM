@@ -3617,6 +3617,7 @@ mod tests {
             "/backup-jobs",
             "/restore",
             "/standby",
+            "/servers",
             "/history",
         ] {
             let resp = client.get(format!("{base}{path}")).send().await.unwrap();

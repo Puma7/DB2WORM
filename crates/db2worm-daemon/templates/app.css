@@ -1785,3 +1785,17 @@ html[data-theme="dark"] .run-chart {
 .timeline-chip.is-ok { color: var(--ok); border-color: var(--ok-border); background: var(--ok-bg); }
 .timeline-chip.is-failed { color: var(--err); border-color: var(--err-border); background: var(--err-bg); }
 .timeline-chip[aria-pressed="true"] { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* All servers (/servers) */
+.server-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(270px, 1fr));
+  gap: 14px;
+  margin: 14px 0;
+}
+.server-card { margin-top: 0; display: flex; flex-direction: column; align-items: flex-start; }
+.server-card .sub-panel-title { width: 100%; }
+.server-card strong { overflow-wrap: anywhere; }
+.server-card ul { margin: 8px 0 14px; padding-left: 18px; }
+.server-card li { margin-bottom: 4px; overflow-wrap: anywhere; }
+.server-card .btn { margin-top: auto; }

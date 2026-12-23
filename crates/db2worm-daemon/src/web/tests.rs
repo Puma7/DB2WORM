@@ -4537,3 +4537,87 @@ async fn the_overview_shows_how_reliable_the_lzl_archives_are() {
     assert!(page.contains("The archive shop_FULL.lzl was damaged on"));
     server.abort();
 }
+
+#[tokio::test]
+async fn servers_page_shows_what_each_server_can_know() {
+    let (base, state, handle, _dir, _) = standby_server().await;
+    let get = |lang: &str| {
+        let url = format!("{base}/servers?lang={lang}");
+        async move { reqwest::get(url).await.unwrap().text().await.unwrap() }
+    };
+    let data_dir = state.config_snapshot().data_dir;
+    let set_due = |hours: i64| {
+        let mut store = StandbyStateStore::load(&data_dir);
+        let mut db = store.get("mirror", "erp").unwrap().clone();
+        let now = Utc::now();
+        db.last_sync_utc = Some(now);
+        db.covered_until_utc = Some(now - chrono::Duration::hours(1));
+        db.newer_backup_expected_by_utc = Some(now + chrono::Duration::hours(hours));
+        store.upsert(db);
+        store.save(&data_dir).unwrap();
+    };
+
+    let fresh = get("en").await;
+    assert!(fresh.contains(">Beta</span>") && fresh.contains("No backup yet"));
+    assert!(fresh.contains("If this server itself fails, nobody notices."));
+    assert!(fresh.contains("An alert reaches nobody right now"));
+    assert!(fresh.contains("watcher_status_path"));
+    assert!(!fresh.contains("Not visible from here"));
+
+    set_due(5);
+    let fine = get("de").await;
+    assert!(fine.contains("Neue Sicherungen kommen an.") && fine.contains("Alarm, wenn bis"));
+    set_due(-1);
+    assert!(get("en").await.contains(">Silent</span>"));
+
+    let report = |at: DateTime<Utc>, problems: &[&str]| {
+        let json = serde_json::json!({
+            "checked_at_utc": at,
+            "healthy": problems.is_empty(),
+            "problems": problems,
+        });
+        std::fs::write(data_dir.join("watcher_status.json"), json.to_string()).unwrap();
+    };
+    set_due(5);
+    report(Utc::now(), &[]);
+    assert!(get("en").await.contains("The stored backups are fine."));
+    std::fs::write(
+        data_dir.join("watcher_status.json"),
+        serde_json::json!({
+            "checked_at_utc": Utc::now(),
+            "healthy": true,
+            "contents_not_checked": true,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let unchecked = get("en").await;
+    assert!(unchecked.contains("does not check the contents"));
+    assert!(!unchecked.contains("The stored backups are fine."));
+    report(Utc::now(), &["broken archive"]);
+    assert!(get("en").await.contains("It reports 1 problem(s)"));
+    report(Utc::now() - chrono::Duration::days(4), &[]);
+    assert!(get("en").await.contains(">Silent</span>"));
+    let mut cfg = state.config_snapshot();
+    cfg.watcher_status_path = Some(data_dir.join("missing.json"));
+    cfg.notify.dead_man_switch_url = Some("https://hc-ping.com/x".to_string());
+    state.replace_config(cfg);
+    let unread = get("en").await;
+    assert!(unread.contains("The report cannot be read right now."));
+    assert!(unread.contains("the configured ping service notices"));
+    assert!(!unread.contains("hc-ping.com"));
+
+    // A server that only makes backups cannot see its standby server, and says why.
+    let mut cfg = state.config_snapshot();
+    cfg.server.role = ServerRole::Backup;
+    cfg.restore_tasks.clear();
+    state.replace_config(cfg);
+    let main = get("en").await;
+    assert!(main.contains("Not visible from here") && main.contains("Main server (this one)"));
+
+    let mut cfg = state.config_snapshot();
+    cfg.server.role = ServerRole::Hotspare;
+    state.replace_config(cfg);
+    assert!(get("en").await.contains("does not fetch the backups"));
+    handle.abort();
+}
