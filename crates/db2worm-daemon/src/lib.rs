@@ -3283,12 +3283,21 @@ mod watermark_tests {
                     2,
                 );
                 progress.end_step(run_profile::PHASE_LOCAL_COPY);
-                // Long enough for the first load sample.
                 tokio::time::sleep(Duration::from_millis(700)).await;
-                let live = state
-                    .coordinator
-                    .live_run_profile(&op_id.to_string())
-                    .unwrap();
+                let live_profile = || {
+                    state
+                        .coordinator
+                        .live_run_profile(&op_id.to_string())
+                        .unwrap()
+                };
+                // The first load sample can take longer than that on a busy Windows server.
+                for _ in 0..100 {
+                    if live_profile().memory_total > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let live = live_profile();
                 assert_eq!(live.state, "running");
                 assert_eq!(state.coordinator.live_run_profiles().len(), 1);
                 assert!(live.duration_ms >= 700);
