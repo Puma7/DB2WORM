@@ -675,6 +675,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         <div class="field" style="margin-top:10px;">
           <label class="field-label" for="w1_webhooks">{% if is_de %}Webhook-URLs (eine pro Zeile, optional){% else %}Webhook URLs (one per line, optional){% endif %}</label>
           <textarea id="w1_webhooks" rows="2">{{ cfg_webhook_urls }}</textarea>
+          {% include "chat_webhooks_help.html" %}
         </div>
         <div class="btn-row">
           <button type="button" class="btn-secondary btn-sm" onclick="wizardTestWebhooks('w1_webhooks', 'w1-alert-res')">{% if is_de %}Webhooks testen{% else %}Test Webhooks{% endif %}</button>
@@ -771,7 +772,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         </label>
       </div>
       <div id="w1-no-alerts" class="alert alert-warn hidden" style="margin-top:12px;">
-        {% if is_de %}<strong>Niemand wird benachrichtigt.</strong> Schlägt ein Backup fehl, siehst du das nur auf dieser Oberfläche. Trage in Schritt 4 Telegram oder einen Webhook ein. E-Mail richtest du in den <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">Einstellungen</a> ein.{% else %}<strong>Nobody is notified.</strong> If a backup fails, you only see it in this interface. Enter Telegram or a webhook in step 4. Email is set up in the <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">settings</a>.{% endif %}
+        {% if is_de %}<strong>Niemand wird benachrichtigt.</strong> Schlägt ein Backup fehl, siehst du das nur auf dieser Oberfläche. Trage in Schritt 4 Telegram oder einen Webhook (auch Teams, Slack, Discord) ein. E-Mail richtest du in den <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">Einstellungen</a> ein.{% else %}<strong>Nobody is notified.</strong> If a backup fails, you only see it in this interface. Enter Telegram or a webhook (also Teams, Slack, Discord) in step 4. Email is set up in the <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">settings</a>.{% endif %}
       </div>
       <div id="w1-apply-res" class="inline-result" role="status" aria-live="polite"></div>
     </div>
@@ -1132,6 +1133,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       <div class="field" style="margin-top:10px;">
         <label class="field-label" for="w2_webhooks">{% if is_de %}Webhook-URLs (eine pro Zeile, optional){% else %}Webhook URLs (one per line, optional){% endif %}</label>
         <textarea id="w2_webhooks" rows="2">{{ cfg_webhook_urls }}</textarea>
+        {% include "chat_webhooks_help.html" %}
       </div>
       <div class="btn-row">
         <button type="button" class="btn-secondary btn-sm" onclick="wizardTestWebhooks('w2_webhooks', 'w2-alert-res')">{% if is_de %}Webhooks testen{% else %}Test Webhooks{% endif %}</button>
@@ -1154,7 +1156,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
       <p class="small muted">{% if is_de %}<strong>Für den Notfall:</strong> Die Benutzer (Logins) des Haupt-SQL-Servers stehen nicht in der Datenbank und werden nicht mitkopiert. Lege den Login deiner Anwendung auch auf diesem SQL Server an, sonst kann sie sich nach einem Ausfall hier nicht anmelden.{% else %}<strong>For an emergency:</strong> the logins of the main SQL Server are not part of the database and are not copied. Create the login of your application on this SQL Server too, or it cannot sign in here after a failure.{% endif %}</p>
       <div id="w2-no-alerts" class="alert alert-warn hidden" style="margin-top:12px;">
-        {% if is_de %}<strong>Niemand wird benachrichtigt.</strong> Findet die Prüfung (CHECKDB) einen Fehler oder bleiben Backups aus, siehst du das nur auf dieser Oberfläche. Trage in Schritt 4 Telegram oder einen Webhook ein. E-Mail richtest du in den <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">Einstellungen</a> ein.{% else %}<strong>Nobody is notified.</strong> If the check (CHECKDB) finds an error or backups stop arriving, you only see it in this interface. Enter Telegram or a webhook in step 4. Email is set up in the <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">settings</a>.{% endif %}
+        {% if is_de %}<strong>Niemand wird benachrichtigt.</strong> Findet die Prüfung (CHECKDB) einen Fehler oder bleiben Backups aus, siehst du das nur auf dieser Oberfläche. Trage in Schritt 4 Telegram oder einen Webhook (auch Teams, Slack, Discord) ein. E-Mail richtest du in den <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">Einstellungen</a> ein.{% else %}<strong>Nobody is notified.</strong> If the check (CHECKDB) finds an error or backups stop arriving, you only see it in this interface. Enter Telegram or a webhook (also Teams, Slack, Discord) in step 4. Email is set up in the <a href="/settings?lang={{ lang }}&theme={{ theme }}#section-alerts">settings</a>.{% endif %}
       </div>
       <div id="w2-apply-res" class="inline-result" role="status" aria-live="polite"></div>
       <details class="guide-box">

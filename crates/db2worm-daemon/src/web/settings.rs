@@ -3203,6 +3203,52 @@ pub(super) struct WebhooksTestRequest {
     pub(super) webhook_urls: Option<String>,
 }
 
+/// Names the chat services that were recognized. A Teams workflow only confirms that it received the
+/// message, not that it posted it.
+fn webhook_test_summary(locale: Locale, urls: &[String]) -> String {
+    let targets: Vec<WebhookTarget> = urls
+        .iter()
+        .filter_map(|raw| reqwest::Url::parse(raw).ok())
+        .map(|url| WebhookTarget::of(&url))
+        .collect();
+    let mut names: Vec<&str> = targets
+        .iter()
+        .map(|t| t.service_name().unwrap_or("Webhook"))
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    let names = names.join(", ");
+    let mut summary = say!(
+        locale,
+        "Testnachricht gesendet ({names}).",
+        "Test message sent ({names}).",
+    );
+    if targets.contains(&WebhookTarget::Teams) {
+        summary.push_str(&say!(
+            locale,
+            " Sieh im Teams-Kanal nach, ob sie angekommen ist: Teams bestätigt nur den Empfang.",
+            " Check the Teams channel to see whether it arrived: Teams only confirms that it received the message.",
+        ));
+    }
+    summary
+}
+
+fn webhook_error_text(locale: Locale, err: &NotifyError) -> String {
+    match err {
+        NotifyError::ChatRejected { service, status } => say!(
+            locale,
+            "{service} hat die Nachricht abgelehnt (HTTP {status}). Prüfe den Link oder erstelle in {service} einen neuen.",
+            "{service} rejected the message (HTTP {status}). Check the link or create a new one in {service}.",
+        ),
+        NotifyError::RetiredTeamsConnector => say!(
+            locale,
+            "Microsoft hat diese Art von Teams-Links (webhook.office.com) im Mai 2026 abgeschaltet. Erstelle in Teams unter „Workflows“ einen neuen Link.",
+            "Microsoft switched off this type of Teams link (webhook.office.com) in May 2026. Create a new link in Teams under \"Workflows\".",
+        ),
+        other => other.to_string(),
+    }
+}
+
 pub(super) async fn test_webhooks_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -3262,16 +3308,7 @@ pub(super) async fn test_webhooks_handler(
         })
         .await;
     if report.all_succeeded() {
-        let summary = match ui_locale {
-            Locale::De => format!(
-                "{} Webhook(s) erfolgreich zugestellt.",
-                report.delivered_count
-            ),
-            Locale::En => format!(
-                "Delivered test notification to {} webhook(s).",
-                report.delivered_count
-            ),
-        };
+        let summary = webhook_test_summary(ui_locale, &urls);
         {
             let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
             let _ = cat.record_audit_event(&AuditEvent::success(
@@ -3290,7 +3327,7 @@ pub(super) async fn test_webhooks_handler(
         let detail = report
             .errors
             .iter()
-            .map(ToString::to_string)
+            .map(|err| webhook_error_text(ui_locale, err))
             .collect::<Vec<_>>()
             .join("; ");
         {
@@ -6954,5 +6991,39 @@ pub(super) async fn recommend_lzlab_handler(
             }))
             .into_response()
         }
+    }
+}
+
+#[cfg(test)]
+mod webhook_text_tests {
+    use super::*;
+
+    #[test]
+    fn webhook_test_names_the_services_and_the_limit_of_teams() {
+        let slack = "https://hooks.slack.com/services/T/B/x".to_string();
+        let teams = "https://a.environment.api.powerplatform.com/x".to_string();
+        let other = "https://ntfy.sh/topic".to_string();
+        assert_eq!(
+            webhook_test_summary(Locale::En, &[slack.clone(), slack, other]),
+            "Test message sent (Slack, Webhook)."
+        );
+        let german = webhook_test_summary(Locale::De, &[teams]);
+        assert!(
+            german.starts_with("Testnachricht gesendet (Microsoft Teams). Sieh im Teams-Kanal")
+        );
+    }
+
+    #[test]
+    fn webhook_errors_name_the_next_step_in_the_language_of_the_page() {
+        let rejected = NotifyError::ChatRejected {
+            service: "Discord",
+            status: 404,
+        };
+        assert!(webhook_error_text(Locale::De, &rejected).contains("in Discord einen neuen"));
+        assert!(webhook_error_text(Locale::En, &rejected).contains("new one in Discord"));
+        let retired = webhook_error_text(Locale::De, &NotifyError::RetiredTeamsConnector);
+        assert!(retired.contains("Workflows"));
+        let other = NotifyError::InvalidUrl("unparseable URL".to_string());
+        assert_eq!(webhook_error_text(Locale::De, &other), other.to_string());
     }
 }

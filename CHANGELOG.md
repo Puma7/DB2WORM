@@ -6,10 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- **Alerts to Microsoft Teams, Slack and Discord (Beta) (`db2worm-notify`, `db2worm-daemon`, `db2worm-watch`):** Enter the webhook link of a channel in the existing webhook field. DB2WORM recognizes the service by the link and sends a message in its format. Before, every webhook received the same general format, which Teams and Discord cannot show. The settings and the setup wizard explain how to get the link, the test names the services, and a rejected link gets a clear message with the next step. Old Teams links (`webhook.office.com`), which Microsoft switched off in May 2026, are named as such.
+- **Beta Label (`db2worm-daemon`):** Features that are built in but not fully supported yet carry a "Beta" label in the interface and are listed under "Beta Features" in the README.
 - **Compression Benchmark With Your Own Data (`db2worm-daemon`):** On `/backup-jobs` the benchmark can now measure with the data of a backup job, either with a backup started right away or with the next full backup. DB2WORM copies pieces from all over the finished backup, 1 GiB by default, and measures once the backup is uploaded. With several databases it takes the largest one. The copy stays in the working folder on the server and is deleted after the measurement; a backup never fails because of it.
 - **Benchmark Compared With Real Backups (`db2worm-daemon`):** The result shows the savings and packing time of earlier full backups next to what the test expects for the same setting, and warns if they differ clearly.
 
 ### Changed
+- **Webhooks to Slack and Power Automate (`db2worm-notify`):** Links to `hooks.slack.com` and `*.api.powerplatform.com` no longer receive the general JSON fields (`severity`, `title`, `body`, `operation_id`), but the message format of Slack and Teams. A Power Automate flow of your own that reads these fields must be adapted. All other webhooks stay as they were.
 - **Quick Benchmark Measures the Common Settings (`db2worm-daemon`):** The quick test with your own data also finds the number of CPU threads and shows the matrix, but only measures the settings that matter in practice and the one the job uses. It is the new default on the page; generated sample data is still available as a rough estimate.
 
 ## [1.0.0-rc.31] - 2026-12-23

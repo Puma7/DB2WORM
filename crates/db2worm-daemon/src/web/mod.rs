@@ -39,7 +39,7 @@ use db2worm_db_postgres::{
 };
 use db2worm_notify::{
     AlertState, DEFAULT_TELEGRAM_BOT_TOKEN_ENV, NotificationMessage, Notifier, NotifyConfig,
-    SmtpConfig, SmtpTlsMode, TelegramConfig, validate_telegram_chat_id,
+    NotifyError, SmtpConfig, SmtpTlsMode, TelegramConfig, WebhookTarget, validate_telegram_chat_id,
 };
 use db2worm_restore::{
     MsSqlRestoreScriptOptions, PgRestoreStrategy, build_mssql_best_reachable_from_manifests,
