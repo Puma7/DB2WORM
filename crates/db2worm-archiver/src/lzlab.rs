@@ -5061,7 +5061,7 @@ fn main() {
             let p = dir
                 .path()
                 .join(format!("{stem}{}", std::env::consts::EXE_SUFFIX));
-            std::fs::copy(&fault_base, &p).unwrap();
+            std::fs::hard_link(&fault_base, &p).unwrap();
             LzLabArchiver::new(LzLabConfig::new(p)).unwrap()
         };
 
@@ -5480,7 +5480,7 @@ fn main() {
         let slow_bin = dir
             .path()
             .join(format!("slow_timeout{}", std::env::consts::EXE_SUFFIX));
-        std::fs::copy(&fault_base, &slow_bin).unwrap();
+        std::fs::hard_link(&fault_base, &slow_bin).unwrap();
         let mut to_cfg = LzLabConfig::new(slow_bin);
         to_cfg.command_timeout = Duration::from_millis(50);
         let fast_timeout = LzLabArchiver::new(to_cfg).unwrap();
