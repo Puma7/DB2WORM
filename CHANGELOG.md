@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.31] - 2026-12-23
+
 ### Added
 - **Hint About Missing Notifications in the Wizards (`db2worm-daemon`):** The last step of the backup and standby wizards says so if nobody would hear about a failed backup or a failed CHECKDB.
 - **Steps, Progress and Server Load of Restores (`db2worm-daemon`, `db2worm-db-mssql`, `db2worm-catalog`):** A restore, a hotspare run, a failover and a restore test now have the same page as a backup: steps over time above CPU, memory, disk and network. The database restore is split into creating the files, full, differential and log backups, completing the restore and `DBCC CHECKDB`. While it runs, the page, the job list, the overview and the standby pages show what SQL Server is doing, how far it is and the time left. The history lists these runs in a table of their own; hotspare runs that found nothing new or only applied LOG backups are hidden there at first. The percentage needs `VIEW SERVER STATE` for the login; PostgreSQL does not report one.
