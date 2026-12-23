@@ -5041,7 +5041,10 @@ mod tests {
         };
         assert!(check(Some(14), 14).is_ok());
         assert!(check(None, 30).is_ok());
-        let err = check(Some(14), 15).unwrap_err();
-        assert!(err.contains("cannot be kept longer"), "{err}");
+        assert!(
+            check(Some(14), 15)
+                .unwrap_err()
+                .contains("cannot be kept longer")
+        );
     }
 }
