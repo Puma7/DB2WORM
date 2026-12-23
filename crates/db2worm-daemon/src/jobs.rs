@@ -184,7 +184,7 @@ pub enum ArchiveFormat {
     Zip,
     /// Store native database backup uncompressed without wrapping in an archive.
     None,
-    /// LZLab container + paired parity (`.lzl` + `.lzr`, AES-256-GCM when encrypted; Zstd / Zstd Fast 1 / LZ4).
+    /// LZLab container + paired parity (`.lzl` + `.lzr`, AES-256-GCM or XChaCha20-Poly1305 when encrypted; Zstd / Zstd Fast 1 / LZ4).
     LzLab,
 }
 
