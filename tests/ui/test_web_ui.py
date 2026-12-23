@@ -188,6 +188,22 @@ class HealthyBackupTests(PageChecks, LabTestCase):
         expect(page.get_by_text("Nachtsicherung").first).to_be_visible()
         self.assert_clean(page)
 
+    def test_the_job_list_says_what_a_run_was_for(self):
+        run = {"state": "completed", "started_at_utc": "2026-12-23T01:00:00Z"}
+        jobs = [
+            run | {"operation_id": "op-1", "action": "restore_test", "kind": "standby"},
+            run | {"operation_id": "op-2", "action": "restore_test", "kind": "restore_test"},
+            run | {"operation_id": "op-3", "action": "FULL", "kind": "backup"},
+        ]
+        reply = {"ok": True, "running_count": 0, "queued_count": 0, "jobs": jobs}
+        page = self.open("/restore", "de")
+        page.route("**/api/jobs", lambda route: route.fulfill(json=reply))
+        page.goto(f"{self.base}/backup-jobs?lang=de")
+        rows = page.locator("#live-jobs-container tbody tr")
+        for index, text in enumerate(["Hotspare · op-1", "Restore-Test · op-2", "FULL · op-3"]):
+            expect(rows.nth(index)).to_contain_text(text)
+        self.assert_clean(page)
+
     def test_backup_jobs_page_starts_with_the_runs_ten_per_page(self):
         def run(number, state="completed"):
             done = None if state == "running" else "2026-12-23T01:05:00Z"
