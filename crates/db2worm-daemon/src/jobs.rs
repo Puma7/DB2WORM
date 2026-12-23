@@ -595,6 +595,10 @@ pub struct RestoreMirrorTaskConfig {
     /// Optional nightly UTC hour (`0..=23`) to run isolated `DBCC CHECKDB` verification (`None` = verify every new FULL).
     #[serde(default)]
     pub checkdb_hour_utc: Option<u32>,
+    /// Pause the mirror when a check finds errors in the database, until an operator decides.
+    /// Off: the mirror keeps following the main server and only raises the alert.
+    #[serde(default)]
+    pub pause_on_corruption: bool,
 }
 
 impl Default for RestoreMirrorTaskConfig {
@@ -615,6 +619,7 @@ impl Default for RestoreMirrorTaskConfig {
             poll_interval_minutes: 0,
             verify_checkdb: true,
             checkdb_hour_utc: None,
+            pause_on_corruption: false,
         }
     }
 }

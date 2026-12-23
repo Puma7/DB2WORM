@@ -1733,10 +1733,18 @@ async fn verify_restored_postgres_database(
                 );
                 return Ok("pg_class verified (amcheck skipped: insufficient privilege)");
             }
+            Err(PgError::CommandFailed { stderr, .. }) if reports_corruption(&stderr) => {
+                return Err(PgError::Corrupted(stderr));
+            }
             Err(err) => return Err(err),
         }
     }
     Ok("pg_class integrity check passed")
+}
+
+/// SQLSTATE class `XX`: `data_corrupted` or `index_corrupted`, as printed with verbose messages.
+fn reports_corruption(stderr: &str) -> bool {
+    stderr.contains("XX001") || stderr.contains("XX002")
 }
 
 /// Creates the staging database and marks it as owned by DB2WORM, so an interrupted run can be
@@ -2433,6 +2441,15 @@ mod client_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn only_corruption_codes_count_as_damage() {
+        assert!(reports_corruption(
+            "ERROR:  XX002: item order invariant violated for index \"a\""
+        ));
+        assert!(reports_corruption("ERROR:  XX001: invalid page in block 3"));
+        assert!(!reports_corruption("FATAL:  57P01: terminating connection"));
     }
 
     #[test]

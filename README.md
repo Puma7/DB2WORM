@@ -99,6 +99,8 @@ Click any real recovery point (`FULL`, `DIFF`, `LOG`, or exact-second `STOPAT`) 
 
 ### 5. Standby Server With Automatic `DBCC CHECKDB` (`/standby`)
 
+In an emergency, **Emergency: stop now** halts the mirror. You then take over with the newest state, or pick a point on the timeline (for example yesterday at noon). DB2WORM rebuilds the copy to that point, checks it and only then makes this server the main server. Per mirror you choose whether a failed check stops it or whether it keeps applying backups.
+
 Set it up on the second server (**Setup Wizards -> Set Up a Standby Server**), not on the main server. It looks into the storage by itself (every 10 minutes by default), fetches new backups with a read-only account, restores them and checks every new full backup. The two servers never connect to each other. If the main server stops delivering backups, the standby server raises an alert. The **Restore** page is for bringing back one state, once.
 
 Shows for every mirror how current it is and whether the last check passed. If the main server fails, the takeover (**Emergency Failover, `WITH RECOVERY`**) is behind a deliberate second step with a confirmation.

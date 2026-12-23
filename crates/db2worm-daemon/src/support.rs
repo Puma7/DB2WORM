@@ -1636,6 +1636,7 @@ pub struct RedactedRestoreTaskSummary {
     pub poll_interval_minutes: u32,
     pub verify_checkdb: bool,
     pub checkdb_hour_utc: Option<u32>,
+    pub pause_on_corruption: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2212,6 +2213,7 @@ fn build_redacted_config(
             poll_interval_minutes: t.poll_interval_minutes,
             verify_checkdb: t.verify_checkdb,
             checkdb_hour_utc: t.checkdb_hour_utc,
+            pause_on_corruption: t.pause_on_corruption,
         })
         .collect();
 

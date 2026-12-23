@@ -355,7 +355,7 @@ pub(super) async fn resolve_mssql_relocate_dirs(
     Ok((data_clean, log_clean))
 }
 
-fn save_standby_state_logged(state_store: &StandbyStateStore, data_dir: &Path) {
+pub(super) fn save_standby_state_logged(state_store: &StandbyStateStore, data_dir: &Path) {
     if let Err(err) = state_store.save(data_dir) {
         warn!(error = %err, "Failed persisting standby_state.json (#113)");
     }
@@ -1440,6 +1440,14 @@ async fn execute_single_mssql_standby_db_with_progress(
                 Err(PreCommitError::Failed(format!(
                     "Target database '{target_db}' already exists ({db_state:?}) and overwrite_existing = false"
                 )))
+            } else if db_state != TargetDbState::NotFound
+                && is_waiting_for(data_dir, &task.id, target_db)
+            {
+                // A rebuild would destroy the copy that is about to take over.
+                sync_action = "kept_for_failover".to_string();
+                Err(PreCommitError::Failed(format!(
+                    "{NEEDS_REBUILD} '{target_db}' ({reason}). It was not started, so the copy stays as it is."
+                )))
             } else if !force_verify
                 && let Some(prev) = prev_state.as_ref()
                 && let Some(last_error) = prev.last_error.clone()
@@ -1741,8 +1749,15 @@ async fn execute_single_mssql_standby_db_with_progress(
         cur_state.applied_backup_id = latest_backup_id;
         cur_state.covered_until_utc = Some(plan.covered_until_utc);
         cur_state.applied_restore_mode = Some(task.restore_mode);
+        cur_state.takeover_candidate_since_utc = None;
     }
     let covered_until_utc = plan.covered_until_utc;
+    // Otherwise the mirror waits for the next LOG, which never comes from a lost main server.
+    let misses_newest = is_waiting_for(data_dir, &task.id, target_db)
+        && newest_plan
+            .steps
+            .last()
+            .is_some_and(|newest| newest.last_lsn > latest_step.last_lsn);
     let plan = &newest_plan;
     let full_step = &plan.steps[0];
     cur_state.last_sync_utc = Some(now_utc);
@@ -1765,9 +1780,14 @@ async fn execute_single_mssql_standby_db_with_progress(
     let mut checkdb_ran = false;
     let mut checkdb_passed = None;
     let mut checkdb_summary = None;
-    let mut final_error = None;
+    let mut final_error = misses_newest.then(|| {
+        format!(
+            "{NEEDS_REBUILD} '{target_db}', because the storage holds a newer FULL or DIFF without the LOGs before it. The rebuild was not started, so the copy stays as it is."
+        )
+    });
 
     if !progress.is_some_and(crate::JobProgressHandle::is_cancelled)
+        && !is_waiting_for(data_dir, &task.id, target_db)
         && should_run_checkdb(
             task,
             prev_state.as_ref(),
@@ -1940,9 +1960,9 @@ async fn execute_single_mssql_standby_db_with_progress(
                 .map(|report| (report, files.len()))
                 .map_err(PreCommitError::Failed)
         };
-        // A failover does not wait for the check. A later run repeats it.
+        // Neither a failover nor a stopped mirror waits for the check. A later run repeats it.
         let check_res: Result<(CheckDbReport, usize), PreCommitError> =
-            match unless_failover_waits(data_dir, Duration::ZERO, check).await {
+            match unless_check_must_end(data_dir, progress, check).await {
                 Some(res) => res,
                 None => {
                     if check_db_touched.load(Ordering::Relaxed) {
@@ -1977,7 +1997,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                     )
                 } else {
                     format!(
-                        "DBCC CHECKDB CORRUPTION DETECTED on '{source_db}' ({} issue(s)): {}",
+                        "{CORRUPTION_FOUND} on '{source_db}' ({} issue(s)): {}",
                         report.issues.len(),
                         report.summary
                     )
@@ -1986,6 +2006,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                     catalog,
                     op_id,
                     source_db,
+                    Some(source_key),
                     plan.covered_until_utc,
                     duration_secs,
                     files_restored,
@@ -2017,6 +2038,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                     catalog,
                     op_id,
                     source_db,
+                    Some(source_key),
                     plan.covered_until_utc,
                     duration_secs,
                     plan.steps.len(),
@@ -2503,6 +2525,7 @@ async fn execute_single_postgres_standby_db_with_progress(
                         catalog,
                         op_id,
                         source_db,
+                        Some(source_key),
                         manifest.created_at_utc,
                         duration_secs,
                         1,
@@ -2543,6 +2566,7 @@ async fn execute_single_postgres_standby_db_with_progress(
                         catalog,
                         op_id,
                         source_db,
+                        Some(source_key),
                         manifest.created_at_utc,
                         duration_secs,
                         1,
@@ -2591,8 +2615,8 @@ async fn execute_single_postgres_standby_db_with_progress(
             true,
             PgRestorePurpose::Test,
         );
-        let Some(res) = unless_failover_waits(data_dir, Duration::ZERO, check).await else {
-            // A failover does not wait for the check. A later run repeats it.
+        let Some(res) = unless_check_must_end(data_dir, progress, check).await else {
+            // Neither a failover nor a stopped mirror waits for the check. A later run repeats it.
             drop_interrupted_check(executor, DatabaseEngine::PostgreSql, &check_db).await;
             state_store.upsert(cur_state);
             save_standby_state_logged(state_store, data_dir);
@@ -2612,6 +2636,7 @@ async fn execute_single_postgres_standby_db_with_progress(
                     catalog,
                     op_id,
                     source_db,
+                    Some(source_key),
                     manifest.created_at_utc,
                     duration_secs,
                     1,
@@ -2634,6 +2659,7 @@ async fn execute_single_postgres_standby_db_with_progress(
                     catalog,
                     op_id,
                     source_db,
+                    Some(source_key),
                     manifest.created_at_utc,
                     duration_secs,
                     1,
@@ -2690,6 +2716,7 @@ pub(super) fn record_standby_restore_test(
     catalog: &Mutex<CatalogStore>,
     op_id: OperationId,
     database_name: &str,
+    source_key: Option<&str>,
     target_point_in_time_utc: DateTime<Utc>,
     duration_secs: u64,
     files_restored: usize,
@@ -2709,7 +2736,11 @@ pub(super) fn record_standby_restore_test(
         checkdb_passed: passed,
         passed,
         summary: summary.to_string(),
-        source_id: None,
+        // Untagged backups of old versions are stored under the database name.
+        source_id: source_key
+            .map(str::trim)
+            .filter(|key| !key.is_empty() && !key.eq_ignore_ascii_case(database_name))
+            .map(str::to_string),
     };
     if let Ok(cat) = catalog.lock() {
         let _ = cat.record_restore_test(&rec);
@@ -2724,6 +2755,42 @@ pub(super) fn record_standby_restore_test(
             )
         };
         let _ = cat.record_audit_event(&ev);
+    }
+}
+
+/// Start of the result when a check ran to the end and found errors, unlike a check that could not
+/// run, for example for lack of space.
+pub(crate) const CORRUPTION_FOUND: &str = "DBCC CHECKDB CORRUPTION DETECTED";
+
+/// Start of the error when only a rebuild would bring the newest backups into a mirror that is about
+/// to take over.
+pub(crate) const NEEDS_REBUILD: &str =
+    "The newest backups can only be applied by rebuilding the mirror";
+
+/// Start of the result of a point-in-time restore whose check ran to the end.
+pub(super) const RESTORED_AND_CHECKED: &str = "Disaster Recovery restored";
+
+/// Whether a recorded check found errors in the database itself.
+pub(crate) fn check_found_errors(test: &RestoreTestRecord) -> bool {
+    !test.passed
+        && [CORRUPTION_FOUND, RESTORED_AND_CHECKED]
+            .iter()
+            .any(|start| test.summary.starts_with(start))
+}
+
+impl StandbyDbRunResult {
+    /// Whether this run found errors in the database itself. A run that only repeats an earlier
+    /// result does not count.
+    #[must_use]
+    pub fn found_corruption(&self) -> bool {
+        self.sync_action != "waiting_to_retry"
+            && [&self.checkdb_summary, &self.error]
+                .into_iter()
+                .flatten()
+                .any(|text| {
+                    text.contains(CORRUPTION_FOUND)
+                        || text.contains(db2worm_db_postgres::AMCHECK_CORRUPTION)
+                })
     }
 }
 

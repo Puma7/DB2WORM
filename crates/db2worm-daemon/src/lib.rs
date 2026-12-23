@@ -91,7 +91,7 @@ pub use executor::{
     execute_scheduled_action_with_job_options, execute_scheduled_action_with_options,
     execute_standby_mirror_task, execute_standby_mirror_task_with_progress,
     format_restore_test_target_label, load_observed_worm_level, load_worm_probe_state,
-    promote_standby_mirror_task, save_observed_worm_level,
+    promote_standby_mirror_task, save_observed_worm_level, take_over_from_point,
 };
 pub use jobs::{
     ArchiveFormat, BackupJobConfig, BrokenChainBehavior, CompressionOptions, CompressionPriority,
@@ -507,6 +507,11 @@ impl ProtectedCancelPhase {
     }
 }
 
+/// Start of the names of all jobs that sync or check a mirror.
+const STANDBY_JOB_PREFIX: &str = "Hotspare: ";
+/// Applies the newest backups before a failover, followed by the mirror id.
+pub(crate) const CATCH_UP_JOB_PREFIX: &str = "Catch up and take over: ";
+
 /// Bit flag inside `JobCancelHandle::state` indicating operator cancellation was requested.
 const CANCEL_REQUESTED_BIT: u8 = 0x80;
 /// Mask for the encoded `ProtectedCancelPhase` (`0` = cancellable, `1..=4` = protected phase).
@@ -535,6 +540,8 @@ pub struct JobCancelHandle {
     notify: Arc<Notify>,
     /// Combined atomic state: bit `0x80` = cancelled, bits `0x0F` = `Option<ProtectedCancelPhase>`.
     state: Arc<AtomicU8>,
+    /// Becomes a cancellation as soon as the protected phase ends.
+    stop_after_step: Arc<AtomicBool>,
 }
 
 impl Default for JobCancelHandle {
@@ -550,6 +557,7 @@ impl JobCancelHandle {
             cancelled: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             state: Arc::new(AtomicU8::new(0)),
+            stop_after_step: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -583,6 +591,25 @@ impl JobCancelHandle {
                 self.notify.notify_waiters();
                 return Ok(());
             }
+        }
+    }
+
+    /// Cancels as soon as no step is protected any more. Work that may be cut off inside a protected
+    /// phase ends earlier through [`Self::wait_stop_requested`].
+    pub(crate) fn request_stop_after_step(&self) {
+        self.stop_after_step.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        // The phase may have ended before the flag was set.
+        let _ = self.try_request_cancel();
+    }
+
+    pub(crate) async fn wait_stop_requested(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() || self.stop_after_step.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -631,6 +658,9 @@ impl JobCancelHandle {
                 .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                if phase.is_none() && self.stop_after_step.load(Ordering::SeqCst) {
+                    let _ = self.try_request_cancel();
+                }
                 return;
             }
         }
@@ -1466,6 +1496,73 @@ impl JobCoordinator {
         outcome
     }
 
+    /// Stops the syncs and checks of one mirror. A step that would leave the mirror unusable when cut
+    /// off still ends; nothing follows it. Returns whether there may be such a step.
+    pub fn cancel_standby_task_jobs(&self, task_id: &str, catalog: &Mutex<CatalogStore>) -> bool {
+        // Both must stop, so no short-circuit.
+        self.stop_mirror_jobs(task_id, STANDBY_JOB_PREFIX, None, catalog)
+            | self.cancel_catch_up(task_id, catalog)
+    }
+
+    /// Ends failovers of one mirror that still fetch the newest backups. Nothing takes over then.
+    pub(crate) fn cancel_catch_up(&self, task_id: &str, catalog: &Mutex<CatalogStore>) -> bool {
+        self.stop_mirror_jobs(task_id, CATCH_UP_JOB_PREFIX, None, catalog)
+    }
+
+    /// Ends the syncs of one mirror that wait behind the job `current`, which goes on.
+    pub(crate) fn cancel_syncs_behind(
+        &self,
+        current: OperationId,
+        task_id: &str,
+        catalog: &Mutex<CatalogStore>,
+    ) {
+        self.stop_mirror_jobs(task_id, STANDBY_JOB_PREFIX, Some(current), catalog);
+    }
+
+    fn stop_mirror_jobs(
+        &self,
+        task_id: &str,
+        name_prefix: &str,
+        except: Option<OperationId>,
+        catalog: &Mutex<CatalogStore>,
+    ) -> bool {
+        let ids: Vec<String> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter(|(_, job)| {
+                job.is_active()
+                    && Some(job.operation_id) != except
+                    && job
+                        .job_id
+                        .as_deref()
+                        .is_some_and(|id| id.trim().eq_ignore_ascii_case(task_id.trim()))
+                    && job
+                        .job_name
+                        .as_deref()
+                        .is_some_and(|name| name.starts_with(name_prefix))
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut has_protected_step = false;
+        for id in ids {
+            if self.cancel_job(&id, catalog) == CancelJobOutcome::ProtectedRestoreCommitting {
+                has_protected_step = true;
+                let handle = self
+                    .cancel_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&id)
+                    .cloned();
+                if let Some(handle) = handle {
+                    handle.request_stop_after_step();
+                }
+            }
+        }
+        has_protected_step
+    }
+
     fn reserve_job_slot(
         &self,
         dedup_key: &str,
@@ -2223,8 +2320,8 @@ impl JobCoordinator {
             .restore_tasks
             .iter()
             .find(|t| t.id.eq_ignore_ascii_case(task_id.trim()))
-            .map(|t| format!("Hotspare: {}", t.name))
-            .unwrap_or_else(|| format!("Hotspare: {task_id}"));
+            .map(|t| format!("{STANDBY_JOB_PREFIX}{}", t.name))
+            .unwrap_or_else(|| format!("{STANDBY_JOB_PREFIX}{task_id}"));
         self.record_standby_dispatch(&task_id, Utc::now());
         let cancel_handle = JobCancelHandle::new();
         self.record_job_entry(
@@ -2296,6 +2393,13 @@ impl JobCoordinator {
                 Some(progress),
             )
             .await;
+            if sb_summary
+                .results
+                .iter()
+                .any(StandbyDbRunResult::found_corruption)
+            {
+                web::pause_mirror_after_corruption(&state, &task_id, op_id).await;
+            }
             let action_summary = ActionRunSummary {
                 operation_id: sb_summary.operation_id,
                 action: ScheduledAction::RestoreTest,
@@ -2353,6 +2457,57 @@ impl JobCoordinator {
         Fut: Future<Output = ActionRunSummary> + Send + 'static,
     {
         self.spawn_control_task(state, action, dedup_key, None, task_fn)
+    }
+
+    /// A failover that first applies the newest backups. It waits for no lane either, but the
+    /// operator can cancel it until this server takes over.
+    pub(crate) fn spawn_catch_up_failover<F, Fut>(
+        &self,
+        state: Arc<AppState>,
+        task_id: &str,
+        task_fn: F,
+    ) -> OperationId
+    where
+        F: FnOnce(Arc<AppState>, OperationId, JobProgressHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = ActionRunSummary> + Send + 'static,
+    {
+        let action = ScheduledAction::RestoreTest;
+        let dedup_key = format!("catch-up:{}", task_id.trim().to_ascii_lowercase());
+        let op_id = match self.reserve_job_slot(&dedup_key, None) {
+            Ok(id) => id,
+            Err(existing) => return existing,
+        };
+        let cancel_handle = JobCancelHandle::new();
+        self.record_job_entry(
+            op_id,
+            BackgroundJobStatus::new_queued(
+                op_id,
+                action,
+                Some(task_id.trim().to_string()),
+                Some(format!("{CATCH_UP_JOB_PREFIX}{}", task_id.trim())),
+                true,
+            ),
+        );
+        let progress = self.make_progress_handle(op_id, cancel_handle.clone());
+        let mut run_guard =
+            self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
+        tokio::spawn(async move {
+            if state.coordinator.is_shutting_down() {
+                state.coordinator.mark_aborted_on_shutdown(op_id, action);
+            } else if cancel_handle.is_cancelled() {
+                state.coordinator.mark_cancelled_before_start(op_id, action);
+            } else {
+                state
+                    .coordinator
+                    .mark_running(op_id, &dedup_key, &state.catalog);
+                let summary = task_fn(Arc::clone(&state), op_id, progress).await;
+                state
+                    .coordinator
+                    .finish_job_entry(op_id, summary, &state.catalog);
+            }
+            run_guard.mark_completed();
+        });
+        op_id
     }
 
     fn spawn_control_task<F, Fut>(
@@ -2433,6 +2588,33 @@ impl JobCoordinator {
         F: FnOnce(Arc<AppState>, OperationId, JobProgressHandle) -> Fut + Send + 'static,
         Fut: Future<Output = ActionRunSummary> + Send + 'static,
     {
+        self.spawn_progress_task_in(
+            Lane::Heavy,
+            state,
+            action,
+            dedup_key,
+            job_name,
+            cancellable,
+            task_fn,
+        )
+    }
+
+    /// Like [`Self::spawn_progress_task`], in the given lane.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spawn_progress_task_in<F, Fut>(
+        &self,
+        lane: Lane,
+        state: Arc<AppState>,
+        action: ScheduledAction,
+        dedup_key: String,
+        job_name: String,
+        cancellable: bool,
+        task_fn: F,
+    ) -> OperationId
+    where
+        F: FnOnce(Arc<AppState>, OperationId, JobProgressHandle) -> Fut + Send + 'static,
+        Fut: Future<Output = ActionRunSummary> + Send + 'static,
+    {
         let op_id = match self.reserve_job_slot(&dedup_key, None) {
             Ok(id) => id,
             Err(existing) => return existing,
@@ -2446,7 +2628,6 @@ impl JobCoordinator {
         let mut run_guard =
             self.make_run_guard(op_id, dedup_key.clone(), None, None, cancel_handle.clone());
         let lanes = self.lanes.clone();
-        let lane = Lane::Heavy;
         let shutdown_flag = Arc::clone(&self.shutting_down);
         let shutdown_notify = Arc::clone(&self.shutdown_notify);
         tokio::spawn(async move {

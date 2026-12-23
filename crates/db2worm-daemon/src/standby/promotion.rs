@@ -74,6 +74,11 @@ pub(super) fn is_waiting_elsewhere(
         })
 }
 
+/// Whether a failover waits for exactly this database.
+pub(super) fn is_waiting_for(data_dir: &Path, task_id: &str, target_db: &str) -> bool {
+    is_waiting(data_dir) && !is_waiting_elsewhere(data_dir, task_id, Some(target_db))
+}
+
 async fn wait_until(is_true: impl Fn() -> bool) {
     while !is_true() {
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -92,6 +97,25 @@ pub(crate) async fn unless_failover_waits<T>(
         () = async {
             wait_until(|| is_waiting(data_dir)).await;
             tokio::time::sleep(grace).await;
+        } => None,
+    }
+}
+
+/// Runs a check, but gives up (`None`) as soon as a failover waits or the operator stops the mirror.
+/// A check works on its own copy, so it may be cut off at any time.
+pub(super) async fn unless_check_must_end<T>(
+    data_dir: &Path,
+    progress: Option<&crate::JobProgressHandle>,
+    check: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        done = unless_failover_waits(data_dir, Duration::ZERO, check) => done,
+        () = async {
+            match progress {
+                Some(p) => p.cancel_handle().wait_stop_requested().await,
+                None => std::future::pending().await,
+            }
         } => None,
     }
 }
