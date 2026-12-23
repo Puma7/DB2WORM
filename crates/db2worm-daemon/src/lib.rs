@@ -3157,6 +3157,9 @@ fn dispatch_scheduled_run(
     retried: bool,
 ) {
     let operation_id = match &job_id {
+        Some(id) if id.starts_with(file_jobs::FILE_JOB_SCOPE) => {
+            file_backup::spawn_file_backup(state, &id[file_jobs::FILE_JOB_SCOPE.len()..])
+        }
         Some(id) => state
             .coordinator
             .spawn_named_job(Arc::clone(state), id.clone(), action),
@@ -3543,7 +3546,14 @@ pub async fn run_daemon_server_with_ready(
                         for job in cfg_snap.file_jobs.iter().filter(|j| j.enabled) {
                             if job.is_due(&cfg_snap, last_evaluated, now) {
                                 info!(job_id = %job.id, "Dispatching scheduled file backup");
-                                file_backup::spawn_file_backup(&sched_state, &job.id);
+                                dispatch_scheduled_run(
+                                    &sched_state,
+                                    &sched_runs,
+                                    Some(job.alert_scope()),
+                                    ScheduledAction::FullRegular,
+                                    now,
+                                    false,
+                                );
                             }
                         }
                     }
@@ -4033,6 +4043,11 @@ mod watermark_tests {
         let dir = tempfile::tempdir().unwrap();
         let cfg = DaemonConfig {
             data_dir: dir.path().to_path_buf(),
+            file_jobs: vec![file_jobs::FileJobConfig {
+                id: "images".to_string(),
+                enabled: true,
+                ..Default::default()
+            }],
             ..DaemonConfig::default()
         };
         let state = Arc::new(AppState::new(
@@ -4051,6 +4066,14 @@ mod watermark_tests {
             now,
             false,
         );
+        dispatch_scheduled_run(
+            &state,
+            &runs,
+            Some("files:images".to_string()),
+            ScheduledAction::FullRegular,
+            now,
+            false,
+        );
         let cancelled = state
             .coordinator
             .spawn_action(Arc::clone(&state), ScheduledAction::RestoreTest);
@@ -4065,8 +4088,13 @@ mod watermark_tests {
         persist_scheduled_runs(&state, &runs).await;
         drop(busy);
 
-        let left =
-            ScheduledRuns::load(dir.path()).take_retryable(&state.config_snapshot(), Utc::now());
+        let mut cfg = state.config_snapshot();
+        let files = ScheduledRuns::load(dir.path()).take_retryable(&cfg, Utc::now());
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].file_job_id(), Some("images"));
+        // Without other jobs the legacy schedule is active.
+        cfg.file_jobs.clear();
+        let left = ScheduledRuns::load(dir.path()).take_retryable(&cfg, Utc::now());
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].action, ScheduledAction::FullCopyOnly);
         assert_eq!(left[0].dispatched_utc, now);

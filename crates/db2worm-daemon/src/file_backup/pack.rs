@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
 use db2worm_core::file_index::{
-    EntryKind, FileIndex, INDEX_ENTRY, IndexEntry, archive_name_bytes, mtime_ns,
+    EntryKind, FileIndex, INDEX_ENTRY, IndexEntry, archive_name_bytes, mtime_ns, tar_file_name,
 };
 use db2worm_core::{BackupKind, DatabaseEngine, check_available_space};
 
@@ -74,7 +74,7 @@ impl BackupProducer for FileProducer {
             .unwrap_or_else(|p| p.into_inner())
             .take()
             .ok_or_else(|| PipelineError::Producer("the files were already packed".to_string()))?;
-        let file_name = format!("{job_id}_{}.tar", backup_kind.as_str());
+        let file_name = tar_file_name(job_id, request.index.base_backup_id);
         let tar = staging_dir.join(&file_name);
         let target = tar.clone();
         let (packed, size) = tokio::task::spawn_blocking(move || pack(request, &target))
@@ -189,7 +189,7 @@ pub(super) fn pack(request: PackRequest, target: &Path) -> Result<(Packed, u64),
 
 impl TarWriter {
     fn add(&mut self, found: &FoundEntry) -> Result<IndexEntry, PackError> {
-        self.check_state(found.entry.size)?;
+        self.check_state(0)?;
         match self.try_add(found) {
             // Another program shortened the file meanwhile. That is over by now, or it is a file
             // that never holds still.
@@ -236,6 +236,8 @@ impl TarWriter {
         // Taken before reading: a change during the backup then counts as new in the next one.
         entry.size = meta.len();
         entry.mtime_ns = meta.modified().map_or(0, mtime_ns);
+        // The size may have changed a lot since the scan.
+        self.check_state(entry.size)?;
         header.set_metadata(&meta);
         header.set_size(entry.size);
         let start = self.position()?;

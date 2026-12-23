@@ -157,21 +157,51 @@ pub fn is_at_or_below(path: &str, folder: &str) -> bool {
     is_same && matches!(path.as_bytes().get(folder.len()), None | Some(b'/'))
 }
 
-/// File backups that can be restored, newest first: every FULL, and each DIFF with a FULL before it.
+/// Name of the tar file inside the archive. For a DIFF it names the FULL that it builds on, so that
+/// the manifests alone show whether that FULL is still there.
+#[must_use]
+pub fn tar_file_name(job_id: &str, base: Option<BackupId>) -> String {
+    match base {
+        Some(base) => format!("{job_id}{DIFF_MARK}{base}{TAR_SUFFIX}"),
+        None => format!("{job_id}_FULL{TAR_SUFFIX}"),
+    }
+}
+
+const DIFF_MARK: &str = "_DIFF_";
+const TAR_SUFFIX: &str = ".tar";
+
+/// The FULL that is needed to restore the file backup `of`: itself, or the one that a DIFF builds on.
+/// `None` when it is missing.
+#[must_use]
+pub fn full_for<'a>(
+    of: &BackupManifest,
+    manifests: &'a [BackupManifest],
+) -> Option<&'a BackupManifest> {
+    let mut fulls = manifests
+        .iter()
+        .filter(|m| m.engine == DatabaseEngine::Files && m.backup_kind == BackupKind::Full);
+    if of.backup_kind == BackupKind::Full {
+        return fulls.find(|m| m.backup_id == of.backup_id);
+    }
+    let base = of
+        .original_file_name
+        .strip_suffix(TAR_SUFFIX)
+        .and_then(|name| name.rsplit_once(DIFF_MARK))
+        .map(|(_, id)| id);
+    match base {
+        Some(id) => fulls.find(|m| m.backup_id.to_string() == id),
+        None => fulls
+            .filter(|m| m.created_at_utc < of.created_at_utc)
+            .max_by_key(|m| m.created_at_utc),
+    }
+}
+
+/// File backups that can be restored, newest first: every FULL, and each DIFF whose FULL is there.
 #[must_use]
 pub fn restorable_file_backups(manifests: &[BackupManifest]) -> Vec<&BackupManifest> {
-    let first_full = manifests
-        .iter()
-        .filter(|m| m.engine == DatabaseEngine::Files && m.backup_kind == BackupKind::Full)
-        .map(|m| m.created_at_utc)
-        .min();
     let mut usable: Vec<&BackupManifest> = manifests
         .iter()
-        .filter(|m| {
-            m.engine == DatabaseEngine::Files
-                && (m.backup_kind == BackupKind::Full
-                    || first_full.is_some_and(|full| full < m.created_at_utc))
-        })
+        .filter(|m| m.engine == DatabaseEngine::Files && full_for(m, manifests).is_some())
         .collect();
     usable.sort_by_key(|m| std::cmp::Reverse(m.created_at_utc));
     usable
@@ -217,6 +247,7 @@ mod tests {
             (r"\\?\UNC\nas\share", Some("UNC/nas/share")),
             ("D:a", None),
             ("images", None),
+            ("ab/c", None),
             ("/srv/../etc", None),
             ("", None),
         ] {
@@ -226,6 +257,10 @@ mod tests {
         assert!(is_at_or_below("srv/a/b", "srv/a"));
         assert!(!is_at_or_below("srv/ab", "srv/a"));
         assert!(is_at_or_below("D/Images/x", "D/images"));
+        assert!(is_at_or_below("UNC/nas/A", "UNC/NAS/a"));
+        for (path, folder) in [("srv/A", "srv/a"), ("Srv/A", "Srv/a"), ("s/A", "s/a")] {
+            assert!(!is_at_or_below(path, folder), "{path}");
+        }
     }
 
     #[test]
@@ -249,8 +284,80 @@ mod tests {
 
     #[test]
     fn times_before_1970_survive() {
-        for ns in [0, 5, -5, 1_800_000_000_123_456_789] {
+        // Windows counts in steps of 100 ns.
+        for ns in [0, 500, -500, 1_800_000_000_123_456_700] {
             assert_eq!(mtime_ns(system_time(ns)), ns);
         }
+    }
+
+    fn manifest(
+        engine: DatabaseEngine,
+        kind: BackupKind,
+        minute: i64,
+        original: &str,
+    ) -> BackupManifest {
+        let created_at_utc = DateTime::from_timestamp(minute * 60, 0).unwrap();
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "backup_id": BackupId::new(),
+            "engine": engine,
+            "database_name": "images",
+            "backup_kind": kind,
+            "is_copy_only": false,
+            "created_at_utc": created_at_utc,
+            "created_at_epoch": created_at_utc.timestamp(),
+            "archive_file_name": "a.7z",
+            "archive_size_bytes": 1,
+            "archive_sha256": "",
+            "original_file_name": original,
+            "original_size_bytes": 1,
+            "encrypted": true,
+            "header_encrypted": true,
+            "compression_level": 1,
+            "server_free_bytes": 0,
+            "worm_level_at_upload": crate::WormProtectionLevel::Configured,
+            "mssql_lsn": null,
+            "tool_version": "1",
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_diff_needs_exactly_the_full_it_was_made_from() {
+        use {BackupKind::Diff, BackupKind::Full, DatabaseEngine::Files};
+        assert_eq!(tar_file_name("images", None), "images_FULL.tar");
+        let old = manifest(Files, Full, 1, "images_FULL.tar");
+        let new = manifest(Files, Full, 3, "images_FULL.tar");
+        let of = |base: &BackupManifest, minute| {
+            let name = tar_file_name("images", Some(base.backup_id));
+            manifest(Files, Diff, minute, &name)
+        };
+        let old_diff = of(&old, 2);
+        let new_diff = of(&new, 4);
+        let ids = |list: &[&BackupManifest]| {
+            let list: Vec<BackupManifest> = list.iter().map(|m| (*m).clone()).collect();
+            restorable_file_backups(&list)
+                .iter()
+                .map(|m| m.backup_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            ids(&[&old, &old_diff, &new, &new_diff]),
+            [&new_diff, &new, &old_diff, &old].map(|m| m.backup_id)
+        );
+        // An older FULL is no replacement.
+        assert_eq!(
+            ids(&[&old, &old_diff, &new_diff]),
+            [&old_diff, &old].map(|m| m.backup_id)
+        );
+
+        // Without the name of its base, a DIFF belongs to the newest FULL before it.
+        let unnamed = manifest(Files, Diff, 3, "x.tar");
+        let all = [old.clone(), new.clone(), unnamed.clone()];
+        assert_eq!(full_for(&unnamed, &all), Some(&old));
+        assert_eq!(full_for(&new, &all), Some(&new));
+        assert_eq!(full_for(&new, &all[..1]), None);
+        let database = manifest(DatabaseEngine::MsSql, Full, 1, "x");
+        assert!(ids(&[&database, &unnamed]).is_empty());
     }
 }

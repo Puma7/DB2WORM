@@ -1241,6 +1241,16 @@ pub(crate) fn evaluate_inventory_and_plan(
             )),
         }
 
+        // A fresh DIFF of files is worth nothing without the FULL that holds the unchanged files.
+        if engine == DatabaseEngine::Files
+            && let Some(newest) = dated_manifests.iter().max_by_key(|m| m.created_at_utc)
+            && db2worm_core::file_index::full_for(newest, db_manifests).is_none()
+        {
+            problems.push(format!(
+                "Database '{db}': the newest file backup cannot be restored completely, because the FULL backup that it builds on is missing on {target_label}. Next step: start a new backup of this job in DB2WORM"
+            ));
+        }
+
         // DIFF freshness check with active daytime/night window (#71) — MS SQL by default (or explicit override).
         let should_check_diff = !retired
             && exp

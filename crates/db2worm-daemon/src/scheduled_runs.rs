@@ -13,6 +13,7 @@ use tracing::warn;
 
 use crate::ServerRole;
 use crate::config::DaemonConfig;
+use crate::file_jobs::FILE_JOB_SCOPE;
 use crate::scheduler::{ScheduledAction, validate_action_for_mode};
 
 const SCHEDULED_RUNS_FILE: &str = "scheduled_runs.json";
@@ -22,13 +23,20 @@ const MAX_RETRY_AGE_HOURS: i64 = 24;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ScheduledRun {
     pub operation_id: OperationId,
-    /// `None` for the legacy top-level `[schedule]`.
+    /// `None` for the legacy top-level `[schedule]`. A file backup has [`FILE_JOB_SCOPE`] in front.
     pub job_id: Option<String>,
     pub action: ScheduledAction,
     pub dispatched_utc: DateTime<Utc>,
     /// The run already is the repetition of an interrupted one and is not repeated again.
     #[serde(default)]
     pub retried: bool,
+}
+
+impl ScheduledRun {
+    /// The file backup job, if this is one.
+    pub fn file_job_id(&self) -> Option<&str> {
+        self.job_id.as_deref()?.strip_prefix(FILE_JOB_SCOPE)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -101,8 +109,14 @@ fn is_retryable(run: &ScheduledRun, cfg: &DaemonConfig, now: DateTime<Utc>) -> b
     if run.retried
         || age > Duration::hours(MAX_RETRY_AGE_HOURS)
         || cfg.server.role == ServerRole::Hotspare
-        || validate_action_for_mode(cfg.mode, run.action).is_err()
     {
+        return false;
+    }
+    if let Some(id) = run.file_job_id() {
+        // The operating mode only protects the backup chain of databases.
+        return cfg.file_jobs.iter().any(|job| job.enabled && job.id == id);
+    }
+    if validate_action_for_mode(cfg.mode, run.action).is_err() {
         return false;
     }
     match &run.job_id {
@@ -203,6 +217,19 @@ mod tests {
         let mut disabled = production_config();
         disabled.jobs[0].enabled = false;
         assert!(!is_retryable(&full, &disabled, now));
+
+        let file_run = run(Some("files:images"), ScheduledAction::FullRegular, now);
+        assert!(!is_retryable(&file_run, &cfg, now));
+        let mut files = test_mode;
+        files.file_jobs = vec![crate::file_jobs::FileJobConfig {
+            id: "images".to_string(),
+            enabled: true,
+            ..Default::default()
+        }];
+        assert!(is_retryable(&file_run, &files, now));
+        assert!(!is_retryable(&file_run, &files, now + Duration::hours(25)));
+        files.file_jobs[0].enabled = false;
+        assert!(!is_retryable(&file_run, &files, now));
 
         let mut legacy_only = production_config();
         legacy_only.jobs.clear();

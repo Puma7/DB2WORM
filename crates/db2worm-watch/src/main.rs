@@ -768,6 +768,17 @@ mod tests {
 
         std::fs::write(diff, b"broken").unwrap();
         assert!(!run_nas_audit(&cfg, now).unwrap().healthy);
+
+        std::fs::remove_dir_all(nas.join("_files/images/FULL")).unwrap();
+        let report = run_nas_audit(&cfg, now).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("builds on is missing")),
+            "{:?}",
+            report.problems
+        );
     }
 
     #[test]

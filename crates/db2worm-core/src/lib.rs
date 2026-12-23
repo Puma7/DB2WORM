@@ -2016,9 +2016,14 @@ mod tests {
         assert!(file_backup.validate().is_ok());
         let log_of_files = BackupManifest {
             backup_kind: BackupKind::Log,
-            ..file_backup
+            ..file_backup.clone()
         };
         assert!(log_of_files.validate().is_err());
+        let files_with_lsn = BackupManifest {
+            mssql_lsn: Some(MsSqlLsnMetadata::default()),
+            ..file_backup
+        };
+        assert!(files_with_lsn.validate().is_err());
 
         let mut ok_hybrid = v2_lzl.clone();
         ok_hybrid.compression_level = LZLAB_DEFAULT_ZSTD_LEVEL;
