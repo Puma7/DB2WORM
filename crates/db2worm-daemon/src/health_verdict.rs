@@ -211,7 +211,7 @@ pub fn judge_health(
         None
     };
     let mirrored_until = judge_standby(cfg, facts, &mut found);
-    judge_incidents(cfg, facts, &clock, &mut found);
+    judge_incidents(cfg, facts, now_utc, &clock, &mut found);
     judge_storage(facts, now_utc, &clock, &mut found);
     judge_archives(cfg, facts.lzl, now_utc, &clock, &mut found);
     if !cfg.is_unused()
@@ -995,6 +995,7 @@ fn judge_standby(
 fn judge_incidents(
     cfg: &DaemonConfig,
     facts: &HealthFacts<'_>,
+    now_utc: DateTime<Utc>,
     clock: &DisplayClock,
     found: &mut Findings,
 ) {
@@ -1051,6 +1052,25 @@ fn judge_incidents(
             None if scope.starts_with("standby:") => continue,
             // Judged in `judge_archives`.
             None if scope == crate::lzl_health::CHECK_SCOPE => continue,
+            None if scope == crate::fleet::WATCHER_SCOPE => {
+                // `judge_storage` already says so when the report is there and old.
+                if !facts
+                    .watcher
+                    .is_some_and(|w| is_watcher_silent(w.checked_at_utc, now_utc))
+                {
+                    found.add(
+                        HealthLevel::Warning,
+                        (
+                            "Der NAS-Wächter meldet sich nicht mehr. Läuft er noch?".to_string(),
+                            "The NAS watcher does not report any more. Is it still running?"
+                                .to_string(),
+                        ),
+                        ("Alle Server ansehen", "Show all servers"),
+                        "/servers",
+                    );
+                }
+                continue;
+            }
             None => (None, scope.as_str()),
         };
         let (what_de, what_en) = match action.to_ascii_lowercase().as_str() {
@@ -1963,6 +1983,13 @@ mod tests {
             watcher.checked_at_utc = at(7, 11, 0);
             assert_eq!(level(fx.facts()), warning);
         }
+        // Its alert says the same, unless the report cannot be read any more.
+        fx = fx.alert(crate::fleet::WATCHER_SCOPE);
+        assert_eq!(fx.judge(&cfg).findings.len(), 1);
+        fx.watcher = None;
+        let unread = fx.judge(&cfg);
+        assert_eq!((unread.level, unread.findings.len()), (warning, 1));
+        assert_eq!(unread.findings[0].path, "/servers");
     }
 
     #[test]
