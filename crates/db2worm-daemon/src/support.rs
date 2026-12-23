@@ -2746,6 +2746,7 @@ pub async fn generate_support_bundle(
             .take(DEFAULT_MAX_BENCHMARKS)
             .map(|b| {
                 let lzlab_profiles_count = b.results.iter().filter(|r| r.is_beta).count();
+                let recommended_label = b.suggested_label();
                 RedactedBenchmarkEntry {
                     recorded_at_utc: b.created_at_utc,
                     seven_zip_version: b.seven_zip_version,
@@ -2753,10 +2754,7 @@ pub async fn generate_support_bundle(
                     projected_db_gb: b.projected_db_gb,
                     threads: b.threads,
                     encrypted: b.encrypted,
-                    recommended_label: crate::benchmark::format_profile_label(
-                        b.recommendation.format,
-                        b.recommendation.level,
-                    ),
+                    recommended_label,
                     chosen_label: b
                         .chosen
                         .map(|c| crate::benchmark::format_profile_label(c.format, c.level)),
@@ -3605,6 +3603,7 @@ mod tests {
             lzlab_version: None,
             lzlab_sha256_prefix: None,
             lzlab_simd_path: None,
+            matrix: None,
         };
         CompressionBenchmarkStore::save(&data_dir, &[bench]).unwrap();
 

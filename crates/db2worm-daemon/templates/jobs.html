@@ -499,6 +499,7 @@
             <option value="1"{% if editing.compression_level == 1 %} selected{% endif %}>1 — Fastest (LZMA2 · {% if is_de %}Empfohlen{% else %}Recommended{% endif %})</option>
             <option value="2"{% if editing.compression_level == 2 %} selected{% endif %}>2 — Faster (LZMA2)</option>
             <option value="3"{% if editing.compression_level == 3 %} selected{% endif %}>3 — Fast (LZMA2)</option>
+            <option value="4"{% if editing.compression_level == 4 %} selected{% endif %}>4 — Fast+ (LZMA2)</option>
             <option value="5"{% if editing.compression_level == 5 %} selected{% endif %}>5 — Normal (LZMA2)</option>
             <option value="7"{% if editing.compression_level == 7 %} selected{% endif %}>7 — Maximum (LZMA2)</option>
             <option value="9"{% if editing.compression_level == 9 %} selected{% endif %}>9 — Ultra (LZMA2)</option>
@@ -777,29 +778,48 @@
 <!-- COMPRESSION BENCHMARK & PERSISTENT HISTORY -->
 <details class="card-details" id="compression-benchmark-card">
   <summary>{% if is_de %}Erweitert: Kompression messen{% else %}Advanced: measure compression{% endif %}</summary>
-  <p class="small muted">{% if is_de %}Vergleiche 7-Zip (Stufen 0, 1, 3, 5), ZIP (Stufen 1, 3) und optional LZLab (<code>.lzf</code> Parität &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) auf synthetischen SQL-Pages auf diesem Host, rechne Größe &amp; Laufzeit auf deine Ziel-DB hoch und vergleiche frühere Messungen inkl. Tool-Versionen.{% else %}Compare 7-Zip (levels 0, 1, 3, 5), ZIP (levels 1, 3), and optionally LZLab (<code>.lzf</code> parity &amp; <code>.lzl</code> Zstd 2 / Zstd Fast 1 / LZ4) on synthetic SQL pages on this host, project size &amp; duration for your target DB, and compare historical runs including tool versions.{% endif %}</p>
+  <p class="small muted">{% if is_de %}Misst auf diesem Server, wie schnell und wie klein ein Backup wird. Der ausführliche Test probiert alle Verfahren in den Stufen 1 bis 5 durch, findet die passende Zahl der CPU-Threads und zeigt, womit das Backup samt Upload am schnellsten fertig ist. Er dauert meist 5 bis 15 Minuten; volle und differenzielle Backups warten so lange.{% else %}Measures on this server how fast and how small a backup gets. The full test tries every method at levels 1 to 5, finds the right number of CPU threads and shows which setting finishes the backup and its upload soonest. It usually takes 5 to 15 minutes; full and differential backups wait until it is done.{% endif %}</p>
 
   <input type="hidden" id="bench_job_id" value="{% if show_editor %}{{ editing.id }}{% endif %}" />
-  <div class="field-grid-4">
+  <div class="field-grid-3">
     <div class="field">
-      <label class="field-label" for="bench_sample_mib">{% if is_de %}Stichprobe (MiB){% else %}Sample Size (MiB){% endif %}</label>
+      <label class="field-label" for="bench_mode">{% if is_de %}Umfang{% else %}Scope{% endif %}</label>
+      <select id="bench_mode" onchange="syncBenchMode()">
+        <option value="full" selected>{% if is_de %}Ausführlich (alle Verfahren und Stufen){% else %}Full (all methods and levels){% endif %}</option>
+        <option value="quick">{% if is_de %}Kurz (einzelne Stufen){% else %}Quick (a few levels){% endif %}</option>
+      </select>
+    </div>
+    <div class="field">
+      <label class="field-label" for="bench_sample_mib">{% if is_de %}Stichprobe{% else %}Sample Size{% endif %}</label>
       <select id="bench_sample_mib">
         <option value="16">16 MiB</option>
-        <option value="32" selected>32 MiB</option>
+        <option value="32">32 MiB</option>
         <option value="64">64 MiB</option>
+        <option value="128">128 MiB</option>
+        <option value="256" selected>256 MiB</option>
+        <option value="512">512 MiB</option>
+        <option value="1024">1024 MiB</option>
       </select>
+      <div class="field-hint">{% if is_de %}Größer misst genauer, vor allem auf schnellen Servern.{% else %}Larger is more accurate, above all on fast servers.{% endif %}</div>
     </div>
     <div class="field">
       <label class="field-label" for="bench_db_gb">{% if is_de %}Ziel-DB-Größe (GiB){% else %}Target DB Size (GiB){% endif %}</label>
       <input id="bench_db_gb" type="number" min="1" max="100000" value="{{ default_projected_db_gb }}" />
     </div>
     <div class="field">
-      <label class="field-label" for="bench_threads">{% if is_de %}CPU-Threads (-mmt){% else %}CPU Threads (-mmt){% endif %}</label>
+      <label class="field-label" for="bench_upload">{% if is_de %}Upload-Geschwindigkeit (Mbit/s){% else %}Upload Speed (Mbit/s){% endif %}</label>
+      <input id="bench_upload" type="number" min="1" max="100000" step="any" placeholder="{% if measured_upload_mbit.is_empty() %}{% if is_de %}z. B. 300{% else %}e.g. 300{% endif %}{% else %}{% if is_de %}gemessen: {{ measured_upload_mbit }}{% else %}measured: {{ measured_upload_mbit }}{% endif %}{% endif %}" />
+      <div class="field-hint">{% if measured_upload_mbit.is_empty() %}{% if is_de %}Noch nicht gemessen. Lässt sich im Ergebnis ändern.{% else %}Not measured yet. Can be changed in the result.{% endif %}{% else %}{% if is_de %}Leer = der gemessene Wert. Lässt sich im Ergebnis ändern.{% else %}Empty = the measured value. Can be changed in the result.{% endif %}{% endif %}</div>
+    </div>
+    <div class="field">
+      <label class="field-label" for="bench_threads">{% if is_de %}CPU-Threads{% else %}CPU Threads{% endif %}</label>
       <select id="bench_threads">
+        <option value="" selected>{% if is_de %}Automatisch durchtesten{% else %}Test automatically{% endif %}</option>
         <option value="1">1</option>
-        <option value="2" selected>2 (Default)</option>
+        <option value="2">2</option>
         <option value="4">4</option>
         <option value="6">6</option>
+        <option value="8">8</option>
       </select>
     </div>
     <div class="field">
@@ -820,13 +840,13 @@
     <label class="check-row" style="margin:0;">
       <input type="checkbox" id="bench_include_lzlab" checked />
       <span>
-        {% if is_de %}LZLab-Profile einbeziehen (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean / Adaptive / Hybrid / Plain / UTF-16){% else %}Include LZLab profiles (7z L1 + .lzf K32 &amp; LZLab Zstd 2 / Fast 1 / LZ4 / Lean / Adaptive / Hybrid / Plain / UTF-16){% endif %}
+{% if is_de %}LZLab mitmessen{% else %}Include LZLab{% endif %}
       </span>
     </label>
     <button type="button" class="btn btn-sm" id="btn-run-bench" onclick="runCompressionBenchmark()">
       {% if is_de %}Benchmark starten{% else %}Run Benchmark{% endif %}
     </button>
-    <span class="small muted">{% if is_de %}Für echte .bak-Stichproben auf dem Server: <code>db2wormd benchmark-compression --sample-file &lt;pfad.bak&gt;</code>{% else %}For real .bak slicing on the host: <code>db2wormd benchmark-compression --sample-file &lt;path.bak&gt;</code>{% endif %}</span>
+    <button type="button" class="btn btn-secondary btn-sm hidden" id="btn-cancel-bench">{% if is_de %}Abbrechen{% else %}Cancel{% endif %}</button>
   </div>
 
   <div id="bench-status" class="inline-result" role="status" aria-live="polite" style="margin-top:10px;"></div>
@@ -868,6 +888,7 @@
               </td>
               <td class="cell-nowrap small">{% if rec.chosen_label.is_empty() %}<span class="muted">—</span>{% else %}<span class="badge badge-info">✓ {{ rec.chosen_label }}</span>{% endif %}</td>
               <td class="cell-wrap">
+                {% if rec.is_matrix %}<button type="button" class="btn btn-secondary btn-sm" onclick="showStoredBenchMatrix('{{ rec.id }}')">{% if is_de %}Matrix anzeigen{% else %}Show Matrix{% endif %}</button>{% endif %}
                 <details>
                   <summary class="small" style="cursor:pointer;">{% if is_de %}Alle {{ rec.results.len() }} Stufen{% else %}All {{ rec.results.len() }} profiles{% endif %}</summary>
                   <div class="table-wrap" style="margin-top:6px;">
@@ -901,7 +922,7 @@
                           <td class="small mono">{{ row.projected_archive_gb }}</td>
                           <td class="small mono">{{ row.projected_minutes }}</td>
                           <td class="cell-nowrap">
-                            <button type="button" class="btn btn-secondary btn-sm" data-bench-id="{{ rec.id }}" data-bench-fmt="{{ row.format_value }}" data-bench-lvl="{{ row.level }}" data-bench-lzlab-profile="{{ row.lzlab_profile }}" data-bench-lzlab-codec="{{ row.lzlab_codec }}" data-bench-parity-k="{{ row.parity_k }}" data-bench-threads="{{ rec.threads }}" onclick="applyBenchmarkRow(this)">{% if is_de %}Übernehmen{% else %}Apply{% endif %}</button>
+                            <button type="button" class="btn btn-secondary btn-sm" data-bench-id="{{ rec.id }}" data-bench-fmt="{{ row.format_value }}" data-bench-lvl="{{ row.level }}" data-bench-lzlab-profile="{{ row.lzlab_profile }}" data-bench-lzlab-codec="{{ row.lzlab_codec }}" data-bench-parity-k="{{ row.parity_k }}" data-bench-threads="{{ row.threads }}" onclick="applyBenchmarkRow(this)">{% if is_de %}Übernehmen{% else %}Apply{% endif %}</button>
                           </td>
                         </tr>
                         {% endfor %}
@@ -920,6 +941,9 @@
   </div>
 </details>
 
+<script>
+{% include "bench-matrix.js" %}
+</script>
 <script>
   const JOB_CSRF = "{{ csrf_token }}";
   const JOB_IS_DE = {% if is_de %}true{% else %}false{% endif %};
@@ -1134,7 +1158,7 @@
     btn.dataset.benchLzlabProfile = row.lzlab_profile || '';
     btn.dataset.benchLzlabCodec = row.lzlab_codec || '';
     btn.dataset.benchParityK = row.parity_k ? String(row.parity_k) : '';
-    btn.dataset.benchThreads = String(rec.threads || '');
+    btn.dataset.benchThreads = String(row.threads || rec.threads || '');
     btn.textContent = JOB_IS_DE ? 'Übernehmen' : 'Apply';
     btn.addEventListener('click', function () { applyBenchmarkRow(btn); });
     return btn;
@@ -1203,11 +1227,12 @@
       const st = document.createElement('strong');
       st.textContent = row.label;
       tdLbl.appendChild(st);
-      if (!row.is_beta && rec.recommendation && row.format === rec.recommendation.format && row.level === rec.recommendation.level) {
+      const spot = rec.matrix && rec.matrix.sweet_spot;
+      if (spot ? isFastestBenchRow({ fastest: spot }, row) : !row.is_beta && rec.recommendation && row.format === rec.recommendation.format && row.level === rec.recommendation.level) {
         tdLbl.appendChild(document.createTextNode(' '));
         tdLbl.appendChild(renderBenchBadge('badge-ok', JOB_IS_DE ? 'Empfohlen' : 'Rec'));
       }
-      if (isFastestBenchRow(rec, row)) {
+      if (!rec.matrix && isFastestBenchRow(rec, row)) {
         tdLbl.appendChild(document.createTextNode(' '));
         tdLbl.appendChild(renderBenchBadge('badge-info', JOB_IS_DE ? 'Am schnellsten' : 'Fastest'));
       }
@@ -1252,13 +1277,44 @@
     return wrap;
   }
 
+  function showBenchMatrix(rec) {
+    const wrap = document.getElementById('bench-latest-wrap');
+    wrap.textContent = '';
+    wrap.classList.remove('hidden');
+    const title = document.createElement('strong');
+    title.textContent = (JOB_IS_DE ? 'Ausführlicher Test vom ' : 'Full test of ') + fmtBenchDate(rec.created_at_utc)
+      + ' · ' + rec.server_name + ' · ' + rec.cpu_count + (JOB_IS_DE ? ' CPU-Kerne' : ' CPU cores')
+      + ' · ' + Math.round(rec.sample_size_bytes / (1024 * 1024)) + ' MiB';
+    const box = document.createElement('div');
+    wrap.append(title, box);
+    window.db2wormShowBenchMatrix(box, rec, function (row) { return buildBenchApplyButton(rec, row); });
+  }
+
+  async function showStoredBenchMatrix(id) {
+    const data = await parseJsonResponse(await fetch('/api/benchmark/compression/history'));
+    const rec = (data.records || []).find(function (r) { return r.id === id; });
+    if (!rec) return;
+    showBenchMatrix(rec);
+    document.getElementById('bench-latest-wrap').scrollIntoView({ behavior: 'smooth' });
+  }
+
+  // The label of the row that a run suggests first; same rule as on the server.
+  function benchSuggestedLabel(rec) {
+    const spot = rec.matrix && rec.matrix.sweet_spot;
+    const row = spot && (rec.results || []).find(function (r) { return isFastestBenchRow({ fastest: spot }, r); });
+    return row ? row.label : formatBenchProfileLabel(rec.recommendation.format, rec.recommendation.level);
+  }
+
   function renderBenchHistory(records) {
     const latestWrap = document.getElementById('bench-latest-wrap');
     const histWrap = document.getElementById('bench-history-wrap');
     if (!histWrap) return;
     if (latestWrap) {
       latestWrap.textContent = '';
-      if (records.length) {
+      if (records.length && records[0].matrix) {
+        latestWrap.classList.remove('hidden');
+        showBenchMatrix(records[0]);
+      } else if (records.length) {
         const top = records[0];
         const title = document.createElement('div');
         title.className = 'small';
@@ -1345,13 +1401,13 @@
 
       const tdRec = document.createElement('td');
       tdRec.className = 'cell-wrap small';
-      tdRec.appendChild(renderBenchBadge('badge-ok', formatBenchProfileLabel(rec.recommendation.format, rec.recommendation.level)));
+      tdRec.appendChild(renderBenchBadge('badge-ok', benchSuggestedLabel(rec)));
       const rsn = document.createElement('div');
       rsn.className = 'muted';
       rsn.style.marginTop = '2px';
-      rsn.textContent = JOB_IS_DE ? rec.recommendation.reason_de : rec.recommendation.reason_en;
+      rsn.textContent = rec.matrix ? '' : (JOB_IS_DE ? rec.recommendation.reason_de : rec.recommendation.reason_en);
       tdRec.appendChild(rsn);
-      if (rec.fastest) {
+      if (rec.fastest && !rec.matrix) {
         const fast = document.createElement('div');
         fast.style.marginTop = '8px';
         fast.appendChild(renderBenchBadge(rec.fastest.can_encrypt ? 'badge-info' : 'badge-warn', (JOB_IS_DE ? 'Am schnellsten: ' : 'Fastest: ') + rec.fastest.label));
@@ -1379,6 +1435,14 @@
 
       const tdDet = document.createElement('td');
       tdDet.className = 'cell-wrap';
+      if (rec.matrix) {
+        const show = document.createElement('button');
+        show.type = 'button';
+        show.className = 'btn btn-secondary btn-sm';
+        show.textContent = JOB_IS_DE ? 'Matrix anzeigen' : 'Show Matrix';
+        show.addEventListener('click', function () { showStoredBenchMatrix(rec.id); });
+        tdDet.appendChild(show);
+      }
       const det = document.createElement('details');
       const sum = document.createElement('summary');
       sum.className = 'small';
@@ -1434,9 +1498,10 @@
     }
     if (thrSel && btn.dataset.benchThreads) {
       const want = String(btn.dataset.benchThreads);
-      if (Array.from(thrSel.options).some(function (o) { return o.value === want; })) {
-        thrSel.value = want;
+      if (!Array.from(thrSel.options).some(function (o) { return o.value === want; })) {
+        thrSel.add(new Option(want, want));
       }
+      thrSel.value = want;
     }
     syncCompressionFormatUi();
     try {
@@ -1463,7 +1528,9 @@
       status.className = 'inline-result show ok';
       status.textContent = (JOB_IS_DE ? 'Auswahl gespeichert: ' : 'Saved selection: ')
         + formatBenchProfileLabel(fmt, lvl, lzProf || null, parityK, lzCodec || null)
-        + (fmtSel ? (JOB_IS_DE ? ' (im Editor übernommen — jetzt Job speichern).' : ' (applied in editor — remember to save the job).') : '');
+        + (fmtSel
+          ? (JOB_IS_DE ? ' (im Editor übernommen — jetzt Job speichern).' : ' (applied in editor — remember to save the job).')
+          : (JOB_IS_DE ? '. Noch in keinem Job eingetragen: Öffne oben einen Job mit „Bearbeiten“ und klicke hier noch einmal auf „Übernehmen“.' : '. No job uses it yet: open a job above with "Edit" and apply it here again.'));
       await refreshBenchmarkHistory();
     } catch (e) {
       status.className = 'inline-result show err';
@@ -1471,21 +1538,73 @@
     }
   }
 
-  async function runCompressionBenchmark() {
-    const btn = document.getElementById('btn-run-bench');
+  function syncBenchMode() {
+    const isFull = document.getElementById('bench_mode').value === 'full';
+    document.getElementById('bench_sample_mib').value = isFull ? '256' : '32';
+    document.getElementById('bench_threads').value = isFull ? '' : '2';
+    document.querySelector('#bench_threads option[value=""]').disabled = !isFull;
+  }
+
+  function setBenchStatus(kind, text) {
     const status = document.getElementById('bench-status');
-    btn.disabled = true;
-    status.className = 'inline-result show info';
-    status.textContent = JOB_IS_DE ? 'Starte Kompressions-Benchmark (7-Zip vs ZIP)…' : 'Starting compression benchmark (7-Zip vs ZIP)…';
+    status.className = 'inline-result show ' + kind;
+    status.textContent = text;
+  }
+
+  // Follows a benchmark until it ends. It keeps running when the page is closed.
+  async function followBenchmark(jobId) {
+    const run = document.getElementById('btn-run-bench');
+    const cancel = document.getElementById('btn-cancel-bench');
+    run.disabled = true;
+    cancel.classList.remove('hidden');
+    cancel.onclick = function () { executeCancelJob({ operation_id: jobId }); };
+    try {
+      for (;;) {
+        const jd = await parseJsonResponse(await fetch('/jobs/' + encodeURIComponent(jobId)));
+        if (jd.state === 'completed') {
+          setBenchStatus('ok', JOB_IS_DE ? 'Benchmark abgeschlossen und in der Historie gespeichert.' : 'Benchmark completed and saved to history.');
+          await refreshBenchmarkHistory();
+          return;
+        }
+        if (jd.state === 'cancelled' || jd.state === 'aborted') {
+          setBenchStatus('warn', JOB_IS_DE ? 'Benchmark wurde abgebrochen.' : 'Benchmark was cancelled.');
+          return;
+        }
+        if (jd.state === 'failed' || jd.state === 'panicked') {
+          const errText = jd.summary && jd.summary.failed_dbs && jd.summary.failed_dbs[0] ? jd.summary.failed_dbs[0][1] : jd.state;
+          setBenchStatus('err', (JOB_IS_DE ? 'Benchmark fehlgeschlagen: ' : 'Benchmark failed: ') + errText);
+          return;
+        }
+        const detail = jd.phase_detail === 'sample' ? (JOB_IS_DE ? 'Beispieldaten anlegen' : 'creating sample data') : jd.phase_detail;
+        setBenchStatus('info', jd.state === 'queued'
+          ? (JOB_IS_DE ? 'Benchmark wartet, bis das laufende Backup fertig ist…' : 'Benchmark waits for the running backup to finish…')
+          : (JOB_IS_DE ? 'Messung läuft' : 'Measuring') + (detail ? ': ' + detail : '') + '…');
+        await new Promise(function (r) { setTimeout(r, 1500); });
+      }
+    } catch (e) {
+      setBenchStatus('err', String(e));
+    } finally {
+      run.disabled = false;
+      cancel.classList.add('hidden');
+    }
+  }
+
+  async function runCompressionBenchmark() {
+    const upload = document.getElementById('bench_upload').value;
+    const threads = document.getElementById('bench_threads').value;
+    document.getElementById('btn-run-bench').disabled = true;
+    setBenchStatus('info', JOB_IS_DE ? 'Benchmark startet…' : 'Starting the benchmark…');
     try {
       const resp = await fetch('/api/benchmark/compression/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
         body: JSON.stringify({
           csrf_token: JOB_CSRF,
+          full: document.getElementById('bench_mode').value === 'full',
           sample_mib: Number(document.getElementById('bench_sample_mib').value),
           projected_db_gb: Number(document.getElementById('bench_db_gb').value),
-          threads: Number(document.getElementById('bench_threads').value),
+          upload_mbit_s: upload ? Number(upload) : null,
+          threads: threads ? Number(threads) : null,
           priority: document.getElementById('bench_priority').value,
           encrypted: Boolean(document.getElementById('bench_encrypted').checked),
           include_lzlab: Boolean(document.getElementById('bench_include_lzlab')?.checked),
@@ -1494,47 +1613,25 @@
       });
       const data = await parseJsonResponse(resp);
       if (!data.ok) {
-        status.className = 'inline-result show err';
-        status.textContent = data.error || (JOB_IS_DE ? 'Die Messung wurde nicht gestartet.' : 'Benchmark rejected');
-        btn.disabled = false;
+        setBenchStatus('err', data.error || (JOB_IS_DE ? 'Die Messung wurde nicht gestartet.' : 'Benchmark rejected'));
         return;
       }
-      const jobId = data.job_id;
-      for (let i = 0; i < 180; i++) {
-        await new Promise(function (r) { setTimeout(r, 1500); });
-        const jr = await fetch('/jobs/' + encodeURIComponent(jobId));
-        const jd = await parseJsonResponse(jr);
-        if (jd.state === 'completed') {
-          status.className = 'inline-result show ok';
-          status.textContent = JOB_IS_DE ? 'Benchmark abgeschlossen und in der Historie gespeichert.' : 'Benchmark completed and saved to history.';
-          await refreshBenchmarkHistory();
-          btn.disabled = false;
-          return;
-        }
-        if (jd.state === 'cancelled' || jd.state === 'aborted') {
-          status.className = 'inline-result show warn';
-          status.textContent = JOB_IS_DE ? 'Benchmark wurde abgebrochen.' : 'Benchmark was cancelled.';
-          btn.disabled = false;
-          return;
-        }
-        if (jd.state === 'failed' || jd.state === 'panicked') {
-          const errText = jd.summary && jd.summary.failed_dbs && jd.summary.failed_dbs[0] ? jd.summary.failed_dbs[0][1] : jd.state;
-          status.className = 'inline-result show err';
-          status.textContent = (JOB_IS_DE ? 'Benchmark fehlgeschlagen: ' : 'Benchmark failed: ') + errText;
-          btn.disabled = false;
-          return;
-        }
-        status.textContent = (JOB_IS_DE ? 'Benchmark läuft im Hintergrund (' : 'Benchmark running in background (') + jd.state + ', ' + (i + 1) + ')…';
-      }
-      status.className = 'inline-result show warn';
-      status.textContent = JOB_IS_DE ? 'Benchmark läuft weiter — Historie später aktualisieren.' : 'Benchmark still running — refresh history shortly.';
+      await followBenchmark(data.job_id);
     } catch (e) {
-      status.className = 'inline-result show err';
-      status.textContent = String(e);
+      setBenchStatus('err', String(e));
     } finally {
-      btn.disabled = false;
+      document.getElementById('btn-run-bench').disabled = false;
     }
   }
+
+  // The last result, and a benchmark that is still running, are there when the card opens.
+  document.getElementById('compression-benchmark-card').addEventListener('toggle', async function () {
+    if (!this.open || this.dataset.loaded) return;
+    this.dataset.loaded = 'true';
+    refreshBenchmarkHistory();
+    const running = LIVE_JOBS_CACHE.find(function (j) { return j.job_name === 'Compression benchmark' && isActiveState(j); });
+    if (running) followBenchmark(running.operation_id);
+  });
 
   let JOB_WORM_EST_TIMER = null;
   let JOB_WORM_EST_SEQ = 0;

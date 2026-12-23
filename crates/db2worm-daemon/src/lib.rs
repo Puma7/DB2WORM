@@ -1,5 +1,6 @@
 mod alert_scopes;
 pub mod benchmark;
+pub mod benchmark_matrix;
 pub mod config;
 pub mod config_history;
 pub mod coverage;
@@ -45,17 +46,17 @@ use tokio::sync::{Notify, watch};
 use tracing::{info, warn};
 
 pub use benchmark::{
-    BenchmarkProfileResult, BenchmarkProfileSpec, BenchmarkRecommendation, BenchmarkSampleSource,
-    COMPRESSION_BENCHMARKS_FILE, ChosenBenchmarkSetting, CompressionBenchmarkRecord,
-    CompressionBenchmarkRequest, CompressionBenchmarkStore, DEFAULT_PROJECTED_DB_GB,
-    DEFAULT_SAMPLE_MIB, FastestBenchmarkProfile, MAX_BENCHMARK_HISTORY_ENTRIES,
-    MAX_BENCHMARK_PROFILE_TIMEOUT_SECS, MAX_PROJECTED_DB_GB, MAX_SAMPLE_MIB,
-    MAX_WEB_BENCHMARK_THREADS, MAX_WEB_SAMPLE_MIB, MIN_PROJECTED_DB_GB, MIN_SAMPLE_MIB,
+    BenchmarkControl, BenchmarkProfileResult, BenchmarkProfileSpec, BenchmarkRecommendation,
+    BenchmarkSampleSource, COMPRESSION_BENCHMARKS_FILE, ChosenBenchmarkSetting,
+    CompressionBenchmarkRecord, CompressionBenchmarkRequest, CompressionBenchmarkStore,
+    DEFAULT_FULL_SAMPLE_MIB, DEFAULT_PROJECTED_DB_GB, DEFAULT_SAMPLE_MIB, FastestBenchmarkProfile,
+    MAX_BENCHMARK_HISTORY_ENTRIES, MAX_BENCHMARK_PROFILE_TIMEOUT_SECS, MAX_PROJECTED_DB_GB,
+    MAX_SAMPLE_MIB, MAX_WEB_BENCHMARK_THREADS, MIN_PROJECTED_DB_GB, MIN_SAMPLE_MIB,
     RECOMMENDATION_MAX_MINUTES, TIMEOUT_WARNING_MINUTES, add_time_estimates,
     compute_profile_metrics, copy_sample_slice, default_benchmark_profiles, default_lzlab_profiles,
     format_profile_label, format_spec_label, generate_realistic_db_sample, lzlab_profiles_for_caps,
-    render_benchmark_text, run_compression_benchmark, select_recommendation,
-    validate_benchmark_request,
+    render_benchmark_text, run_compression_benchmark, run_compression_benchmark_with_control,
+    select_recommendation, validate_benchmark_request,
 };
 pub use config::{
     ConfigError, DEFAULT_UPDATE_REPO, DaemonConfig, DatabaseTargetConfig,
@@ -3463,12 +3464,21 @@ mod watermark_tests {
                     2,
                 );
                 progress.end_step(run_profile::PHASE_LOCAL_COPY);
-                // Long enough for the first load sample.
                 tokio::time::sleep(Duration::from_millis(700)).await;
-                let live = state
-                    .coordinator
-                    .live_run_profile(&op_id.to_string())
-                    .unwrap();
+                let live_profile = || {
+                    state
+                        .coordinator
+                        .live_run_profile(&op_id.to_string())
+                        .unwrap()
+                };
+                // The first load sample can take longer than that on a busy Windows server.
+                for _ in 0..100 {
+                    if live_profile().memory_total > 0 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let live = live_profile();
                 assert_eq!(live.state, "running");
                 assert_eq!(state.coordinator.live_run_profiles().len(), 1);
                 assert!(live.duration_ms >= 700);
