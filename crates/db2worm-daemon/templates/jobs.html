@@ -428,6 +428,46 @@
           <input id="local_copy_retention_days" type="number" name="local_copy_retention_days" min="0" max="36500" value="{{ editing.local_copy_retention_days }}" placeholder="{% if is_de %}nie löschen{% else %}never delete{% endif %}" />
         </div>
       </div>
+      <details id="local-copy-rules" style="margin-top:10px;"{% if editing.has_local_copy_rules %} open{% endif %}>
+        <summary class="small">{% if is_de %}Weitere Einstellungen für die zusätzliche Kopie{% else %}More settings for the extra copy{% endif %}</summary>
+        <div class="field-grid-2" style="margin-top:10px;">
+          <div class="field">
+            <label class="field-label" for="local_copy_diff_log_retention_days">
+              {% if is_de %}DIFF- und LOG-Kopien kürzer aufbewahren (Tage){% else %}Keep DIFF and LOG copies shorter (days){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Danach bleiben nur die Vollsicherungen. Dieser Zeitraum lässt sich dann nur noch auf den Stand der Vollsicherungen zurücksetzen. Leer lassen für dieselbe Zeit wie oben.{% else %}After that only the full backups stay, so that time can only be restored to the state of a full backup. Leave empty for the same time as above.{% endif %}">?</span>
+            </label>
+            <input id="local_copy_diff_log_retention_days" type="number" name="local_copy_diff_log_retention_days" min="0" max="36500" value="{{ editing.local_copy_diff_log_retention_days }}" placeholder="{% if is_de %}wie Vollsicherungen{% else %}like full backups{% endif %}" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="local_copy_max_gb">
+              {% if is_de %}Höchstens so viel Platz belegen (GB){% else %}Use at most this much space (GB){% endif %}
+              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Gilt für alle Kopien dieses Jobs zusammen. Wird es mehr, löscht DB2WORM nach der nächsten Voll- oder DIFF-Sicherung die ältesten Kopien, auch vor Ablauf der Tage. Die neueste wiederherstellbare Sicherung bleibt immer. Für kurze Zeit kommt die neue Sicherung oben drauf.{% else %}Counts for all copies of this job together. Above it, DB2WORM removes the oldest copies after the next full or DIFF backup, even before their days are over. The newest restorable backup always stays. For a short time the new backup comes on top.{% endif %}">?</span>
+            </label>
+            <input id="local_copy_max_gb" type="number" name="local_copy_max_gb" min="0" max="1000000" value="{{ editing.local_copy_max_gb }}" placeholder="{% if is_de %}kein Limit{% else %}no limit{% endif %}" />
+          </div>
+          <div class="field">
+            <label class="field-label" for="local_copy_content">{% if is_de %}Diese Sicherungen kopieren{% else %}Copy these backups{% endif %}</label>
+            <select id="local_copy_content" name="local_copy_content">
+              <option value="all"{% if editing.local_copy_content == "all" %} selected{% endif %}>{% if is_de %}Alle (Voll, DIFF, LOG){% else %}All (full, DIFF, LOG){% endif %}</option>
+              <option value="full_and_diff"{% if editing.local_copy_content == "full_and_diff" %} selected{% endif %}>{% if is_de %}Voll und DIFF{% else %}Full and DIFF{% endif %}</option>
+              <option value="full_and_log"{% if editing.local_copy_content == "full_and_log" %} selected{% endif %}>{% if is_de %}Voll und LOG{% else %}Full and LOG{% endif %}</option>
+              <option value="full_only"{% if editing.local_copy_content == "full_only" %} selected{% endif %}>{% if is_de %}Nur Vollsicherungen{% else %}Full backups only{% endif %}</option>
+            </select>
+          </div>
+        </div>
+        <label class="check-row" style="margin-top:10px;">
+          <input id="local_copy_verify" type="checkbox" name="local_copy_verify" value="true"{% if editing.local_copy_verify %} checked{% endif %} />
+          <span>{% if is_de %}Jede Kopie nach dem Schreiben noch einmal lesen und prüfen{% else %}Read and check every copy again after writing it{% endif %}</span>
+        </label>
+        <label class="check-row">
+          <input id="local_copy_only_on_failure" type="checkbox" name="local_copy_only_on_failure" value="true"{% if editing.local_copy_only_on_failure %} checked{% endif %} />
+          <span>{% if is_de %}Notfallziel: nur kopieren, wenn das Hochladen scheitert{% else %}Emergency folder: only copy when the upload fails{% endif %}</span>
+        </label>
+      </details>
+      <div style="margin-top:10px;">
+        <button id="btn-check-copy-folder" type="button" class="btn btn-secondary">{% if is_de %}Ordner testen und Löschvorschau zeigen{% else %}Test folder and preview the cleanup{% endif %}</button>
+        <div id="copy-folder-check" role="status" style="margin-top:10px;"></div>
+      </div>
     </div>
 
     <div class="form-divider">
@@ -1648,24 +1688,7 @@
     const confirmWrap = document.getElementById('job-worm-confirm-wrap');
     if (!box || !txt) return;
     const seq = ++JOB_WORM_EST_SEQ;
-    const selectedDbSet = new Set();
-    const selectedDbs = [];
-    document.querySelectorAll('#job-db-checklist input[name="selected_db"]:checked').forEach(function (cb) {
-      const v = (cb.value || '').trim();
-      if (v && !selectedDbSet.has(v.toLowerCase())) {
-        selectedDbSet.add(v.toLowerCase());
-        selectedDbs.push(v);
-      }
-    });
-    (document.getElementById('selected_databases_csv')?.value || '')
-      .replaceAll('\r', ',').replaceAll('\n', ',').replaceAll(';', ',').split(',')
-      .forEach(function (raw) {
-        const v = raw.trim();
-        if (v && !selectedDbSet.has(v.toLowerCase())) {
-          selectedDbSet.add(v.toLowerCase());
-          selectedDbs.push(v);
-        }
-      });
+    const selectedDbs = selectedJobDatabases();
     const runWeekdays = Array.from(document.querySelectorAll('#job-editor-form input[name="run_weekdays"]:checked'))
       .map(function (el) { return Number(el.value); }).filter(function (n) { return Number.isInteger(n) && n >= 1 && n <= 7; });
     const daysOfMonth = (document.getElementById('days_of_month_csv')?.value || '')
@@ -1720,7 +1743,7 @@
           encrypt: !!document.querySelector('#job-editor-form input[name="encrypt"]')?.checked,
           temp_staging_dir: document.querySelector('#job-editor-form input[name="temp_staging_dir"]')?.value || '',
           local_backup_copy_dir: document.getElementById('local_backup_copy_dir')?.value || '',
-          local_copy_retention_days: numOr(document.getElementById('local_copy_retention_days'), 0) || null
+          ...copyFolderRules()
         })
       });
       if (!resp.ok || seq !== JOB_WORM_EST_SEQ) return;
@@ -1742,8 +1765,77 @@
     }
   }
 
+  function selectedJobDatabases() {
+    const selectedDbSet = new Set();
+    const selectedDbs = [];
+    document.querySelectorAll('#job-db-checklist input[name="selected_db"]:checked').forEach(function (cb) {
+      const v = (cb.value || '').trim();
+      if (v && !selectedDbSet.has(v.toLowerCase())) {
+        selectedDbSet.add(v.toLowerCase());
+        selectedDbs.push(v);
+      }
+    });
+    (document.getElementById('selected_databases_csv')?.value || '')
+      .replaceAll('\r', ',').replaceAll('\n', ',').replaceAll(';', ',').split(',')
+      .forEach(function (raw) {
+        const v = raw.trim();
+        if (v && !selectedDbSet.has(v.toLowerCase())) {
+          selectedDbSet.add(v.toLowerCase());
+          selectedDbs.push(v);
+        }
+      });
+    return selectedDbs;
+  }
+
+  function copyFolderRules() {
+    const field = function (name) { return document.getElementById('local_copy_' + name); };
+    const limit = function (name) { return Math.trunc(Number(field(name)?.value)) || null; };
+    return {
+      local_copy_retention_days: limit('retention_days'),
+      local_copy_diff_log_retention_days: limit('diff_log_retention_days'),
+      local_copy_max_gb: limit('max_gb'),
+      local_copy_content: field('content')?.value || 'all',
+      local_copy_only_on_failure: !!field('only_on_failure')?.checked,
+      local_copy_verify: !!field('verify')?.checked
+    };
+  }
+
+  document.getElementById('btn-check-copy-folder')?.addEventListener('click', async function () {
+    const button = this;
+    const box = document.getElementById('copy-folder-check');
+    const failed = function (text) { showNotes(box, [{ text: text, is_warning: true }]); };
+    button.disabled = true;
+    box.textContent = JOB_IS_DE ? 'Ordner wird geprüft …' : 'Checking the folder …';
+    try {
+      const resp = await fetch('/api/copy-folder/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': JOB_CSRF },
+        body: JSON.stringify({
+          csrf_token: JOB_CSRF,
+          lang: JOB_IS_DE ? 'de' : 'en',
+          connection_id: document.getElementById('job_connection_id')?.value || null,
+          selection_mode: document.getElementById('selection_mode')?.value || 'selected',
+          selected_databases: selectedJobDatabases(),
+          temp_staging_dir: document.querySelector('#job-editor-form input[name="temp_staging_dir"]')?.value || '',
+          subfolder_per_database: !!document.querySelector('#job-editor-form input[name="subfolder_per_database"]')?.checked,
+          local_backup_copy_dir: document.getElementById('local_backup_copy_dir')?.value || '',
+          ...copyFolderRules()
+        })
+      });
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      showNotes(box, (await resp.json()).notes);
+    } catch (err) {
+      failed((JOB_IS_DE ? 'Der Test hat nicht geklappt. Bitte die Seite neu laden: ' : 'The test did not work. Reload the page: ') + err.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+
   function showServerSpace(notes) {
-    const box = document.getElementById('job-server-space');
+    showNotes(document.getElementById('job-server-space'), notes);
+  }
+
+  function showNotes(box, notes) {
     if (!box) return;
     box.replaceChildren(...notes.map(function (note) {
       const line = document.createElement('div');

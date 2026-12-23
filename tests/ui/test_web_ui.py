@@ -290,6 +290,25 @@ class HealthyBackupTests(PageChecks, LabTestCase):
         expect(cloud).to_be_visible()
         self.assert_clean(page)
 
+    def test_copy_folder_rules_and_check(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for viewport in [DESKTOP, PHONE]:
+                with self.subTest(width=viewport["width"]):
+                    page = self.open("/backup-jobs", "de", viewport)
+                    page.locator("a[href*='edit=']").first.click()
+                    rules = page.locator("#local-copy-rules")
+                    rules.evaluate("d => { d.open = true; }")
+                    expect(page.locator("#local_copy_max_gb")).to_be_visible()
+                    expect(page.locator("#local_copy_verify")).to_be_checked()
+                    result = page.locator("#copy-folder-check .alert")
+                    page.locator("#btn-check-copy-folder").click()
+                    expect(result).to_have_text("Bitte zuerst einen Ordner eintragen.")
+                    page.locator("#local_backup_copy_dir").fill(folder)
+                    page.locator("#btn-check-copy-folder").click()
+                    expect(result.first).to_have_text(f"DB2WORM kann in {folder} schreiben.")
+                    expect(result.nth(1)).to_contain_text("noch keine Kopien")
+                    self.assert_clean(page)
+
     def test_checkboxes_beside_inputs_sit_on_the_line_of_the_inputs(self):
         page = self.open("/backup-jobs", "de")
         page.locator("a[href*='edit=']").first.click()

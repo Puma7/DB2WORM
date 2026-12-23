@@ -210,7 +210,10 @@ pub(super) async fn adopt_leftovers(
             lzlab_threads: lzlab.and_then(|lz| lz.config().max_threads),
             recovery_parity_k: opts.recovery_parity_k,
             manifest: None,
-            local_copy: opts.local_copy.clone(),
+            local_copy: opts
+                .local_copy
+                .clone()
+                .filter(|t| t.takes(left.marker.backup_kind)),
             server_free_bytes: check_available_space(&left.dir, 0)
                 .map(|disk| disk.available_bytes)
                 .unwrap_or_default(),
@@ -503,6 +506,7 @@ mod tests {
                     root,
                     subfolder_per_database: true,
                     retention_days: None,
+                    ..Default::default()
                 }),
                 ..Default::default()
             };

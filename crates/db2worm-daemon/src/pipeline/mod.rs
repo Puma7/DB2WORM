@@ -726,9 +726,14 @@ pub use self::benchmark::{
     run_storage_ab_upload_benchmark_with_options, upload_target_key, upload_worm_test_file,
     upload_worm_test_file_to_backend,
 };
-pub(crate) use self::local_copy::OfflineStorage;
 use self::local_copy::write_local_copy;
-pub use self::local_copy::{LocalCopyTarget, cloud_sync_service, local_copy_folder_conflict};
+pub(crate) use self::local_copy::{
+    CopyDatabase, OfflineStorage, check_copy_folder_writable, clean_copy_folder,
+    preview_copy_cleanup,
+};
+pub use self::local_copy::{
+    LocalCopyContent, LocalCopyTarget, cloud_sync_service, local_copy_folder_conflict,
+};
 pub use self::replay::{
     PendingReplayKindFilter, PendingUploadRecord, list_pending_uploads,
     list_pending_uploads_checked, list_pending_uploads_for_source, replay_pending_uploads,
