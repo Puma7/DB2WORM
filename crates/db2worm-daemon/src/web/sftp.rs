@@ -1,5 +1,7 @@
 //! Fields and guards of the SFTP storage target (beta), shared by settings, connection test and wizards.
 
+use db2worm_core::SftpTargetProblem;
+
 use super::*;
 use crate::config::{SFTP_PASSWORD_KEY, SFTP_PRIVATE_KEY_KEY, SftpLogin, StorageTargetConfig};
 
@@ -113,51 +115,37 @@ pub(super) fn check_fields(storage: &StorageTargetConfig, locale: Locale) -> Res
     if storage.kind() != StorageKind::Sftp {
         return Ok(());
     }
-    let host = storage.sftp_host.as_deref().unwrap_or_default().trim();
-    if host.contains(['/', '\\', '@']) || host.contains(char::is_whitespace) {
-        return Err(say!(
+    let Err(problem) = storage.check_sftp_fields() else {
+        return Ok(());
+    };
+    let path = storage.sftp_path.as_deref().unwrap_or_default();
+    Err(match problem {
+        SftpTargetProblem::Host => say!(
             locale,
             "Trage beim SFTP-Server nur den Namen oder die IP-Adresse ein, ohne sftp://, Benutzer oder Ordner.",
             "Enter only the name or IP address of the SFTP server, without sftp://, user or folder."
-        ));
-    }
-    if storage.sftp_port == Some(0) {
-        return Err(say!(
+        ),
+        SftpTargetProblem::Port => say!(
             locale,
             "Der SFTP-Port muss eine Zahl von 1 bis 65535 sein. Lass das Feld leer für den Standard 22.",
             "The SFTP port must be a number from 1 to 65535. Leave the field empty for the default 22."
-        ));
-    }
-    if storage
-        .sftp_username
-        .as_deref()
-        .is_none_or(|u| u.trim().is_empty())
-    {
-        return Err(say!(
+        ),
+        SftpTargetProblem::Username => say!(
             locale,
             "Der Benutzername für den SFTP-Server fehlt. Du findest ihn in den Zugangsdaten deines Anbieters.",
             "The user name for the SFTP server is missing. Your provider lists it with the login data."
-        ));
-    }
-    if let Some(path) = storage.sftp_path.as_deref()
-        && db2worm_storage::normalize_sftp_base_path(path).is_err()
-    {
-        return Err(say!(
+        ),
+        SftpTargetProblem::Path => say!(
             locale,
             "Der Ordner '{path}' ist ungültig. Nutze einen Pfad wie /backups ohne „..“.",
             "The folder '{path}' is not valid. Use a path like /backups without \"..\"."
-        ));
-    }
-    if let Some(key) = storage.sftp_host_key.as_deref()
-        && db2worm_storage::parse_sftp_host_key(key).is_err()
-    {
-        return Err(say!(
+        ),
+        SftpTargetProblem::HostKey => say!(
             locale,
             "Der Serverschlüssel ist ungültig. Er beginnt mit SHA256: und hat danach 43 Zeichen. Leere das Feld und lies ihn neu vom Server.",
             "The server key is not valid. It starts with SHA256: followed by 43 characters. Clear the field and read it from the server again."
-        ));
-    }
-    Ok(())
+        ),
+    })
 }
 
 /// Like [`check_fields`], and also requires the confirmed server key that every backup needs.

@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use chrono_tz::Tz;
 use db2worm_core::{
-    DatabaseEngine, Locale, NetworkProfile, SecretString, WormProtectionLevel,
-    validate_smb_transport_encryption_policy,
+    DatabaseEngine, Locale, NetworkProfile, SecretString, SftpTargetFields, SftpTargetProblem,
+    WormProtectionLevel, validate_smb_transport_encryption_policy,
 };
 pub use db2worm_core::{RemoteVerifyMode, SmbTransportEncryption};
 use db2worm_notify::NotifyConfig;
@@ -359,6 +359,18 @@ impl StorageTargetConfig {
         }
     }
 
+    /// Names the first wrong field of the SFTP target.
+    pub fn check_sftp_fields(&self) -> Result<(), SftpTargetProblem> {
+        SftpTargetFields {
+            host: self.sftp_host.as_deref().unwrap_or_default(),
+            port: self.sftp_port_or_default(),
+            username: self.sftp_username.as_deref().unwrap_or_default(),
+            path: self.sftp_path.as_deref().unwrap_or_default(),
+            host_key: filled(self.sftp_host_key.as_ref()),
+        }
+        .check()
+    }
+
     fn validate_sftp(&self) -> Result<(), String> {
         if self.kind() != StorageKind::Sftp {
             return if self.vendor_profile == NasVendorProfile::Sftp {
@@ -367,27 +379,8 @@ impl StorageTargetConfig {
                 Ok(())
             };
         }
-        let host = filled(self.sftp_host.as_ref()).unwrap_or_default();
-        if host.contains(['/', '\\', '@'])
-            || host.chars().any(|c| c.is_whitespace() || c.is_control())
-        {
-            return Err(
-                "storage.sftp_host must be a host name or IP address only, without sftp://, user or folder"
-                    .to_string(),
-            );
-        }
-        if self.sftp_port == Some(0) {
-            return Err("storage.sftp_port must be 1..=65535".to_string());
-        }
-        if filled(self.sftp_username.as_ref()).is_none() {
-            return Err("storage.sftp_username is required for an SFTP target".to_string());
-        }
-        db2worm_storage::normalize_sftp_base_path(self.sftp_path.as_deref().unwrap_or_default())
-            .map_err(|err| format!("storage.sftp_path: {err}"))?;
-        if let Some(key) = filled(self.sftp_host_key.as_ref()) {
-            db2worm_storage::parse_sftp_host_key(key)
-                .map_err(|err| format!("storage.sftp_host_key: {err}"))?;
-        }
+        self.check_sftp_fields()
+            .map_err(|problem| problem.to_string())?;
         if self.vendor_profile != NasVendorProfile::Sftp || self.worm_lock_days != 0 {
             return Err(
                 "an SFTP target cannot lock files: set storage.vendor_profile = \"sftp\" and storage.worm_lock_days = 0"

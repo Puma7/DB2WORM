@@ -35,10 +35,7 @@ pub use s3::{
     parse_list_object_versions_xml, parse_list_objects_v2_xml, parse_s3_endpoint,
     rfc3986_percent_encode, rfc3986_percent_encode_path, sha256_hex, sha256_hex_and_base64,
 };
-pub use sftp::{
-    DEFAULT_SFTP_PORT, SftpConfig, SftpStorageBackend, normalize_sftp_base_path,
-    parse_sftp_host_key,
-};
+pub use sftp::{DEFAULT_SFTP_PORT, SftpConfig, SftpStorageBackend};
 pub use smb3::{
     SMB_DEFAULT_PARALLEL_STREAMS, SMB_MAX_PARALLEL_STREAMS, Smb3Config, Smb3NegotiatedInfo,
     Smb3StorageBackend, Smb3UploadTelemetry, join_win_subpath, split_unc_share_and_subpath,

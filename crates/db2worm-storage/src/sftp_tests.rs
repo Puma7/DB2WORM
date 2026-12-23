@@ -480,35 +480,6 @@ fn sample_file(dir: &TempDir, name: &str, len: usize) -> PathBuf {
     path
 }
 
-#[test]
-fn host_key_and_folder_are_validated() {
-    let digest = "A".repeat(43);
-    let full = format!("SHA256:{digest}");
-    assert_eq!(parse_sftp_host_key(&full).unwrap(), full);
-    assert_eq!(parse_sftp_host_key(&format!(" {digest}= ")).unwrap(), full);
-    for bad in ["", "SHA256:", "SHA256:short", "MD5:aa:bb:cc", &digest[..42]] {
-        assert!(
-            matches!(parse_sftp_host_key(bad), Err(StorageError::Sftp(_))),
-            "{bad}"
-        );
-    }
-
-    for (raw, clean) in [
-        ("", ""),
-        (" / ", "/"),
-        ("backups/", "backups"),
-        ("/srv//db/", "/srv/db"),
-    ] {
-        assert_eq!(normalize_sftp_base_path(raw).unwrap(), clean);
-    }
-    for bad in ["../other", "/srv/../etc", "a\nb"] {
-        assert!(matches!(
-            normalize_sftp_base_path(bad),
-            Err(StorageError::InvalidPath(_))
-        ));
-    }
-}
-
 #[tokio::test]
 async fn backup_roundtrip_with_checked_upload_and_download() {
     let server = TestServer::start(Behavior::new()).await;

@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use db2worm_core::{SecretString, WormProtectionLevel};
+use db2worm_core::{
+    SecretString, SftpTargetProblem, WormProtectionLevel, normalize_sftp_base_path,
+    normalize_sftp_host_key,
+};
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{MethodKind, MethodSet};
@@ -65,29 +68,6 @@ pub struct SftpConfig {
     pub host_key: Option<String>,
     /// Consecutive seconds a transfer may ride out an outage (`0` fails at once).
     pub outage_tolerance_secs: u64,
-}
-
-/// Validates and normalizes a host key fingerprint as printed by `ssh-keygen -lf` (`SHA256:...`).
-pub fn parse_sftp_host_key(raw: &str) -> Result<String, StorageError> {
-    let trimmed = raw.trim().trim_end_matches('=');
-    let digest = trimmed.strip_prefix("SHA256:").unwrap_or(trimmed);
-    let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD_NO_PAD, digest);
-    if decoded.is_ok_and(|bytes| bytes.len() == 32) {
-        Ok(format!("SHA256:{digest}"))
-    } else {
-        Err(StorageError::Sftp(format!(
-            "'{trimmed}' is not a host key fingerprint; expected 'SHA256:' followed by 43 characters"
-        )))
-    }
-}
-
-/// Validates the folder on the server and drops a trailing slash.
-pub fn normalize_sftp_base_path(raw: &str) -> Result<String, StorageError> {
-    let trimmed = raw.trim();
-    let absolute = trimmed.starts_with('/');
-    let rel = normalize_rel_path(trimmed.trim_start_matches('/'))
-        .map_err(|_| StorageError::InvalidPath(raw.to_string()))?;
-    Ok(if absolute { format!("/{rel}") } else { rel })
 }
 
 /// Why a single attempt failed.
@@ -241,10 +221,14 @@ impl SftpStorageBackend {
             .host_key
             .as_deref()
             .filter(|key| !key.trim().is_empty())
-            .map(parse_sftp_host_key)
+            .map(|key| {
+                normalize_sftp_host_key(key)
+                    .ok_or_else(|| StorageError::Sftp(SftpTargetProblem::HostKey.to_string()))
+            })
             .transpose()?;
         let backend = Self {
-            base_path: normalize_sftp_base_path(&cfg.base_path)?,
+            base_path: normalize_sftp_base_path(&cfg.base_path)
+                .ok_or_else(|| StorageError::InvalidPath(cfg.base_path.clone()))?,
             cfg,
             connection: Mutex::new(None),
             resumes: AtomicU32::new(0),
