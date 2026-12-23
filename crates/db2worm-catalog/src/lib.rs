@@ -18,7 +18,7 @@ pub use store::{
     AuditEventQuery, AuditSortField, BackupWindowAggregate, CatalogBackupRow, CatalogStore,
     ChainBreak, CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED,
     LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES, PassedRestoreTest, RestoreTestRecord,
-    SortDirection, audit_outcome_as_str, parse_audit_outcome_filter,
+    RunProfileRow, SortDirection, audit_outcome_as_str, parse_audit_outcome_filter,
 };
 
 #[cfg(test)]
@@ -33,6 +33,47 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn run_profiles_are_listed_read_and_pruned() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        let row = |id: &str, age_days: i64, is_log: bool| RunProfileRow {
+            operation_id: id.to_string(),
+            started_at_utc: now - Duration::days(age_days),
+            is_log,
+            summary_json: format!("summary {id}"),
+            samples_json: format!("samples {id}"),
+        };
+        for r in [
+            row("old", 91, false),
+            row("full", 2, false),
+            row("log", 1, true),
+        ] {
+            store.record_run_profile(&r).unwrap();
+        }
+        let ids = |include_logs, limit| -> Vec<String> {
+            store
+                .list_run_profiles(include_logs, limit)
+                .unwrap()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect()
+        };
+        assert_eq!(ids(true, 10), ["log", "full", "old"]);
+        assert_eq!(ids(false, 10), ["full", "old"]);
+        assert_eq!(ids(true, 1), ["log"]);
+        assert_eq!(
+            store.run_profile("full").unwrap(),
+            Some(("summary full".to_string(), "samples full".to_string()))
+        );
+        assert_eq!(store.run_profile("unknown").unwrap(), None);
+        assert!(store.has_run_profile("full").unwrap());
+        assert!(!store.has_run_profile("unknown").unwrap());
+
+        store.prune_old_records(90, 90, now).unwrap();
+        assert_eq!(ids(true, 10), ["log", "full"]);
+    }
 
     #[test]
     fn recording_a_backup_again_updates_size_and_hash() {
@@ -1559,10 +1600,10 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 6);
+        assert_eq!(store.schema_version().unwrap(), 7);
         // Reopening an already-v5 catalog hits the fast read-only schema check.
         let store_reopen = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store_reopen.schema_version().unwrap(), 6);
+        assert_eq!(store_reopen.schema_version().unwrap(), 7);
         drop(store_reopen);
 
         let imported = store
@@ -1833,7 +1874,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 6);
+                    assert_eq!(store.schema_version().unwrap(), 7);
                 }));
             }
             for h in handles {
@@ -3270,7 +3311,7 @@ mod tests {
             .unwrap();
         }
         let upgraded = CatalogStore::open(&v4_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 6);
+        assert_eq!(upgraded.schema_version().unwrap(), 7);
         assert_eq!(upgraded.active_storage_totals().unwrap(), (1, 1250));
         let old_tests = upgraded.latest_passed_restore_tests().unwrap();
         assert_eq!(old_tests.len(), 1);

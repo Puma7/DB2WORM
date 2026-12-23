@@ -1,0 +1,772 @@
+//! Duration of every step of a run and the load on this server while it ran.
+//!
+//! The coordinator starts one [`RunRecorder`] per run. Steps come from the progress handle, load
+//! samples from a thread that ends together with the recorder.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use chrono::{DateTime, Utc};
+use db2worm_storage::TransferDirection;
+use serde::{Deserialize, Serialize};
+use sysinfo::{
+    CpuRefreshKind, DiskRefreshKind, Disks, MemoryRefreshKind, Networks, ProcessRefreshKind,
+    ProcessesToUpdate, RefreshKind, System,
+};
+use tracing::warn;
+
+use crate::scheduler::ScheduledAction;
+
+/// A longer run keeps fewer, averaged points, so that a stored run stays below about 100 KB.
+const MAX_SAMPLES: usize = 480;
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
+/// The first sample comes early, so that a short LOG backup has one too.
+const FIRST_SAMPLE_AFTER: Duration = Duration::from_millis(250);
+/// Listing all processes costs more than reading a few known ones.
+const PROCESS_SCAN_EVERY: u32 = 2;
+
+/// Copy into the extra folder; it runs beside the upload.
+pub const PHASE_LOCAL_COPY: &str = "local_copy";
+/// Check of the finished native backup by the database server.
+pub const PHASE_SQL_VERIFY: &str = "sql_verify";
+/// Alerts and other work after the last database.
+const PHASE_FINISHING: &str = "finishing";
+const PHASE_PREFLIGHT: &str = "preflight";
+pub const PHASE_UPLOADING: &str = "uploading";
+pub const PHASE_VERIFYING_REMOTE: &str = "verifying_remote";
+
+/// CPU in percent of the whole server and memory in bytes of a group of processes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProcessLoad {
+    pub cpu: f64,
+    pub mem: u64,
+}
+
+/// Load at one moment. Rates are bytes per second since the previous sample.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoadSample {
+    /// Milliseconds since the start of the run.
+    pub t: u64,
+    pub cpu: f64,
+    pub mem: u64,
+    pub disk_read: u64,
+    pub disk_write: u64,
+    pub net_in: u64,
+    pub net_out: u64,
+    /// SQL Server or PostgreSQL on this server.
+    pub db: ProcessLoad,
+    /// 7-Zip or LZLab.
+    pub pack: ProcessLoad,
+    /// DB2WORM itself.
+    pub own: ProcessLoad,
+}
+
+impl LoadSample {
+    /// Average of `samples` at the time of the last one.
+    fn average(samples: &[Self]) -> Option<Self> {
+        let last = samples.last()?;
+        let n = samples.len();
+        let cpu = |of: fn(&Self) -> f64| round1(samples.iter().map(of).sum::<f64>() / n as f64);
+        let bytes = |of: fn(&Self) -> u64| {
+            (samples.iter().map(|s| u128::from(of(s))).sum::<u128>() / n as u128) as u64
+        };
+        Some(Self {
+            t: last.t,
+            cpu: cpu(|s| s.cpu),
+            mem: bytes(|s| s.mem),
+            disk_read: bytes(|s| s.disk_read),
+            disk_write: bytes(|s| s.disk_write),
+            net_in: bytes(|s| s.net_in),
+            net_out: bytes(|s| s.net_out),
+            db: ProcessLoad {
+                cpu: cpu(|s| s.db.cpu),
+                mem: bytes(|s| s.db.mem),
+            },
+            pack: ProcessLoad {
+                cpu: cpu(|s| s.pack.cpu),
+                mem: bytes(|s| s.pack.mem),
+            },
+            own: ProcessLoad {
+                cpu: cpu(|s| s.own.cpu),
+                mem: bytes(|s| s.own.mem),
+            },
+        })
+    }
+}
+
+fn round1(value: f64) -> f64 {
+    (value * 10.0).round() / 10.0
+}
+
+/// Sum over the samples of a step, or of several steps.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoadTotals {
+    pub measured_ms: u64,
+    /// CPU percent times milliseconds; see [`Self::cpu_average`].
+    pub cpu_ms: f64,
+    pub cpu_max: f64,
+    pub mem_max: u64,
+    pub disk_read_bytes: u64,
+    pub disk_write_bytes: u64,
+    pub net_in_bytes: u64,
+    pub net_out_bytes: u64,
+}
+
+impl LoadTotals {
+    fn add_sample(&mut self, sample: &LoadSample, interval_ms: u64) {
+        let bytes = |rate: u64| (u128::from(rate) * u128::from(interval_ms) / 1000) as u64;
+        self.merge(&Self {
+            measured_ms: interval_ms,
+            cpu_ms: sample.cpu * interval_ms as f64,
+            cpu_max: sample.cpu,
+            mem_max: sample.mem,
+            disk_read_bytes: bytes(sample.disk_read),
+            disk_write_bytes: bytes(sample.disk_write),
+            net_in_bytes: bytes(sample.net_in),
+            net_out_bytes: bytes(sample.net_out),
+        });
+    }
+
+    pub fn merge(&mut self, other: &Self) {
+        self.measured_ms += other.measured_ms;
+        self.cpu_ms += other.cpu_ms;
+        self.cpu_max = self.cpu_max.max(other.cpu_max);
+        self.mem_max = self.mem_max.max(other.mem_max);
+        self.disk_read_bytes += other.disk_read_bytes;
+        self.disk_write_bytes += other.disk_write_bytes;
+        self.net_in_bytes += other.net_in_bytes;
+        self.net_out_bytes += other.net_out_bytes;
+    }
+
+    /// `None` when the step was too short to be measured.
+    #[must_use]
+    pub fn cpu_average(&self) -> Option<f64> {
+        (self.measured_ms > 0).then(|| self.cpu_ms / self.measured_ms as f64)
+    }
+}
+
+/// One step of a run, in milliseconds since its start.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunStep {
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    pub start_ms: u64,
+    /// `None` while the step runs.
+    pub end_ms: Option<u64>,
+    /// Data that the step worked on, where known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
+    #[serde(default)]
+    pub load: LoadTotals,
+}
+
+impl RunStep {
+    #[must_use]
+    pub fn duration_ms(&self, now_ms: u64) -> u64 {
+        self.end_ms.unwrap_or(now_ms).saturating_sub(self.start_ms)
+    }
+
+    /// Milliseconds of `from..to` in which the step ran.
+    fn overlap_ms(&self, from: u64, to: u64) -> u64 {
+        self.end_ms
+            .unwrap_or(to)
+            .min(to)
+            .saturating_sub(self.start_ms.max(from))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RunProfile {
+    pub action: ScheduledAction,
+    pub job_name: Option<String>,
+    pub started_at_utc: DateTime<Utc>,
+    /// Length of the run, or its age while it is running.
+    pub duration_ms: u64,
+    /// Final state of the run (`completed`, `failed`, `cancelled`), or `running`.
+    pub state: String,
+    pub encrypted: bool,
+    pub memory_total: u64,
+    pub load: LoadTotals,
+    pub steps: Vec<RunStep>,
+    /// Stored in a column of its own, so that the list of runs does not read it.
+    #[serde(skip)]
+    pub samples: Vec<LoadSample>,
+}
+
+#[derive(Debug)]
+struct Recording {
+    profile: RunProfile,
+    database: Option<String>,
+    /// Index of the step that the run is in; side steps run beside it.
+    current: usize,
+    /// Samples that become one stored point once there are `samples_per_point`.
+    pending: Vec<LoadSample>,
+    samples_per_point: usize,
+    last_sample_ms: u64,
+}
+
+impl Recording {
+    fn new(action: ScheduledAction, job_name: Option<String>, now_utc: DateTime<Utc>) -> Self {
+        let mut recording = Self {
+            profile: RunProfile {
+                action,
+                job_name,
+                started_at_utc: now_utc,
+                duration_ms: 0,
+                state: "running".to_string(),
+                encrypted: false,
+                memory_total: 0,
+                load: LoadTotals::default(),
+                steps: Vec::new(),
+                samples: Vec::new(),
+            },
+            database: None,
+            current: 0,
+            pending: Vec::new(),
+            samples_per_point: 1,
+            last_sample_ms: 0,
+        };
+        recording.push_step(PHASE_PREFLIGHT, 0);
+        recording
+    }
+
+    fn push_step(&mut self, phase: &str, now_ms: u64) {
+        self.profile.steps.push(RunStep {
+            phase: phase.to_string(),
+            database: self.database.clone(),
+            start_ms: now_ms,
+            end_ms: None,
+            bytes: None,
+            load: LoadTotals::default(),
+        });
+    }
+
+    fn enter(&mut self, phase: &str, now_ms: u64) {
+        if let Some(step) = self.profile.steps.get_mut(self.current) {
+            if step.phase == phase && step.database == self.database {
+                return;
+            }
+            // `end_step` may have closed it already.
+            step.end_ms.get_or_insert(now_ms);
+        }
+        self.current = self.profile.steps.len();
+        self.push_step(phase, now_ms);
+    }
+
+    fn set_database(&mut self, database: Option<String>, now_ms: u64) {
+        if self.database == database {
+            return;
+        }
+        let next = if database.is_some() {
+            PHASE_PREFLIGHT
+        } else {
+            PHASE_FINISHING
+        };
+        self.database = database;
+        self.enter(next, now_ms);
+    }
+
+    /// Reading the archive back is part of the upload phase, but it is a step of its own here.
+    fn on_transfer(&mut self, direction: TransferDirection, now_ms: u64) {
+        let phase = match direction {
+            TransferDirection::Upload => PHASE_UPLOADING,
+            TransferDirection::VerifyRead => PHASE_VERIFYING_REMOTE,
+            TransferDirection::Download => return,
+        };
+        let is_upload = self.profile.steps.get(self.current).is_some_and(|step| {
+            [PHASE_UPLOADING, PHASE_VERIFYING_REMOTE].contains(&step.phase.as_str())
+        });
+        if is_upload {
+            self.enter(phase, now_ms);
+        }
+    }
+
+    fn end_step(&mut self, phase: &str, now_ms: u64) {
+        if let Some(step) = self
+            .profile
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|step| step.phase == phase && step.end_ms.is_none())
+        {
+            step.end_ms = Some(now_ms);
+        }
+    }
+
+    fn add_bytes(&mut self, phases: &[&str], bytes: u64) {
+        let database = &self.database;
+        if let Some(step) = self
+            .profile
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|step| phases.contains(&step.phase.as_str()) && step.database == *database)
+        {
+            step.bytes = Some(step.bytes.unwrap_or(0).saturating_add(bytes));
+        }
+    }
+
+    fn add_sample(&mut self, sample: LoadSample) {
+        let (from, to) = (self.last_sample_ms, sample.t);
+        let interval_ms = to.saturating_sub(from);
+        if interval_ms == 0 {
+            return;
+        }
+        self.last_sample_ms = to;
+        self.profile.load.add_sample(&sample, interval_ms);
+        // A sample covers the time since the previous one. A step that only touches it is not
+        // charged with the load of its neighbor.
+        for step in &mut self.profile.steps {
+            if step.overlap_ms(from, to) * 2 > interval_ms {
+                step.load.add_sample(&sample, interval_ms);
+            }
+        }
+        self.pending.push(sample);
+        if self.pending.len() >= self.samples_per_point {
+            self.flush_pending();
+        }
+    }
+
+    fn flush_pending(&mut self) {
+        let Some(point) = LoadSample::average(&self.pending) else {
+            return;
+        };
+        self.pending.clear();
+        let samples = &mut self.profile.samples;
+        samples.push(point);
+        if samples.len() >= MAX_SAMPLES {
+            *samples = samples.chunks(2).filter_map(LoadSample::average).collect();
+            self.samples_per_point *= 2;
+        }
+    }
+
+    fn finish(&mut self, state: &str, now_ms: u64) {
+        self.flush_pending();
+        for step in &mut self.profile.steps {
+            step.end_ms.get_or_insert(now_ms);
+        }
+        self.profile.state = state.to_string();
+        self.profile.duration_ms = now_ms;
+    }
+}
+
+/// Records one run. All methods are cheap; measuring happens in a thread of its own.
+#[derive(Debug)]
+pub(crate) struct RunRecorder {
+    started: Instant,
+    finished: AtomicBool,
+    recording: Mutex<Recording>,
+}
+
+impl RunRecorder {
+    pub(crate) fn start(action: ScheduledAction, job_name: Option<String>) -> Arc<Self> {
+        let recorder = Arc::new(Self {
+            started: Instant::now(),
+            finished: AtomicBool::new(false),
+            recording: Mutex::new(Recording::new(action, job_name, Utc::now())),
+        });
+        let weak = Arc::downgrade(&recorder);
+        let sampling = std::thread::Builder::new()
+            .name("db2worm-load".to_string())
+            .spawn(move || {
+                let mut meter = LoadMeter::new();
+                let mut pause = FIRST_SAMPLE_AFTER;
+                loop {
+                    std::thread::sleep(pause);
+                    pause = SAMPLE_INTERVAL;
+                    let Some(recorder) = weak.upgrade() else {
+                        return;
+                    };
+                    if recorder.finished.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let sample = meter.measure();
+                    recorder.add_sample(sample, meter.system.total_memory());
+                }
+            });
+        if let Err(err) = sampling {
+            warn!(error = %err, "Cannot measure the server load of this run; its steps are still timed");
+        }
+        recorder
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Recording> {
+        self.recording.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    fn add_sample(&self, mut sample: LoadSample, memory_total: u64) {
+        let mut recording = self.lock();
+        sample.t = self.now_ms();
+        recording.profile.memory_total = memory_total;
+        recording.add_sample(sample);
+    }
+
+    pub(crate) fn enter(&self, phase: &str) {
+        self.lock().enter(phase, self.now_ms());
+    }
+
+    pub(crate) fn set_database(&self, database: Option<String>) {
+        self.lock().set_database(database, self.now_ms());
+    }
+
+    pub(crate) fn on_transfer(&self, direction: TransferDirection) {
+        self.lock().on_transfer(direction, self.now_ms());
+    }
+
+    /// Starts a step that runs beside the current one.
+    pub(crate) fn begin_side_step(&self, phase: &str) {
+        self.lock().push_step(phase, self.now_ms());
+    }
+
+    pub(crate) fn end_step(&self, phase: &str) {
+        self.lock().end_step(phase, self.now_ms());
+    }
+
+    /// Adds the amount of data to the latest step of the current database with one of `phases`.
+    pub(crate) fn add_bytes(&self, phases: &[&str], bytes: u64) {
+        self.lock().add_bytes(phases, bytes);
+    }
+
+    pub(crate) fn set_encrypted(&self, encrypted: bool) {
+        self.lock().profile.encrypted = encrypted;
+    }
+
+    /// The run so far.
+    pub(crate) fn snapshot(&self) -> RunProfile {
+        let mut profile = self.lock().profile.clone();
+        profile.duration_ms = self.now_ms();
+        profile
+    }
+
+    /// Closes all steps and ends the measuring.
+    pub(crate) fn finish(&self, state: &str) -> RunProfile {
+        self.finished.store(true, Ordering::Release);
+        let mut recording = self.lock();
+        recording.finish(state, self.now_ms());
+        recording.profile.clone()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcessGroup {
+    SqlServer,
+    Postgres,
+    Packer,
+}
+
+fn process_group(name: &str) -> Option<ProcessGroup> {
+    let name = name.to_ascii_lowercase();
+    let stem = name.strip_suffix(".exe").unwrap_or(&name);
+    match stem {
+        "sqlservr" => Some(ProcessGroup::SqlServer),
+        "postgres" | "postmaster" | "pg_dump" | "pg_basebackup" | "pg_restore" => {
+            Some(ProcessGroup::Postgres)
+        }
+        "7z" | "7za" | "7zr" | "7zz" | "7zzs" | "lzlab" => Some(ProcessGroup::Packer),
+        _ => None,
+    }
+}
+
+/// Loopback traffic never leaves the server.
+fn is_loopback(interface: &str) -> bool {
+    interface == "lo" || interface.to_ascii_lowercase().starts_with("loopback")
+}
+
+/// Reads the counters of the operating system.
+struct LoadMeter {
+    system: System,
+    disks: Disks,
+    networks: Networks,
+    last: Instant,
+    measured: u32,
+}
+
+impl LoadMeter {
+    fn new() -> Self {
+        // Otherwise sysinfo keeps one open file per process on Linux.
+        sysinfo::set_open_files_limit(0);
+        let mut system = System::new_with_specifics(
+            RefreshKind::nothing()
+                .with_cpu(CpuRefreshKind::nothing().with_cpu_usage())
+                .with_memory(MemoryRefreshKind::nothing().with_ram()),
+        );
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, Self::process_refresh());
+        Self {
+            system,
+            disks: Disks::new_with_refreshed_list_specifics(Self::disk_refresh()),
+            networks: Networks::new_with_refreshed_list(),
+            last: Instant::now(),
+            measured: 0,
+        }
+    }
+
+    fn process_refresh() -> ProcessRefreshKind {
+        ProcessRefreshKind::nothing().with_cpu().with_memory()
+    }
+
+    fn disk_refresh() -> DiskRefreshKind {
+        DiskRefreshKind::nothing().with_io_usage()
+    }
+
+    /// The load since the previous call. `t` is left to the caller.
+    fn measure(&mut self) -> LoadSample {
+        self.system.refresh_cpu_usage();
+        self.system
+            .refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
+        self.refresh_processes();
+        self.disks.refresh_specifics(true, Self::disk_refresh());
+        self.networks.refresh(true);
+        let now = Instant::now();
+        let secs = now.duration_since(self.last).as_secs_f64().max(0.001);
+        self.last = now;
+
+        let rate = |bytes: u64| (bytes as f64 / secs) as u64;
+        // The same volume can be mounted more than once.
+        let mut seen = std::collections::HashSet::new();
+        let (mut read, mut written) = (0u64, 0u64);
+        for disk in self.disks.list() {
+            if seen.insert(disk.name()) {
+                let usage = disk.usage();
+                read = read.saturating_add(usage.read_bytes);
+                written = written.saturating_add(usage.written_bytes);
+            }
+        }
+        // VPN and virtual adapters count the traffic of the real one again, so the busiest
+        // adapter is closer to the truth than the sum.
+        let busiest = |of: fn(&sysinfo::NetworkData) -> u64| {
+            self.networks
+                .iter()
+                .filter(|(name, _)| !is_loopback(name))
+                .map(|(_, data)| of(data))
+                .max()
+                .unwrap_or(0)
+        };
+        let mut sample = LoadSample {
+            cpu: round1(f64::from(self.system.global_cpu_usage()).clamp(0.0, 100.0)),
+            mem: self.system.used_memory(),
+            disk_read: rate(read),
+            disk_write: rate(written),
+            net_in: rate(busiest(sysinfo::NetworkData::received)),
+            net_out: rate(busiest(sysinfo::NetworkData::transmitted)),
+            ..LoadSample::default()
+        };
+        self.add_process_load(&mut sample);
+        sample
+    }
+
+    fn refresh_processes(&mut self) {
+        let known: Vec<_> = self.system.processes().keys().copied().collect();
+        let scan_all = self.measured.is_multiple_of(PROCESS_SCAN_EVERY);
+        self.measured = self.measured.wrapping_add(1);
+        let own = sysinfo::get_current_pid().ok();
+        let relevant: Vec<_> = known
+            .into_iter()
+            .filter(|pid| {
+                Some(*pid) == own
+                    || self.system.process(*pid).is_some_and(|process| {
+                        process_group(&process.name().to_string_lossy()).is_some()
+                    })
+            })
+            .collect();
+        let which = if scan_all {
+            ProcessesToUpdate::All
+        } else {
+            ProcessesToUpdate::Some(&relevant)
+        };
+        self.system
+            .refresh_processes_specifics(which, true, Self::process_refresh());
+    }
+
+    fn add_process_load(&self, sample: &mut LoadSample) {
+        let cpus = self.system.cpus().len().max(1) as f64;
+        let own_pid = sysinfo::get_current_pid().ok();
+        for (pid, process) in self.system.processes() {
+            // On Linux the threads of a process are listed too.
+            if process.thread_kind().is_some() {
+                continue;
+            }
+            let group = process_group(&process.name().to_string_lossy());
+            let load = match group {
+                _ if Some(*pid) == own_pid => &mut sample.own,
+                Some(ProcessGroup::SqlServer | ProcessGroup::Postgres) => &mut sample.db,
+                Some(ProcessGroup::Packer) => &mut sample.pack,
+                None => continue,
+            };
+            load.cpu += f64::from(process.cpu_usage()) / cpus;
+            load.mem = if group == Some(ProcessGroup::Postgres) {
+                // Every PostgreSQL process reports the shared memory of all of them.
+                load.mem.max(process.memory())
+            } else {
+                load.mem.saturating_add(process.memory())
+            };
+        }
+        for load in [&mut sample.db, &mut sample.pack, &mut sample.own] {
+            load.cpu = round1(load.cpu.clamp(0.0, 100.0));
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn recording() -> Recording {
+        Recording::new(ScheduledAction::FullRegular, None, Utc::now())
+    }
+
+    fn sample(t: u64, cpu: f64) -> LoadSample {
+        LoadSample {
+            t,
+            cpu,
+            mem: 1000,
+            disk_read: 500,
+            ..LoadSample::default()
+        }
+    }
+
+    fn times(r: &Recording) -> Vec<(&str, Option<&str>, u64, Option<u64>)> {
+        r.profile
+            .steps
+            .iter()
+            .map(|s| {
+                (
+                    s.phase.as_str(),
+                    s.database.as_deref(),
+                    s.start_ms,
+                    s.end_ms,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn steps_follow_phases_databases_and_transfer_direction() {
+        let mut r = recording();
+        r.set_database(None, 5);
+        r.set_database(Some("a".to_string()), 10);
+        r.enter("sql_backup", 20);
+        // The same phase with another detail text is the same step.
+        r.enter("sql_backup", 25);
+        // Only an upload has a read-back part.
+        r.on_transfer(TransferDirection::VerifyRead, 30);
+        r.enter("uploading", 40);
+        r.push_step(PHASE_LOCAL_COPY, 45);
+        r.on_transfer(TransferDirection::Upload, 50);
+        r.on_transfer(TransferDirection::Download, 55);
+        r.on_transfer(TransferDirection::VerifyRead, 60);
+        // The read-back ends before the slower local copy.
+        r.end_step(PHASE_VERIFYING_REMOTE, 63);
+        r.end_step(PHASE_LOCAL_COPY, 65);
+        r.set_database(None, 70);
+        r.finish("completed", 80);
+        let a = Some("a");
+        assert_eq!(
+            times(&r),
+            [
+                ("preflight", None, 0, Some(10)),
+                ("preflight", a, 10, Some(20)),
+                ("sql_backup", a, 20, Some(40)),
+                ("uploading", a, 40, Some(60)),
+                ("local_copy", a, 45, Some(65)),
+                ("verifying_remote", a, 60, Some(63)),
+                ("finishing", None, 70, Some(80)),
+            ]
+        );
+        assert_eq!(r.profile.state, "completed");
+        assert_eq!(r.profile.duration_ms, 80);
+    }
+
+    #[test]
+    fn bytes_go_to_the_latest_matching_step_of_the_database() {
+        let mut r = recording();
+        r.set_database(Some("a".to_string()), 1);
+        r.enter("compressing", 2);
+        r.enter("verifying", 3);
+        r.add_bytes(&["compressing", "compressing_and_verifying"], 10);
+        r.add_bytes(&["compressing"], 5);
+        r.set_database(Some("b".to_string()), 4);
+        r.add_bytes(&["compressing"], 99);
+        let bytes: Vec<_> = r.profile.steps.iter().filter_map(|s| s.bytes).collect();
+        assert_eq!(bytes, [15]);
+    }
+
+    #[test]
+    fn load_is_charged_to_the_steps_that_ran_most_of_the_interval() {
+        let mut r = recording();
+        r.add_sample(sample(1000, 10.0));
+        r.enter("compressing", 1100);
+        r.add_sample(sample(2000, 90.0));
+        r.enter("cleanup", 2900);
+        r.add_sample(sample(3000, 70.0));
+        // A second sample at the same time covers nothing.
+        r.add_sample(sample(3000, 100.0));
+        let load = |phase: &str| {
+            r.profile
+                .steps
+                .iter()
+                .find(|s| s.phase == phase)
+                .unwrap()
+                .load
+        };
+        assert_eq!(load("preflight").cpu_average(), Some(10.0));
+        let pack = load("compressing");
+        assert_eq!(pack.cpu_average(), Some(80.0));
+        assert_eq!(pack.cpu_max, 90.0);
+        assert_eq!(pack.mem_max, 1000);
+        assert_eq!(pack.disk_read_bytes, 1000);
+        assert_eq!(load("cleanup").cpu_average(), None);
+        assert_eq!(r.profile.load.measured_ms, 3000);
+    }
+
+    #[test]
+    fn long_runs_keep_a_bounded_number_of_averaged_points() {
+        let mut r = recording();
+        let seconds = 10 * 3600;
+        for second in 1..=seconds {
+            r.add_sample(sample(
+                second * 1000,
+                if second % 2 == 0 { 20.0 } else { 40.0 },
+            ));
+        }
+        r.finish("completed", seconds * 1000);
+        let samples = &r.profile.samples;
+        assert!((MAX_SAMPLES / 2 - 1..=MAX_SAMPLES).contains(&samples.len()));
+        assert_eq!(samples.last().unwrap().t, seconds * 1000);
+        assert!(samples.windows(2).all(|w| w[0].t < w[1].t));
+        assert!((samples[10].cpu - 30.0).abs() < 0.2);
+        // The peak survives in the totals.
+        assert_eq!(r.profile.load.cpu_max, 40.0);
+    }
+
+    #[test]
+    fn processes_and_adapters_are_recognized_by_name() {
+        assert_eq!(process_group("sqlservr.exe"), Some(ProcessGroup::SqlServer));
+        assert_eq!(process_group("postgres"), Some(ProcessGroup::Postgres));
+        assert_eq!(process_group("7zz"), Some(ProcessGroup::Packer));
+        assert_eq!(process_group("LZLab.exe"), Some(ProcessGroup::Packer));
+        assert_eq!(process_group("explorer.exe"), None);
+        assert!(is_loopback("lo"));
+        assert!(is_loopback("Loopback Pseudo-Interface 1"));
+        assert!(!is_loopback("eth0"));
+    }
+
+    #[test]
+    fn the_meter_sees_work_of_this_process() {
+        let mut meter = LoadMeter::new();
+        let until = Instant::now() + Duration::from_millis(400);
+        let mut x = 0u64;
+        while Instant::now() < until {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+        let sample = meter.measure();
+        assert!(sample.cpu > 0.0 && sample.own.cpu > 0.0);
+        assert!(sample.own.mem > 0 && sample.mem > sample.own.mem);
+    }
+}
