@@ -183,6 +183,18 @@ pub(super) async fn benchmark_history_handler(State(state): State<Arc<AppState>>
     }
 }
 
+/// Logs a rejected or failed benchmark request and says what to do next.
+fn benchmark_error(op_id: OperationId, code: &str, problem: &str, next_step: &str) -> Response {
+    let problem = problem.trim_end_matches('.');
+    tracing::warn!(operation_id = %op_id, code, error = problem, "Benchmark request failed");
+    Json(serde_json::json!({
+        "ok": false,
+        "operation_id": op_id,
+        "error": format!("[{code}] {problem}. Next step: {next_step} (operation_id={op_id})")
+    }))
+    .into_response()
+}
+
 pub(super) async fn benchmark_run_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -191,6 +203,7 @@ pub(super) async fn benchmark_run_handler(
     if let Err(err) = verify_mutating_request(&state, &headers, req.csrf_token.as_deref()) {
         return err.into_response();
     }
+    let op_id = OperationId::new();
     let cfg = state.config_snapshot();
     let full = req.full.unwrap_or(false);
     let sample_mib = req.sample_mib.unwrap_or(if full {
@@ -201,11 +214,12 @@ pub(super) async fn benchmark_run_handler(
     let projected_db_gb = req.projected_db_gb.unwrap_or(DEFAULT_PROJECTED_DB_GB);
     let threads = req.threads.unwrap_or(2);
     if threads > MAX_WEB_BENCHMARK_THREADS {
-        return Json(serde_json::json!({
-            "ok": false,
-            "error": format!("threads ({threads}) exceeds Web UI limit (1..={MAX_WEB_BENCHMARK_THREADS})")
-        }))
-        .into_response();
+        return benchmark_error(
+            op_id,
+            "E_BENCHMARK_INPUT",
+            &format!("threads ({threads}) exceeds Web UI limit (1..={MAX_WEB_BENCHMARK_THREADS})"),
+            "Choose a smaller number of threads.",
+        );
     }
     let priority = match req
         .priority
@@ -220,11 +234,12 @@ pub(super) async fn benchmark_run_handler(
         "normal" => CompressionPriority::Normal,
         "high" => CompressionPriority::High,
         other => {
-            return Json(serde_json::json!({
-                "ok": false,
-                "error": format!("invalid priority '{other}'")
-            }))
-            .into_response();
+            return benchmark_error(
+                op_id,
+                "E_BENCHMARK_INPUT",
+                &format!("invalid priority '{other}'"),
+                "Use low, below_normal, normal or high.",
+            );
         }
     };
     let job_id = clean_opt(req.job_id);
@@ -244,14 +259,20 @@ pub(super) async fn benchmark_run_handler(
         ) {
             Ok(Some(lz)) => Some(lz),
             Ok(None) => {
-                return Json(serde_json::json!({
-                    "ok": false,
-                    "error": LZLAB_MISSING
-                }))
-                .into_response();
+                return benchmark_error(
+                    op_id,
+                    "E_BENCHMARK_LZLAB",
+                    LZLAB_MISSING,
+                    "Set the path to LZLab in the settings, or measure without LZLab.",
+                );
             }
             Err(err) => {
-                return Json(serde_json::json!({ "ok": false, "error": err })).into_response();
+                return benchmark_error(
+                    op_id,
+                    "E_BENCHMARK_LZLAB",
+                    &err,
+                    "Check the LZLab settings, or measure without LZLab.",
+                );
             }
         }
     } else {
@@ -275,7 +296,12 @@ pub(super) async fn benchmark_run_handler(
         upload_mbit_s: req.upload_mbit_s,
     };
     if let Err(err) = validate_benchmark_request(&bench_req, crate::benchmark::MAX_SAMPLE_MIB) {
-        return Json(serde_json::json!({ "ok": false, "error": err })).into_response();
+        return benchmark_error(
+            op_id,
+            "E_BENCHMARK_INPUT",
+            &err,
+            "Correct the value in the form and start the benchmark again.",
+        );
     }
     let bench_cfg = cfg.clone();
     let job_op_id = state.coordinator.spawn_progress_task(
@@ -376,8 +402,10 @@ pub(super) async fn benchmark_matrix_handler(
     let view = tokio::task::spawn_blocking(move || {
         let records = CompressionBenchmarkStore::load(&data_dir).map_err(|err| {
             (
-                format!("[E_BENCHMARK_HISTORY] The benchmark history could not be read: {err}"),
-                "Check that DB2WORM can read compression_benchmarks.json in its data folder, then reload the page.",
+                "E_BENCHMARK_HISTORY",
+                format!("The benchmark history could not be read: {err}"),
+                "Check that DB2WORM can read compression_benchmarks.json in its data folder, then \
+                 reload the page.",
             )
         })?;
         let record = records
@@ -385,21 +413,24 @@ pub(super) async fn benchmark_matrix_handler(
             .find(|r| r.id.to_string() == params.id)
             .ok_or_else(|| {
                 (
-                    "[E_BENCHMARK_NOT_FOUND] This benchmark is no longer in the history.".to_string(),
+                    "E_BENCHMARK_NOT_FOUND",
+                    "This benchmark is no longer in the history".to_string(),
                     "Reload the page and open another result, or run the full benchmark again.",
                 )
             })?;
         let db_gb = params.db_gb.unwrap_or(record.projected_db_gb);
         if !(MIN_PROJECTED_DB_GB..=MAX_PROJECTED_DB_GB).contains(&db_gb) {
             return Err((
-                format!("[E_BENCHMARK_INPUT] The database size ({db_gb} GiB) is out of range."),
+                "E_BENCHMARK_INPUT",
+                format!("The database size ({db_gb} GiB) is out of range"),
                 "Enter a size from 1 to 100000 GiB.",
             ));
         }
         let speed = match params.upload_mbit_s {
             Some(mbit) => Some(manual_upload_speed(mbit).map_err(|err| {
                 (
-                    format!("[E_BENCHMARK_INPUT] {err}."),
+                    "E_BENCHMARK_INPUT",
+                    err,
                     "Correct the upload speed, for example 300 for 300 Mbit/s.",
                 )
             })?),
@@ -410,22 +441,15 @@ pub(super) async fn benchmark_matrix_handler(
     .await
     .unwrap_or_else(|err| {
         Err((
-            format!("[E_BENCHMARK_MATRIX] The calculation stopped: {err}"),
+            "E_BENCHMARK_MATRIX",
+            format!("The calculation stopped: {err}"),
             "Reload the page. If it happens again, create a support bundle in the settings.",
         ))
     });
     match view {
         Ok(view) => Json(serde_json::json!({ "ok": true, "operation_id": op_id, "view": view }))
             .into_response(),
-        Err((problem, next_step)) => {
-            tracing::warn!(operation_id = %op_id, error = %problem, "Benchmark matrix not shown");
-            Json(serde_json::json!({
-                "ok": false,
-                "operation_id": op_id,
-                "error": format!("{problem} Next step: {next_step} (operation_id={op_id})")
-            }))
-            .into_response()
-        }
+        Err((code, problem, next_step)) => benchmark_error(op_id, code, &problem, next_step),
     }
 }
 
@@ -572,10 +596,17 @@ pub(super) async fn benchmark_choose_handler(
             }
             Json(serde_json::json!({ "ok": true, "record": record })).into_response()
         }
-        Ok(Err(err)) => Json(serde_json::json!({ "ok": false, "error": err })).into_response(),
-        Err(err) => {
-            Json(serde_json::json!({ "ok": false, "error": format!("choose task failed: {err}") }))
-                .into_response()
-        }
+        Ok(Err(err)) => benchmark_error(
+            op_id,
+            "E_BENCHMARK_CHOICE",
+            &err,
+            "Reload the page and choose from a benchmark that is still in the history.",
+        ),
+        Err(err) => benchmark_error(
+            op_id,
+            "E_BENCHMARK_CHOICE",
+            &format!("choose task failed: {err}"),
+            "Try again. If it happens again, create a support bundle in the settings.",
+        ),
     }
 }

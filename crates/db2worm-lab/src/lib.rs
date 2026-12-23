@@ -1277,6 +1277,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bench_no_csrf.status(), reqwest::StatusCode::FORBIDDEN);
+        for wrong in [
+            serde_json::json!({ "csrf_token": csrf, "full": true, "upload_mbit_s": 0 }),
+            serde_json::json!({ "csrf_token": csrf, "sample_mib": 100_000 }),
+            serde_json::json!({ "csrf_token": csrf, "priority": "fast" }),
+        ] {
+            let rejected: serde_json::Value = client
+                .post(format!("{ui}/api/benchmark/compression/run"))
+                .header("x-db2worm-csrf", &csrf)
+                .json(&wrong)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(rejected["ok"], false, "{wrong}");
+            let error = rejected["error"].as_str().unwrap();
+            assert!(error.contains("Next step: "), "{error}");
+            assert!(error.contains(rejected["operation_id"].as_str().unwrap()));
+        }
 
         let choose_json: serde_json::Value = client
             .post(format!("{ui}/api/benchmark/compression/choose"))
