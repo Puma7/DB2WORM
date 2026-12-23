@@ -18,7 +18,7 @@ use tracing::{info, warn};
 
 use crate::error::CatalogError;
 
-const CURRENT_SCHEMA_VERSION: i64 = 7;
+const CURRENT_SCHEMA_VERSION: i64 = 8;
 /// Maximum allowed `.manifest.json` size (4 MiB) to prevent OOM on corrupt/rogue files (#105).
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -27,7 +27,10 @@ pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
 pub struct RunProfileRow {
     pub operation_id: String,
     pub started_at_utc: DateTime<Utc>,
+    /// Runs that come many times a day and are hidden at first.
     pub is_log: bool,
+    /// Otherwise a restore, a test or other work.
+    pub is_backup: bool,
     pub summary_json: String,
     pub samples_json: String,
 }
@@ -503,6 +506,20 @@ impl CatalogStore {
                      );
                      CREATE INDEX IF NOT EXISTS idx_run_profiles_time
                          ON run_profiles (started_at_utc DESC, is_log);",
+                )?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
+                    params![7i64, Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current < 8 {
+                // Schema v8: the kind of a run, which was only in the summary of the daemon before.
+                self.conn.execute_batch(
+                    "ALTER TABLE run_profiles ADD COLUMN is_backup INTEGER NOT NULL DEFAULT 1;
+                     UPDATE run_profiles SET is_backup = 0
+                         WHERE CASE WHEN json_valid(summary_json)
+                                    THEN json_extract(summary_json, '$.action') IS 'restore_test'
+                                    ELSE 0 END;",
                 )?;
                 self.conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
@@ -1639,12 +1656,13 @@ impl CatalogStore {
     pub fn record_run_profile(&self, row: &RunProfileRow) -> Result<(), CatalogError> {
         self.conn.execute(
             "INSERT OR REPLACE INTO run_profiles
-                 (operation_id, started_at_utc, is_log, summary_json, samples_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
+                 (operation_id, started_at_utc, is_log, is_backup, summary_json, samples_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 row.operation_id,
                 row.started_at_utc.to_rfc3339(),
                 row.is_log,
+                row.is_backup,
                 row.summary_json,
                 row.samples_json,
             ],
@@ -1653,7 +1671,7 @@ impl CatalogStore {
     }
 
     /// `(operation_id, summary_json)` of the latest runs, newest first: either backups, or
-    /// everything else (`"action":"restore_test"` in the summary).
+    /// everything else.
     pub fn list_run_profiles(
         &self,
         backups: bool,
@@ -1662,10 +1680,7 @@ impl CatalogStore {
     ) -> Result<Vec<(String, String)>, CatalogError> {
         let mut stmt = self.conn.prepare(
             "SELECT operation_id, summary_json FROM run_profiles
-             WHERE (?1 OR is_log = 0)
-               AND CASE WHEN json_valid(summary_json)
-                        THEN json_extract(summary_json, '$.action') IS 'restore_test'
-                        ELSE 0 END <> ?2
+             WHERE (?1 OR is_log = 0) AND is_backup = ?2
              ORDER BY started_at_utc DESC LIMIT ?3",
         )?;
         let rows = stmt.query_map(params![include_logs, backups, limit as i64], |row| {

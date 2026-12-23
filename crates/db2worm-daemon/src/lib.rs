@@ -427,6 +427,9 @@ pub struct DbProgress {
     /// Position among the backups of the same kind, from 1.
     pub part: usize,
     pub parts: usize,
+    /// Whether SQL Server completes the restore after this backup, which can take long.
+    #[serde(skip)]
+    is_last: bool,
     #[serde(flatten)]
     pub progress: StepProgress,
 }
@@ -537,6 +540,10 @@ impl ProtectedCancelPhase {
 const STANDBY_JOB_PREFIX: &str = "Hotspare: ";
 /// Applies the newest backups before a failover, followed by the mirror id.
 pub(crate) const CATCH_UP_JOB_PREFIX: &str = "Catch up and take over: ";
+/// Name of a failover job up to the ID of its mirror.
+pub(crate) const FAILOVER_JOB_PREFIX: &str = "Hotspare Failover Promote: ";
+/// Name of the job that switches from test to production.
+pub(crate) const CUTOVER_JOB_NAME: &str = "Guided Cutover";
 
 /// Bit flag inside `JobCancelHandle::state` indicating operator cancellation was requested.
 const CANCEL_REQUESTED_BIT: u8 = 0x80;
@@ -746,6 +753,11 @@ impl JobProgressHandle {
     }
 
     #[must_use]
+    pub(crate) fn operation_id(&self) -> OperationId {
+        self.op_id
+    }
+
+    #[must_use]
     pub fn cancel_handle(&self) -> &JobCancelHandle {
         &self.cancel
     }
@@ -815,6 +827,7 @@ impl JobProgressHandle {
                 step: phase.to_string(),
                 part: 1,
                 parts: 1,
+                is_last: true,
                 progress: StepProgress::default(),
             });
             entry.phase = Some(phase.to_string());
@@ -836,6 +849,27 @@ impl JobProgressHandle {
             entry.total_dbs_count = total;
             entry.updated_at_utc = Some(Utc::now());
         }
+    }
+
+    /// Changes the database of the next steps and keeps the count of finished databases.
+    pub(crate) fn switch_database(&self, db: &str) {
+        let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            if let Some(ref recorder) = entry.recorder {
+                recorder.set_database(Some(db.to_string()));
+            }
+            entry.current_db = Some(db.to_string());
+            entry.updated_at_utc = Some(Utc::now());
+        }
+    }
+
+    /// Whether a statement runs that [`Self::update_statement_progress`] has a use for.
+    pub(crate) fn wants_statement_progress(&self) -> bool {
+        self.jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&self.op_id.to_string())
+            .is_some_and(|entry| entry.db_progress.is_some())
     }
 
     /// Starts the restore of `files[index]` as a step of its own.
@@ -875,6 +909,7 @@ impl JobProgressHandle {
                 step: step.to_string(),
                 part,
                 parts,
+                is_last: index + 1 == files.len(),
                 progress,
             });
             entry.updated_at_utc = Some(Utc::now());
@@ -892,6 +927,11 @@ impl JobProgressHandle {
         };
         let percent = state.percent.clamp(0.0, 100.0);
         let remaining_secs = state.remaining_ms.map(|ms| ms / 1000).filter(|s| *s > 0);
+        let is_log_or_diff = [
+            run_profile::PHASE_RESTORE_DIFF,
+            run_profile::PHASE_RESTORE_LOG,
+        ]
+        .contains(&db.step.as_str());
         if db.step == run_profile::PHASE_CHECKDB {
             // CHECKDB counts from 0 again in each of its parts. The tables take nearly all the time.
             if state.command == "DBCC TABLE CHECK" {
@@ -904,15 +944,18 @@ impl JobProgressHandle {
             }
         } else if !state.command.starts_with("RESTORE") {
             return;
+        } else if is_log_or_diff && db.is_last && percent >= 100.0 {
+            // Everything is read. SQL Server now rolls back what was open at the end of the backup.
+            if let Some(ref recorder) = entry.recorder {
+                recorder.enter(run_profile::PHASE_RESTORE_FINISH);
+            }
+            db.step = run_profile::PHASE_RESTORE_FINISH.to_string();
+            (db.part, db.parts) = (1, 1);
+            db.progress = StepProgress::default();
         } else if db.parts > 1 {
             let done = (db.part - 1) as f64 + percent / 100.0;
             db.progress.percent = Some(done * 100.0 / db.parts as f64);
         } else {
-            let is_log_or_diff = [
-                run_profile::PHASE_RESTORE_DIFF,
-                run_profile::PHASE_RESTORE_LOG,
-            ]
-            .contains(&db.step.as_str());
             if !is_log_or_diff && let Some(ref recorder) = entry.recorder {
                 db.step = recorder.on_full_restore(percent);
             }
@@ -1144,15 +1187,30 @@ impl CommandRun {
         }
     }
 
-    /// For work that only gets its operation ID on the way.
+    /// For work that only gets its operation ID on the way. Handles from [`Self::progress`] stay
+    /// valid only if they are taken afterwards.
     #[must_use]
     pub(crate) fn renamed(mut self, op_id: OperationId) -> Self {
+        let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(mut status) = jobs.remove(&self.op_id.to_string()) {
+            status.operation_id = op_id;
+            jobs.insert(op_id.to_string(), status);
+        }
+        drop(jobs);
         self.op_id = op_id;
         self
     }
 
     pub fn finish(self, catalog: &Mutex<CatalogStore>, succeeded: bool) {
-        let state = if succeeded { "completed" } else { "failed" };
+        self.store(catalog, if succeeded { "completed" } else { "failed" });
+    }
+
+    /// For a run that was stopped before it was done.
+    pub fn finish_cancelled(self, catalog: &Mutex<CatalogStore>) {
+        self.store(catalog, "cancelled");
+    }
+
+    fn store(self, catalog: &Mutex<CatalogStore>, state: &str) {
         store_run_profile(catalog, self.op_id, &self.recorder.finish(state));
     }
 
@@ -1269,11 +1327,11 @@ fn infer_serialized_task_label(dedup_key: &str) -> String {
     if lower.starts_with("benchmark:") {
         "Compression Benchmark".to_string()
     } else if lower.starts_with("cutover:") {
-        "Guided Cutover".to_string()
+        CUTOVER_JOB_NAME.to_string()
     } else if lower.starts_with("catalog:") {
         "WORM Catalog Reconstruction".to_string()
-    } else if lower.starts_with("promote:") {
-        "Hotspare Failover Promote".to_string()
+    } else if let Some(target) = lower.strip_prefix("promote:") {
+        format!("{FAILOVER_JOB_PREFIX}{target}")
     } else {
         dedup_key.to_string()
     }
@@ -1362,6 +1420,7 @@ fn store_run_profile(
                 operation_id: op_id.to_string(),
                 started_at_utc: profile.started_at_utc,
                 is_log: profile.is_minor(),
+                is_backup: profile.is_backup(),
                 summary_json: summary,
                 samples_json: samples,
             })
@@ -2785,7 +2844,7 @@ impl JobCoordinator {
                 .coordinator
                 .mark_running(op_id, &dedup_key, &state.catalog);
             match RunKind::of(action, &dedup_key) {
-                RunKind::Benchmark => progress.set_phase("benchmark", None),
+                RunKind::Benchmark => progress.set_phase(run_profile::PHASE_BENCHMARK, None),
                 RunKind::Catalog => progress.set_phase("reconstructing", None),
                 _ => {}
             }
@@ -3715,6 +3774,15 @@ mod watermark_tests {
         assert_eq!(now(), ("restore_log".to_string(), 2, 2, Some(50.0), None));
         report("RESTORE LOG", 50.0, 4_000);
         assert_eq!(now().3, Some(75.0));
+        // The last backup is read, but the database is not ready yet.
+        report("RESTORE LOG", 100.0, 0);
+        assert_eq!(now(), ("restore_finish".to_string(), 1, 1, None, None));
+        report("RESTORE LOG", 100.0, 0);
+        assert_eq!(now().0, "restore_finish");
+        progress.begin_restore_step(&files, 1);
+        report("RESTORE LOG", 100.0, 0);
+        assert_eq!(now(), ("restore_log".to_string(), 1, 2, Some(50.0), None));
+        assert!(progress.wants_statement_progress());
 
         progress.set_phase(run_profile::PHASE_CHECKDB, None);
         report("DBCC TABLE CHECK", 30.0, 8_000);
@@ -3722,11 +3790,7 @@ mod watermark_tests {
         report("DBCC CHECKCATALOG", 0.0, 0);
         assert_eq!(now(), ("checkdb".to_string(), 1, 1, Some(30.0), None));
         progress.set_phase("cleanup", None);
-        assert!(
-            progress.jobs.lock().unwrap()[&op_id.to_string()]
-                .db_progress
-                .is_none()
-        );
+        assert!(!progress.wants_statement_progress());
 
         let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
         run.finish(&catalog, true);
@@ -3743,6 +3807,20 @@ mod watermark_tests {
         );
         let full = stored.steps.iter().find(|s| s.phase == "restore_full");
         assert_eq!(full.unwrap().bytes, Some(64));
+
+        let stopped =
+            CommandRun::start(op_id, ScheduledAction::RestoreTest, RunKind::Standby, None);
+        let new_id = OperationId::new();
+        let stopped = stopped.renamed(new_id);
+        stopped.progress().set_phase("downloading", None);
+        stopped.finish_cancelled(&catalog);
+        let catalog = catalog.into_inner().unwrap();
+        // Cancelled runs are listed, unlike syncs that found nothing.
+        let listed = catalog.list_run_profiles(false, false, 1).unwrap();
+        assert_eq!(listed[0].0, new_id.to_string());
+        let stored: RunProfile = serde_json::from_str(&listed[0].1).unwrap();
+        assert_eq!(stored.state, "cancelled");
+        assert!(stored.steps.iter().any(|s| s.phase == "downloading"));
 
         let quick = CommandRun::start(op_id, ScheduledAction::Log, RunKind::Backup, None);
         let empty = Mutex::new(CatalogStore::open_in_memory().unwrap());
@@ -3990,7 +4068,7 @@ mod watermark_tests {
         );
         assert_eq!(
             infer_serialized_task_label("promote:t1"),
-            "Hotspare Failover Promote"
+            "Hotspare Failover Promote: t1"
         );
         assert_eq!(infer_serialized_task_label("custom:op"), "custom:op");
 

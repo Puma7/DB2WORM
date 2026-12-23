@@ -2118,6 +2118,8 @@ fn seed_lab_watcher_status(
         worm_immutable_archives,
         orphaned_archives: 0,
         degraded_sidecars,
+        oldest_check_at_utc: Some(checked_at_utc - chrono::Duration::hours(20)),
+        contents_not_checked: false,
         total_used_bytes: (manifests_total as u64).saturating_mul(256 * 1024 * 1024),
         problems,
         healthy,

@@ -1743,6 +1743,99 @@ async fn prg_redirects_login_deeplink_signout_and_upload_benchmark_history_work(
 }
 
 #[tokio::test]
+async fn an_upload_benchmark_is_recorded_after_the_page_was_closed() {
+    let (_base, state, handle, dir) = spawn_test_web(None).await;
+    let storage = dir.path().join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    let mut cfg = state.config_snapshot();
+    cfg.network_profile = NetworkProfile::OfflineLan;
+    cfg.storage.local_path = Some(storage);
+    cfg.storage.smb_unc = None;
+    *state.config.lock().unwrap() = Arc::new(cfg);
+
+    let request: StorageBenchmarkRequest = serde_json::from_value(serde_json::json!({
+        "csrf_token": state.csrf_token,
+        "payload_mib": 1,
+        "smb_password_once": "unused"
+    }))
+    .unwrap();
+    let answer = benchmark_storage_upload_handler(
+        State(Arc::clone(&state)),
+        HeaderMap::new(),
+        Json(request),
+    );
+    // The server drops the handler when the browser goes away.
+    assert!(
+        tokio::time::timeout(Duration::ZERO, answer).await.is_err(),
+        "the benchmark must still run"
+    );
+    let event = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            let events = state
+                .catalog
+                .lock()
+                .unwrap()
+                .list_audit_events(None, 10)
+                .unwrap();
+            if let Some(event) = events
+                .into_iter()
+                .find(|e| e.action == "storage.ab_benchmark")
+            {
+                return event;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the result is in the history");
+    let id = event.operation_id.to_string();
+    assert!(state.catalog.lock().unwrap().has_run_profile(&id).unwrap());
+    handle.abort();
+}
+
+#[tokio::test]
+async fn checks_from_the_settings_record_time_and_load() {
+    let (base, state, handle, dir) = spawn_test_web(None).await;
+    let storage = dir.path().join("storage");
+    std::fs::create_dir_all(&storage).unwrap();
+    let mut cfg = state.config_snapshot();
+    cfg.network_profile = NetworkProfile::OfflineLan;
+    cfg.storage.local_path = Some(storage);
+    cfg.storage.smb_unc = None;
+    let mut broken = cfg.clone();
+    broken.storage.local_path = Some(dir.path().join("missing").join("storage"));
+    for (path, action) in [
+        ("actions/worm-probe", "storage.worm_probe"),
+        ("actions/test-upload", "storage.test_upload"),
+    ] {
+        for config in [&cfg, &broken] {
+            *state.config.lock().unwrap() = Arc::new(config.clone());
+            post_form(&state, format!("{base}/{path}?lang=en"), "").await;
+        }
+        let cat = state.catalog.lock().unwrap();
+        let events: Vec<_> = cat
+            .list_audit_events(None, 20)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.action == action)
+            .collect();
+        assert_eq!(events.len(), 2, "{action}");
+        for event in events {
+            let id = event.operation_id.to_string();
+            assert!(cat.has_run_profile(&id).unwrap(), "{action}: {event:?}");
+        }
+    }
+    let page = reqwest::get(format!("{base}/history?lang=de&runs=all"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Löschschutz prüfen") && page.contains("Testdatei hochladen"));
+    handle.abort();
+}
+
+#[tokio::test]
 async fn login_blocks_cross_origin_before_rate_limit_and_cli_helper_includes_lzlab_pins() {
     let dir = tempdir().unwrap();
     let data_dir = dir.path().join("data");
@@ -3134,7 +3227,7 @@ async fn failover_promotion_does_not_wait_for_running_backups() {
     state.coordinator.spawn_serialized_task(
         Arc::clone(&state),
         ScheduledAction::RestoreTest,
-        "reconstruct:t".to_string(),
+        "catalog:t".to_string(),
         move |_, op_id| async move {
             let _ = queued_tx.send(());
             summary(op_id)
@@ -3479,11 +3572,23 @@ async fn an_old_watcher_report_is_not_shown_as_ok() {
     let (base, state, handle, _dir) = spawn_test_web(None).await;
     let data_dir = state.config_snapshot().data_dir;
     std::fs::create_dir_all(&data_dir).unwrap();
-    for (days_ago, badge) in [(0, "OK"), (4, "Old report")] {
-        let report = serde_json::json!({
-            "checked_at_utc": Utc::now() - chrono::Duration::days(days_ago),
-            "healthy": true,
-        });
+    // Reports of an older watcher do not say when the contents were checked.
+    for (days_ago, badge, contents_age, skipped, shown_age) in [
+        (0, "OK", None, false, None),
+        (0, "OK", Some(30), false, Some("oldest check 30 h ago")),
+        (0, "OK", Some(80), false, Some("oldest check 3 days ago")),
+        (0, "OK", None, true, Some("Contents are not checked")),
+        (4, "Old report", None, false, None),
+    ] {
+        let checked_at = Utc::now() - chrono::Duration::days(days_ago);
+        let mut report = serde_json::json!({ "checked_at_utc": checked_at, "healthy": true });
+        if let Some(hours) = contents_age {
+            let oldest = checked_at - chrono::Duration::hours(hours);
+            report["oldest_check_at_utc"] = serde_json::json!(oldest);
+        }
+        if skipped {
+            report["contents_not_checked"] = true.into();
+        }
         std::fs::write(data_dir.join("watcher_status.json"), report.to_string()).unwrap();
         let page = reqwest::get(format!("{base}/?lang=en"))
             .await
@@ -3494,6 +3599,11 @@ async fn an_old_watcher_report_is_not_shown_as_ok() {
         let details = page.split("id=\"watcher-details\"").nth(1).unwrap();
         let shown = details.split("class=\"badge").nth(1).unwrap();
         assert!(shown.split("</span>").next().unwrap().contains(badge));
+        let details = details.split("DBMS CONNECTIONS").next().unwrap();
+        match shown_age {
+            Some(text) => assert!(details.contains(text), "{details}"),
+            None => assert!(!details.contains("ontents")),
+        }
     }
     handle.abort();
 }
@@ -3786,6 +3896,7 @@ async fn history_lists_runs_and_shows_the_steps_of_one() {
                 operation_id: id.to_string(),
                 started_at_utc: Utc::now(),
                 is_log,
+                is_backup: true,
                 summary_json: summary(name),
                 samples_json: "[]".to_string(),
             })
@@ -3808,6 +3919,53 @@ async fn history_lists_runs_and_shows_the_steps_of_one() {
     assert!(history.matches(&format!("/history/run/{full_id}")).count() >= 2);
     let (_, with_logs) = get("/history?lang=de&runs=all".to_string()).await;
     assert!(with_logs.contains("LogJob"));
+
+    // A server with nothing but short syncs says that it hides them, and the link keeps the filter.
+    let sync_id = db2worm_core::OperationId::new();
+    let sync = serde_json::json!({
+        "action": "restore_test",
+        "kind": "standby",
+        "job_name": "Hotspare Sync: erp",
+        "started_at_utc": "2026-12-23T08:00:00Z",
+        "duration_ms": 900,
+        "state": "completed",
+        "encrypted": false,
+        "memory_total": 1000,
+        "load": {"measured_ms": 0, "cpu_ms": 0.0, "cpu_max": 0.0, "mem_max": 0,
+                 "disk_read_bytes": 0, "disk_write_bytes": 0, "net_in_bytes": 0, "net_out_bytes": 0},
+        "steps": [{"phase": "reconstructing", "start_ms": 0, "end_ms": 900}]
+    });
+    state
+        .catalog
+        .lock()
+        .unwrap()
+        .record_run_profile(&db2worm_catalog::RunProfileRow {
+            operation_id: sync_id.to_string(),
+            started_at_utc: Utc::now(),
+            is_log: true,
+            is_backup: false,
+            summary_json: sync.to_string(),
+            samples_json: "[]".to_string(),
+        })
+        .unwrap();
+    let sync_link = format!("/history/run/{sync_id}");
+    let (_, hidden) = get("/history?lang=de&q=erp&outcome=failure".to_string()).await;
+    let (_, others) = hidden.split_once("id=\"other-runs\"").unwrap();
+    assert!(!others.contains(&sync_link));
+    let toggle = others
+        .split("href=\"")
+        .skip(1)
+        .find_map(|rest| {
+            let url = rest.split('"').next().unwrap();
+            url.contains("runs=all").then(|| url.replace("&#38;", "&"))
+        })
+        .expect("a link that shows the hidden runs");
+    let toggle = toggle.split('#').next().unwrap().replace("&amp;", "&");
+    assert!(toggle.contains("q=erp") && toggle.contains("outcome=failure"));
+    let (_, shown) = get(toggle).await;
+    assert!(shown.contains(&sync_link));
+    // Filtering again keeps the runs that are shown.
+    assert!(shown.contains("name=\"runs\" value=\"all\""));
 
     let restore_id = db2worm_core::OperationId::new();
     let restore = serde_json::json!({
@@ -3834,6 +3992,7 @@ async fn history_lists_runs_and_shows_the_steps_of_one() {
             operation_id: restore_id.to_string(),
             started_at_utc: Utc::now(),
             is_log: false,
+            is_backup: false,
             summary_json: restore.to_string(),
             samples_json: "[]".to_string(),
         })

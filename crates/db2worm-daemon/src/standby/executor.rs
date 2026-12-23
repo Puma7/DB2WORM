@@ -47,6 +47,8 @@ pub trait StandbyTargetExecutor: Send + Sync {
     async fn disconnect_mssql_sessions(&self, db_name: &str) -> Result<(), String>;
     /// Called right before the restore of `files[index]`, so that a run can show it as a step.
     fn begin_restore_step(&self, _files: &[(BackupKind, String)], _index: usize) {}
+    /// Reports that the temporary database of a check is dropped next.
+    fn begin_cleanup(&self, _db_name: &str) {}
     async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String>;
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String>;
     async fn drop_mssql_database(&self, db_name: &str) -> Result<(), String>;
@@ -162,6 +164,13 @@ pub(super) fn enter_restore_point_of_no_return(
         p.set_phase(phase, detail);
     }
     true
+}
+
+/// The temporary database of a check is dropped now; that is not part of the check.
+fn enter_cleanup(progress: Option<&crate::JobProgressHandle>, check_db: &str) {
+    if let Some(p) = progress {
+        p.set_phase("cleanup", Some(check_db.to_string()));
+    }
 }
 
 enum PreCommitError {
@@ -1894,11 +1903,14 @@ async fn execute_single_mssql_standby_db_with_progress(
             .await
             .map_err(PreCommitError::Failed)?;
 
+            // The steps of the copy are not those of the mirror.
+            if let Some(p) = progress {
+                p.switch_database(&check_db);
+            }
             // POINT OF NO RETURN for Spur 2 CHECKDB restore/drop!
-            if !enter_restore_point_of_no_return(progress, "checkdb", Some(check_db.clone())) {
+            if !enter_restore_point_of_no_return(progress, "restoring_db", Some(check_db.clone())) {
                 return Err(PreCommitError::Cancelled);
             }
-
             check_db_touched.store(true, Ordering::Relaxed);
 
             // Clean any leftover check DB from a prior hard crash before restoring (propagating errors, #114).
@@ -1958,6 +1970,7 @@ async fn execute_single_mssql_standby_db_with_progress(
             .await;
 
             // ALWAYS drop temporary verification DB whether restore/CHECKDB succeeded or failed!
+            enter_cleanup(progress, &check_db);
             if let Err(drop_err) = executor.drop_mssql_database(&check_db).await {
                 warn!(check_db = %check_db, error = %drop_err, "Failed dropping temporary CHECKDB database");
             }
@@ -1971,6 +1984,7 @@ async fn execute_single_mssql_standby_db_with_progress(
                 Some(res) => res,
                 None => {
                     if check_db_touched.load(Ordering::Relaxed) {
+                        enter_cleanup(progress, &check_db);
                         drop_interrupted_check(executor, DatabaseEngine::MsSql, &check_db).await;
                     }
                     Err(PreCommitError::Cancelled)
@@ -2126,7 +2140,7 @@ pub(super) async fn execute_single_postgres_standby_db(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn execute_single_postgres_standby_db_with_progress(
+pub(super) async fn execute_single_postgres_standby_db_with_progress(
     task: &RestoreMirrorTaskConfig,
     manifests: &[BackupManifest],
     manifest_dirs: &HashMap<BackupId, String>,
@@ -2608,7 +2622,7 @@ async fn execute_single_postgres_standby_db_with_progress(
             "_db2worm_check",
         );
         // POINT OF NO RETURN for isolated PostgreSQL restore check!
-        if !enter_restore_point_of_no_return(progress, "checkdb", Some(check_db.clone())) {
+        if !enter_restore_point_of_no_return(progress, PHASE_PG_CHECK, Some(check_db.clone())) {
             state_store.upsert(cur_state);
             save_standby_state_logged(state_store, data_dir);
             return make_cancelled();
@@ -2622,6 +2636,7 @@ async fn execute_single_postgres_standby_db_with_progress(
         );
         let Some(res) = unless_check_must_end(data_dir, progress, check).await else {
             // Neither a failover nor a stopped mirror waits for the check. A later run repeats it.
+            enter_cleanup(progress, &check_db);
             drop_interrupted_check(executor, DatabaseEngine::PostgreSql, &check_db).await;
             state_store.upsert(cur_state);
             save_standby_state_logged(state_store, data_dir);

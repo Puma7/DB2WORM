@@ -50,6 +50,8 @@ struct TakeoverJobView {
     is_active: bool,
     is_cancellable: bool,
     is_ok: bool,
+    /// Set after the end; the page adds the link of a running job itself.
+    has_run_profile: bool,
     message: String,
 }
 
@@ -287,6 +289,7 @@ fn job_view(
         is_active,
         is_cancellable: is_active && status.cancellable,
         is_ok,
+        has_run_profile: !is_active && status.has_run_profile,
         message,
     })
 }

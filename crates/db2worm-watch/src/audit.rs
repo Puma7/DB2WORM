@@ -19,6 +19,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::{info, warn};
 
+use crate::check_ages::{CheckAges, CheckableFile};
+
 pub(crate) const MAX_SCAN_DEPTH: usize = 16;
 pub(crate) const SKIPPED_NAS_DIRS: &[&str] = &["#snapshot", "@eaDir", "#recycle"];
 /// Maximum `.manifest.json` size (4 MiB) to guard against OOM on corrupt/rogue files (#105).
@@ -78,6 +80,9 @@ pub struct WatchConfig {
     /// Longest time one audit spends on hashing archives (`None` = no limit). What is left over
     /// comes first in the next audit, so alerts, status file and ping never wait for a full scrub.
     pub scrub_time_limit: Option<std::time::Duration>,
+    /// Longest time an archive or sidecar may go without a confirmed checksum check before the
+    /// audit reports a problem (`0` = no limit).
+    pub scrub_max_age_hours: i64,
     pub allow_empty_inventory: bool,
     pub reminder_hours: i64,
 }
@@ -105,8 +110,9 @@ impl Default for WatchConfig {
             require_worm_locked: false,
             worm_lock_grace_minutes: 15,
             min_worm_lock_days: 0,
-            verify_scrub_ttl_hours: 168,
+            verify_scrub_ttl_hours: 24,
             scrub_time_limit: None,
+            scrub_max_age_hours: 72,
             allow_empty_inventory: false,
             reminder_hours: db2worm_notify::DEFAULT_REMINDER_HOURS,
         }
@@ -165,6 +171,8 @@ struct CachedArchiveDigest {
 struct VerifiedCache {
     #[serde(default)]
     entries: HashMap<String, CachedArchiveDigest>,
+    #[serde(default)]
+    check_ages: CheckAges,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -184,6 +192,17 @@ pub struct WatchAuditReport {
     /// Archives and sidecars whose checksum check is due but was left for the next audit.
     #[serde(default)]
     pub scrub_pending: usize,
+    /// Archives and sidecars without a confirmed check for longer than
+    /// [`WatchConfig::scrub_max_age_hours`].
+    #[serde(default)]
+    pub scrub_overdue: usize,
+    /// Oldest last check of all archives and sidecars. One that was never checked counts from when
+    /// the watcher first saw it.
+    #[serde(default)]
+    pub oldest_check_at_utc: Option<DateTime<Utc>>,
+    /// The contents are not checked at all (`--s3-skip-scrub`).
+    #[serde(default)]
+    pub contents_not_checked: bool,
     pub total_used_bytes: u64,
     pub active_checks: Vec<String>,
     pub problems: Vec<String>,
@@ -219,6 +238,9 @@ pub(crate) struct AuditCounters {
     pub(crate) orphaned_archives: usize,
     pub(crate) degraded_sidecars: usize,
     pub(crate) scrub_pending: usize,
+    pub(crate) scrub_overdue: usize,
+    pub(crate) oldest_check_at_utc: Option<DateTime<Utc>>,
+    pub(crate) contents_not_checked: bool,
     pub(crate) total_used_bytes: u64,
 }
 
@@ -449,7 +471,7 @@ pub(crate) fn is_backup_archive_filename(name: &str) -> bool {
         })
 }
 
-pub(crate) fn build_active_checks(cfg: &WatchConfig) -> Vec<String> {
+pub(crate) fn build_active_checks(cfg: &WatchConfig, checks_contents: bool) -> Vec<String> {
     let mut active_checks = vec![
         format!("full_max_age={}h", cfg.max_full_age_hours),
         format!("orphan_grace={}m", cfg.orphan_archive_grace_minutes),
@@ -471,6 +493,9 @@ pub(crate) fn build_active_checks(cfg: &WatchConfig) -> Vec<String> {
     }
     if cfg.min_worm_lock_days > 0 {
         active_checks.push(format!("min_worm_lock={}d", cfg.min_worm_lock_days));
+    }
+    if checks_contents && cfg.scrub_max_age_hours > 0 {
+        active_checks.push(format!("scrub_max_age={}h", cfg.scrub_max_age_hours));
     }
     if cfg.quota_bytes > 0 {
         active_checks.push(format!(
@@ -513,7 +538,7 @@ pub fn run_nas_audit_planned_with_cancel(
         VerifiedCache::default()
     };
 
-    let active_checks = build_active_checks(cfg);
+    let active_checks = build_active_checks(cfg, true);
 
     let mut problems = Vec::new();
     let mut manifests_total = 0usize;
@@ -528,6 +553,7 @@ pub fn run_nas_audit_planned_with_cancel(
     let mut discovered_archives: Vec<(PathBuf, DateTime<Utc>)> = Vec::new();
     let mut by_db: BTreeMap<String, AuditedBucket> = BTreeMap::new();
     let mut scrub_pending = 0usize;
+    let mut checkable_files: Vec<CheckableFile> = Vec::new();
     let mut scrub_budget = ScrubBudget::new(cfg);
     let mut cache_dirty = false;
 
@@ -760,7 +786,12 @@ pub fn run_nas_audit_planned_with_cancel(
         } else if !scrub_now {
             // New or changed: without a cache entry it comes first in the next audit.
             scrub_pending += 1;
-            cache_dirty |= cache.entries.remove(&rel_key).is_some();
+            if let Some(old) = cache.entries.remove(&rel_key) {
+                cache
+                    .check_ages
+                    .invalidated(&rel_key, old.verified_at_epoch);
+                cache_dirty = true;
+            }
             None
         } else {
             let started = std::time::Instant::now();
@@ -802,6 +833,12 @@ pub fn run_nas_audit_planned_with_cancel(
             }
         };
 
+        if archive_corrupt_reason.is_none() {
+            checkable_files.push(CheckableFile {
+                key: rel_key.clone(),
+                file_name: manifest.archive_file_name.clone(),
+            });
+        }
         if let Some(ref actual_sha) = actual_sha
             && !actual_sha.eq_ignore_ascii_case(&manifest.archive_sha256)
         {
@@ -882,6 +919,10 @@ pub fn run_nas_audit_planned_with_cancel(
                             sc_meta.len()
                         ));
                     } else {
+                        checkable_files.push(CheckableFile {
+                            key: sidecar_cache_key.clone(),
+                            file_name: sc.file_name.clone(),
+                        });
                         // Checked together with its archive, so that it cannot fall behind.
                         let sc_scrub_now =
                             !sc_still_fresh && (scrub_now || scrub_budget.allows_next());
@@ -1020,6 +1061,20 @@ pub fn run_nas_audit_planned_with_cancel(
     if cache.entries.len() != before_retain {
         cache_dirty = true;
     }
+    let mut check_ages = cache.check_ages.clone();
+    let ages = check_ages.summarize(
+        cfg,
+        op_id,
+        now_epoch,
+        &checkable_files,
+        &seen_manifest_keys,
+        |key| cache.entries.get(key).map(|e| e.verified_at_epoch),
+    );
+    problems.extend(ages.problem);
+    if check_ages != cache.check_ages {
+        cache.check_ages = check_ages;
+        cache_dirty = true;
+    }
     if cache_dirty {
         write_file_atomic(&cache_path, &serde_json::to_string(&cache)?)?;
     }
@@ -1038,6 +1093,9 @@ pub fn run_nas_audit_planned_with_cancel(
             orphaned_archives,
             degraded_sidecars,
             scrub_pending,
+            scrub_overdue: ages.overdue,
+            oldest_check_at_utc: ages.oldest_check_at_utc,
+            contents_not_checked: false,
             total_used_bytes,
         },
         active_checks,
@@ -1429,6 +1487,9 @@ pub(crate) fn evaluate_inventory_and_plan(
             orphaned_archives: counters.orphaned_archives,
             degraded_sidecars: counters.degraded_sidecars,
             scrub_pending: counters.scrub_pending,
+            scrub_overdue: counters.scrub_overdue,
+            oldest_check_at_utc: counters.oldest_check_at_utc,
+            contents_not_checked: counters.contents_not_checked,
             total_used_bytes: counters.total_used_bytes,
             active_checks,
             problems,

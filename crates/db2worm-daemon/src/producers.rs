@@ -1162,11 +1162,21 @@ impl LiveStandbyExecutor {
     /// A connection for a statement that may run for hours, with its session number if the progress
     /// of the statement is wanted.
     async fn connect_for_long_statement(&self) -> Result<(MsSqlClient, Option<i32>), String> {
-        let (mut client, _) = self.take_or_connect_mssql().await?;
-        if self.progress.is_none() {
+        let (mut client, reused) = self.take_or_connect_mssql().await?;
+        let is_wanted = self
+            .progress
+            .as_ref()
+            .is_some_and(crate::JobProgressHandle::wants_statement_progress);
+        if !is_wanted {
             return Ok((client, None));
         }
-        match client.session_id().await {
+        let mut session_id = client.session_id().await;
+        if session_id.is_err() && reused {
+            // The server may have closed the idle connection.
+            client = self.connect_mssql().await?;
+            session_id = client.session_id().await;
+        }
+        match session_id {
             Ok(session_id) => Ok((client, Some(session_id))),
             // The connection may be broken now; the statement must not suffer from that.
             Err(_) => Ok((self.connect_mssql().await?, None)),
@@ -1207,7 +1217,12 @@ impl LiveStandbyExecutor {
                     }
                     Err(error) => {
                         failures += 1;
-                        tracing::debug!(error, "Cannot read the progress of the statement");
+                        tracing::debug!(
+                            operation_id = %progress.operation_id(),
+                            session_id,
+                            error,
+                            "Cannot read the progress of the statement"
+                        );
                     }
                 }
                 tokio::time::sleep(STATEMENT_PROGRESS_INTERVAL).await;
@@ -1431,6 +1446,12 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
         }
     }
 
+    fn begin_cleanup(&self, db_name: &str) {
+        if let Some(ref progress) = self.progress {
+            progress.set_phase("cleanup", Some(db_name.to_string()));
+        }
+    }
+
     async fn execute_mssql_sql(&self, sql: &str) -> Result<(), String> {
         let (mut client, session_id) = self.connect_for_long_statement().await?;
         let res = self
@@ -1444,10 +1465,10 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
     }
 
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
-        let (mut client, session_id) = self.connect_for_long_statement().await?;
         if let Some(ref progress) = self.progress {
             progress.set_phase(crate::run_profile::PHASE_CHECKDB, Some(db_name.to_string()));
         }
+        let (mut client, session_id) = self.connect_for_long_statement().await?;
         let checked = self
             .with_statement_progress(session_id, client.run_checkdb(db_name))
             .await;
@@ -1587,7 +1608,7 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
         let pg_cfg = self.build_pg_config()?;
         if let Some(ref progress) = self.progress {
             let size = std::fs::metadata(dump_path).map_or(0, |file| file.len());
-            progress.add_step_bytes(&["restoring_db", crate::run_profile::PHASE_CHECKDB], size);
+            progress.add_step_bytes(&["restoring_db", crate::run_profile::PHASE_PG_CHECK], size);
         }
         restore_database_and_verify(&pg_cfg, target_db, dump_path, overwrite_existing, purpose)
             .await
@@ -1855,6 +1876,7 @@ pub(crate) async fn verify_mssql_restore_with_executor<E: StandbyTargetExecutor>
     }
     .await;
 
+    executor.begin_cleanup(target_db);
     // Always drop temporary restore-test DB even if restore or CHECKDB failed; remove ownership
     // entry ONLY after DROP DATABASE succeeds so failed drops remain marked as DB2WORM-owned.
     match executor.drop_mssql_database(target_db).await {

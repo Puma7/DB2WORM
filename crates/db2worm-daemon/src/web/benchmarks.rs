@@ -4,6 +4,7 @@ use crate::benchmark::{
     run_compression_benchmark_with_control,
 };
 use crate::benchmark_matrix::build_matrix_view;
+use crate::run_profile::PHASE_BENCHMARK;
 
 /// Deduplication key: only one compression benchmark runs at a time.
 const BENCHMARK_TASK: &str = "benchmark:compression";
@@ -311,8 +312,8 @@ pub(super) async fn benchmark_run_handler(
         "Compression benchmark".to_string(),
         true,
         move |st, op_id, progress| async move {
-            progress.set_phase("benchmark", None);
-            let report = |detail| progress.set_phase("benchmark", Some(detail));
+            progress.set_phase(PHASE_BENCHMARK, None);
+            let report = |detail| progress.set_phase(PHASE_BENCHMARK, Some(detail));
             let control = BenchmarkControl {
                 cancel: Some(progress.cancel_handle()),
                 on_progress: Some(&report),

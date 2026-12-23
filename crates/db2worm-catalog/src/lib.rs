@@ -42,6 +42,7 @@ mod tests {
             operation_id: id.to_string(),
             started_at_utc: now - Duration::days(age_days),
             is_log,
+            is_backup: true,
             summary_json: format!("summary {id}"),
             samples_json: format!("samples {id}"),
         };
@@ -64,8 +65,12 @@ mod tests {
         assert_eq!(ids(false, 10), ["full", "old"]);
         assert_eq!(ids(true, 1), ["log"]);
         let mut restore = row("restore", 0, false);
-        restore.summary_json = r#"{"action":"restore_test"}"#.to_string();
+        restore.is_backup = false;
         store.record_run_profile(&restore).unwrap();
+        let mut small_sync = row("small_sync", 0, true);
+        small_sync.is_backup = false;
+        store.record_run_profile(&small_sync).unwrap();
+        assert_eq!(store.list_run_profiles(false, true, 10).unwrap().len(), 2);
         assert_eq!(ids(true, 1), ["log"]);
         assert_eq!(
             store.list_run_profiles(false, false, 10).unwrap(),
@@ -81,6 +86,31 @@ mod tests {
 
         store.prune_old_records(90, 90, now).unwrap();
         assert_eq!(ids(true, 10), ["log", "full"]);
+    }
+
+    #[test]
+    fn runs_stored_before_schema_v8_keep_their_kind() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        drop(CatalogStore::open(&db_path).unwrap());
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch(
+            r#"ALTER TABLE run_profiles DROP COLUMN is_backup;
+               DELETE FROM schema_migrations WHERE version = 8;
+               INSERT INTO run_profiles VALUES
+                   ('full', '2026-12-23T01:00:00+00:00', 0, '{"action":"full_regular"}', '[]'),
+                   ('sync', '2026-12-23T02:00:00+00:00', 0, '{"action":"restore_test"}', '[]'),
+                   ('damaged', '2026-12-23T03:00:00+00:00', 0, '{', '[]');"#,
+        )
+        .unwrap();
+        drop(raw);
+        let store = CatalogStore::open(&db_path).unwrap();
+        let ids = |backups| -> Vec<String> {
+            let runs = store.list_run_profiles(backups, true, 10).unwrap();
+            runs.into_iter().map(|(id, _)| id).collect()
+        };
+        assert_eq!(ids(true), ["damaged", "full"]);
+        assert_eq!(ids(false), ["sync"]);
     }
 
     #[test]
@@ -1608,10 +1638,10 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 7);
+        assert_eq!(store.schema_version().unwrap(), 8);
         // Reopening an already-v5 catalog hits the fast read-only schema check.
         let store_reopen = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store_reopen.schema_version().unwrap(), 7);
+        assert_eq!(store_reopen.schema_version().unwrap(), 8);
         drop(store_reopen);
 
         let imported = store
@@ -1882,7 +1912,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 7);
+                    assert_eq!(store.schema_version().unwrap(), 8);
                 }));
             }
             for h in handles {
@@ -3319,7 +3349,7 @@ mod tests {
             .unwrap();
         }
         let upgraded = CatalogStore::open(&v4_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 7);
+        assert_eq!(upgraded.schema_version().unwrap(), 8);
         assert_eq!(upgraded.active_storage_totals().unwrap(), (1, 1250));
         let old_tests = upgraded.latest_passed_restore_tests().unwrap();
         assert_eq!(old_tests.len(), 1);

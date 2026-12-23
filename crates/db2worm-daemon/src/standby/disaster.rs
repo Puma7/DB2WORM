@@ -861,7 +861,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                     ));
                 }
             };
-            let dump_path = match stage_and_decrypt_postgres_dump_with_hooks(
+            let dump_stage_res = stage_and_decrypt_postgres_dump_with_hooks(
                 backend,
                 &clean_subdir,
                 manifest,
@@ -871,8 +871,11 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                 &work_dir,
                 &stage_hooks,
             )
-            .await
-            {
+            .await;
+            if let Some(p) = progress {
+                p.clear_transfer_progress();
+            }
+            let dump_path = match dump_stage_res {
                 Ok((p, _)) => p,
                 Err(RestoreError::Cancelled) => return make_cancelled(),
                 Err(err) => {

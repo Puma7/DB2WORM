@@ -69,7 +69,7 @@ docker compose -f docker/docker-compose.test.yml --profile watch run --rm \
   -v "$PWD/tmp-nas:/backups:ro" \
   -e DB2WORM_REQUIRED_DBS="db2worm_test:postgresql:full" \
   -e DB2WORM_MIN_SERVER_FREE_GB=20 \
-  -e DB2WORM_SCRUB_TTL_HOURS=168 \
+  -e DB2WORM_SCRUB_TTL_HOURS=24 \
   -e DB2WORM_WORM_LOCK_GRACE_MINUTES=60 \
   -e DB2WORM_DIFF_DAYTIME_START_HOUR=6 \
   -e DB2WORM_DIFF_DAYTIME_END_HOUR=22 \

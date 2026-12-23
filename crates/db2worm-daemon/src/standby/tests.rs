@@ -4919,6 +4919,24 @@ async fn restore_and_standby_precommit_cancel_cleans_staging_and_leaves_target_u
     );
 }
 
+fn record_run(op_id: OperationId) -> crate::CommandRun {
+    crate::CommandRun::start(
+        op_id,
+        crate::ScheduledAction::RestoreTest,
+        crate::run_profile::RunKind::Standby,
+        None,
+    )
+}
+
+/// The phase and the database of every step so far.
+fn recorded_steps(run: &crate::CommandRun) -> Vec<(String, String)> {
+    let steps = run.recorder.snapshot().steps;
+    steps
+        .into_iter()
+        .map(|s| (s.phase, s.database.unwrap_or_default()))
+        .collect()
+}
+
 struct HookedStandbyExecutor<'a> {
     inner: &'a MockStandbyExecutor,
     assert_ponr_on_sql: Option<crate::JobCancelHandle>,
@@ -5428,8 +5446,9 @@ async fn standby_mssql_progress_spur1_commit_then_spur2_checkdb_cancel() {
 
     // 1) Initial FullReseed + Spur 2 CHECKDB with Some(&progress)
     let op1 = OperationId::new();
-    let cancel1 = crate::JobCancelHandle::new();
-    let prog1 = coord.make_progress_handle(op1, cancel1.clone());
+    let run1 = record_run(op1);
+    let prog1 = run1.progress();
+    let cancel1 = prog1.cancel.clone();
     let mut hooked1 = HookedStandbyExecutor::new(&mock);
     hooked1.assert_ponr_on_sql = Some(cancel1);
     let sum1 = execute_standby_task_with_executor_and_progress(
@@ -5451,6 +5470,18 @@ async fn standby_mssql_progress_spur1_commit_then_spur2_checkdb_cancel() {
     assert_eq!(sum1.succeeded_dbs, vec!["ErpStandby".to_string()]);
     assert!(sum1.results[0].checkdb_ran);
     assert_eq!(sum1.results[0].checkdb_passed, Some(true));
+    let steps = recorded_steps(&run1);
+    let check_steps: Vec<&str> = steps
+        .iter()
+        .filter(|(_, db)| db == "ErpStandby_DB2WORM_Check")
+        .map(|(phase, _)| phase.as_str())
+        .collect();
+    // Restoring the copy and dropping it are not part of CHECKDB.
+    assert_eq!(
+        check_steps,
+        ["preflight", "restoring_db", "cleanup"],
+        "{steps:?}"
+    );
 
     // 2) Publish incremental LOG with embedded logical_files so Spur 1 commits WITHOUT calling
     //    read_mssql_filelist, releases Point of No Return, and Spur 2 CHECKDB cancels during
@@ -7528,7 +7559,8 @@ async fn postgres_standby_and_promote_edge_branches() {
     assert!(r_iso_fail.error.is_some());
 
     *exec.pg_restore.lock().unwrap() = Ok("isolated check ok".to_string());
-    let r_iso_ok = execute_single_postgres_standby_db(
+    let check_run = record_run(OperationId::new());
+    let r_iso_ok = execute_single_postgres_standby_db_with_progress(
         &pg_task,
         std::slice::from_ref(&pg_manifest),
         &manifest_dirs,
@@ -7541,14 +7573,24 @@ async fn postgres_standby_and_promote_edge_branches() {
         &work_dir,
         &backend,
         None,
+        None,
         &catalog,
         None,
         &exec,
         true,
+        ScheduleClock::Utc,
         now,
         OperationId::new(),
+        Some(&check_run.progress()),
     )
     .await;
+    // PostgreSQL has no CHECKDB, so the history must not show one.
+    let phases: Vec<String> = recorded_steps(&check_run)
+        .into_iter()
+        .map(|s| s.0)
+        .collect();
+    assert!(phases.iter().any(|p| p == PHASE_PG_CHECK), "{phases:?}");
+    assert!(phases.iter().all(|p| p != "checkdb"), "{phases:?}");
     assert!(r_iso_ok.checkdb_ran);
     assert_eq!(r_iso_ok.checkdb_passed, Some(true));
     assert!(r_iso_ok.error.is_none());
@@ -8789,6 +8831,14 @@ async fn mirror_again_never_overwrites_the_promoted_database() {
 
 impl StandbyBench {
     async fn go_back_to(&self, minute: Option<i64>) -> DisasterRestoreOutcome {
+        self.go_back_with(minute, None).await
+    }
+
+    async fn go_back_with(
+        &self,
+        minute: Option<i64>,
+        progress: Option<&crate::JobProgressHandle>,
+    ) -> DisasterRestoreOutcome {
         restore_point_and_take_over(
             &self.task,
             &self.conn,
@@ -8804,7 +8854,7 @@ impl StandbyBench {
                 stop_at_utc: minute.map(|m| self.t0 + chrono::Duration::minutes(m)),
             },
             OperationId::new(),
-            None,
+            progress,
         )
         .await
     }
@@ -8862,8 +8912,10 @@ async fn going_back_takes_over_only_after_a_clean_check() {
     assert_eq!(state.applied_last_lsn, None);
     *bench.executor.inject_checkdb_exec_err.lock().unwrap() = false;
 
-    let done = bench.go_back_to(Some(5)).await;
+    let run = record_run(OperationId::new());
+    let done = bench.go_back_with(Some(5), Some(&run.progress())).await;
     assert!(done.passed, "{:?}", done.error);
+    assert_eq!(recorded_steps(&run).last().unwrap().0, PHASE_PROMOTING);
     let state = bench.state("erp");
     assert!(state.promoted_at_utc.is_some());
     let chosen = bench.t0 + chrono::Duration::minutes(5);

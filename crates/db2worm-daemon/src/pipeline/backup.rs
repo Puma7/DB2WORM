@@ -1960,6 +1960,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
     archive_password: Option<&SecretString>,
     observed_worm_level: WormProtectionLevel,
     op_id: OperationId,
+    progress: Option<crate::JobProgressHandle>,
 ) -> Result<PgWalArchiveOutcome, PipelineError> {
     const MAX_PG_WAL_FILE_BYTES: u64 = 1024 * 1024 * 1024;
     const MIN_PG_WAL_SEGSIZE_BYTES: u64 = 1024 * 1024;
@@ -2198,6 +2199,7 @@ pub async fn archive_postgres_wal_segment_with_backend(
         subfolder_per_database: wal_ctx.subfolder_per_database,
         recovery_parity_k: wal_ctx.recovery_parity_k,
         lzlab: lzlab_archiver,
+        progress,
         ..Default::default()
     };
 
@@ -2240,6 +2242,7 @@ pub async fn archive_postgres_wal_segment(
     wal_file: &str,
     database_name: &str,
     op_id: OperationId,
+    progress: Option<crate::JobProgressHandle>,
 ) -> Result<PgWalArchiveOutcome, PipelineError> {
     let db_name = database_name.trim();
     if db_name.is_empty() {
@@ -2292,6 +2295,7 @@ pub async fn archive_postgres_wal_segment(
         archive_pw.as_ref(),
         observed_worm,
         op_id,
+        progress,
     )
     .await
 }

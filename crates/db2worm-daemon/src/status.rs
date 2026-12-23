@@ -53,6 +53,12 @@ pub struct WatcherStatusSnapshot {
     pub orphaned_archives: usize,
     #[serde(default)]
     pub degraded_sidecars: usize,
+    /// Oldest last check of the contents of all archives. Missing in reports of older versions.
+    #[serde(default)]
+    pub oldest_check_at_utc: Option<DateTime<Utc>>,
+    /// The watcher was told not to read the archives (`--s3-skip-scrub`).
+    #[serde(default)]
+    pub contents_not_checked: bool,
     #[serde(default)]
     pub total_used_bytes: u64,
     #[serde(default)]

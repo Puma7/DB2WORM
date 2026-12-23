@@ -21,6 +21,7 @@ use crate::audit::{
     evaluate_inventory_and_plan, is_backup_archive_filename, manifest_bucket_key,
     write_file_atomic,
 };
+use crate::check_ages::{CheckAges, CheckableFile};
 
 /// Read-only S3 Object Lock target parameters for independent remote auditing in `db2worm-watch`.
 #[derive(Debug, Clone)]
@@ -59,6 +60,8 @@ struct VerifiedRemoteCache {
     target_scope: String,
     #[serde(default)]
     entries: HashMap<String, CachedRemoteDigest>,
+    #[serde(default)]
+    check_ages: CheckAges,
 }
 
 fn s3_cache_target_scope(s3: &WatchS3Config) -> Result<String, StorageError> {
@@ -379,17 +382,17 @@ pub async fn run_remote_audit_planned_with_cancel(
             cache_dirty = true;
             VerifiedRemoteCache {
                 target_scope: target_scope.to_string(),
-                entries: HashMap::new(),
+                ..VerifiedRemoteCache::default()
             }
         }
     } else {
         VerifiedRemoteCache {
             target_scope: target_scope.to_string(),
-            entries: HashMap::new(),
+            ..VerifiedRemoteCache::default()
         }
     };
 
-    let mut active_checks = build_active_checks(cfg);
+    let mut active_checks = build_active_checks(cfg, !skip_sha256_scrub);
     active_checks.push("target=s3_object_lock".to_string());
     if skip_sha256_scrub {
         active_checks.push("s3_skip_sha256_scrub".to_string());
@@ -409,6 +412,7 @@ pub async fn run_remote_audit_planned_with_cancel(
     let mut manifest_referenced_archives: HashSet<String> = HashSet::new();
     let mut discovered_archives: Vec<(String, DateTime<Utc>)> = Vec::new();
     let mut by_db: BTreeMap<String, AuditedBucket> = BTreeMap::new();
+    let mut checkable_files: Vec<CheckableFile> = Vec::new();
     let mut scrub_budget = ScrubBudget::new(cfg);
 
     let scrub_ttl_secs = cfg.verify_scrub_ttl_hours.saturating_mul(3600);
@@ -633,7 +637,10 @@ pub async fn run_remote_audit_planned_with_cancel(
         } else if !scrub_allowed {
             // New or changed: without a cache entry it comes first in the next audit.
             counters.scrub_pending += 1;
-            cache_dirty |= cache.entries.remove(rel_key).is_some();
+            if let Some(old) = cache.entries.remove(rel_key) {
+                cache.check_ages.invalidated(rel_key, old.verified_at_epoch);
+                cache_dirty = true;
+            }
             None
         } else {
             let started = std::time::Instant::now();
@@ -685,6 +692,12 @@ pub async fn run_remote_audit_planned_with_cancel(
             }
         };
 
+        if archive_corrupt_reason.is_none() {
+            checkable_files.push(CheckableFile {
+                key: rel_key.clone(),
+                file_name: manifest.archive_file_name.clone(),
+            });
+        }
         if let Some(ref actual_sha) = actual_sha
             && !actual_sha.eq_ignore_ascii_case(&manifest.archive_sha256)
         {
@@ -764,6 +777,10 @@ pub async fn run_remote_audit_planned_with_cancel(
                             cache_dirty = true;
                         }
                     } else if !skip_sha256_scrub {
+                        checkable_files.push(CheckableFile {
+                            key: sidecar_cache_key.clone(),
+                            file_name: sc.file_name.clone(),
+                        });
                         let sc_mod_ms = sc_entry.modified_at_utc.map(|t| t.timestamp_millis());
                         let sc_cached_digest = cache
                             .entries
@@ -892,6 +909,27 @@ pub async fn run_remote_audit_planned_with_cancel(
     let before_retain = cache.entries.len();
     cache.entries.retain(|k, _| seen_manifest_keys.contains(k));
     if cache.entries.len() != before_retain {
+        cache_dirty = true;
+    }
+    let mut check_ages = cache.check_ages.clone();
+    if skip_sha256_scrub {
+        check_ages.suspend();
+        counters.contents_not_checked = true;
+    } else {
+        let ages = check_ages.summarize(
+            cfg,
+            op_id,
+            now_epoch,
+            &checkable_files,
+            &seen_manifest_keys,
+            |key| cache.entries.get(key).map(|e| e.verified_at_epoch),
+        );
+        counters.scrub_overdue = ages.overdue;
+        counters.oldest_check_at_utc = ages.oldest_check_at_utc;
+        problems.extend(ages.problem);
+    }
+    if check_ages != cache.check_ages {
+        cache.check_ages = check_ages;
         cache_dirty = true;
     }
     if cache_dirty {
@@ -1318,6 +1356,8 @@ mod tests {
             max_full_age_hours: 10_000,
             // Used up by the first archive; its sidecar belongs to it.
             scrub_time_limit: Some(std::time::Duration::from_nanos(1)),
+            verify_scrub_ttl_hours: 168,
+            scrub_max_age_hours: 216,
             ..WatchConfig::default()
         };
         let later = now + Duration::hours(200);
@@ -1329,6 +1369,28 @@ mod tests {
             assert!(report.healthy, "{:?}", report.problems);
             assert_eq!(report.scrub_pending, pending);
             assert_eq!(backend.sha_call_count(), sha_calls);
+        }
+
+        // Too late: reported until everything was checked. Without any check, that is stated
+        // instead of an alarm.
+        let late = later + Duration::hours(217);
+        for (skip, limit, overdue, healthy) in [
+            (false, Some(std::time::Duration::ZERO), 4, false),
+            (true, None, 0, true),
+            (false, None, 0, true),
+        ] {
+            let cfg = WatchConfig {
+                scrub_time_limit: limit,
+                ..cfg.clone()
+            };
+            let audit = run_remote_audit_planned_with_cancel(
+                &cfg, &backend, TEST_SCOPE, "", skip, late, None,
+            );
+            let report = audit.await.unwrap().report;
+            assert_eq!(report.healthy, healthy, "{:?}", report.problems);
+            assert_eq!(report.scrub_overdue, overdue);
+            assert_eq!(report.contents_not_checked, skip);
+            assert_eq!(report.oldest_check_at_utc.is_none(), skip);
         }
     }
 
@@ -2151,6 +2213,22 @@ mod tests {
                 .iter()
                 .any(|p| p.contains("recovery sidecar 'db.7z.lzf' SHA-256 mismatch"))
         );
+
+        // From now on the cache belongs to bucket B, so its files are not read again each time.
+        let r3 = run_remote_audit_planned_with_cancel(
+            &cfg,
+            &bucket_b,
+            "s3|https://s3.example.test|us-east-1|bucket-b",
+            "DB2WORM",
+            false,
+            now + Duration::minutes(2),
+            None,
+        )
+        .await
+        .unwrap()
+        .report;
+        assert_eq!(r3.problems, r2.problems);
+        assert_eq!(bucket_b.sha_call_count(), 2);
     }
 
     #[tokio::test]

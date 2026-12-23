@@ -2716,6 +2716,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           (sum.failed_dbs || []).forEach(function (f) { lines.push('✗ ' + (Array.isArray(f) ? f.join(': ') : String(f))); });
           (sum.preflight_warnings || []).forEach(function (w) { lines.push(w); });
           showBox(resId, !failed && job.state === 'completed', (IS_DE ? 'Hintergrund-Job beendet: ' : 'Background job finished: ') + job.state + ' (op=' + jobId + ')', lines);
+          const doneBox = document.getElementById(resId);
+          if (doneBox) window.db2wormAppendRunLink(doneBox, job);
           return;
         }
         const liveParts = [];

@@ -122,8 +122,8 @@ use crate::standby::{
     configured_scripts_dir, render_pg_pitr_prepare_runbook, validate_script_path_in_root,
 };
 use crate::status::{
-    build_database_chain_overview, collect_daemon_status_from_store, compute_next_runs,
-    format_bytes_human, load_watcher_status_snapshot,
+    WatcherStatusSnapshot, build_database_chain_overview, collect_daemon_status_from_store,
+    compute_next_runs, format_bytes_human, load_watcher_status_snapshot,
 };
 use crate::updater::{apply_verified_update, check_for_updates, detect_platform_install_mode};
 use crate::{CancelJobOutcome, JobCoordinator};
@@ -1596,6 +1596,8 @@ struct DashboardTemplate {
     watcher_healthy: bool,
     watcher_silent: bool,
     watcher_checked_at: String,
+    /// When the contents of the archives were last checked, or empty.
+    watcher_contents: String,
     watcher_manifests_total: usize,
     watcher_problems_count: usize,
     watcher_degraded_sidecars: usize,
@@ -1891,6 +1893,10 @@ struct HistoryTemplate {
     /// Restores, hotspare syncs and everything else that is not a backup.
     other_runs: Vec<runs::RunRowView>,
     shows_log_runs: bool,
+    /// Whether `other_runs` leaves out small hotspare runs.
+    hides_other_runs: bool,
+    /// The same view with the small runs shown or hidden.
+    toggle_runs_url: String,
     csrf_token: String,
     auth_active: bool,
 }

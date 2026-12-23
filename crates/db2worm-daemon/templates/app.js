@@ -164,16 +164,18 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       verifying: 'Archivprüfung (7z t / LZLab audit / SHA-256)',
       uploading: 'WORM-Upload',
       verifying_remote: 'WORM-Prüfsumme verifizieren (SHA-256)',
-      cleanup: 'Staging aufräumen',
+      cleanup: 'Aufräumen',
       reconstructing: 'WORM-Kette prüfen',
       downloading: 'Download vom WORM-Speicher',
       extracting: 'Archiv entpacken',
-      restoring_db: 'Datenbank wird wiederhergestellt',
+      restoring_db: 'Datenbank wird wiederhergestellt (nicht mehr abbrechbar)',
+      pg_check: 'Backup wird probeweise eingespielt und geprüft (pg_restore)',
       checkdb: 'Integritätsprüfung (DBCC CHECKDB)',
       promoting: 'Datenbank wird in Betrieb genommen',
       restore_test: 'Restore-Test / Disaster Recovery',
       standby: 'Hotspare-Sync / CHECKDB',
       benchmark: 'Kompressions-Benchmark',
+      upload_benchmark: 'Upload-Benchmark',
       completed: 'Abgeschlossen',
       failed: 'Fehlgeschlagen',
       cancelled: 'Abgebrochen'
@@ -192,16 +194,18 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       verifying: 'Verifying (7z t / LZLab audit / SHA-256)',
       uploading: 'WORM Upload',
       verifying_remote: 'Verifying Remote SHA-256',
-      cleanup: 'Cleaning Staging',
+      cleanup: 'Cleaning Up',
       reconstructing: 'Scanning WORM Chain',
       downloading: 'Downloading from WORM Storage',
       extracting: 'Unpacking the Archive',
-      restoring_db: 'Restoring the Database',
+      restoring_db: 'Restoring the Database (cannot be cancelled any more)',
+      pg_check: 'Restoring and Checking a Test Copy (pg_restore)',
       checkdb: 'Integrity Check (DBCC CHECKDB)',
       promoting: 'Bringing the Database into Service',
       restore_test: 'Restore Test / Disaster Recovery',
       standby: 'Hotspare Sync / CHECKDB',
       benchmark: 'Compression Benchmark',
+      upload_benchmark: 'Upload Benchmark',
       completed: 'Completed',
       failed: 'Failed',
       cancelled: 'Cancelled'
@@ -240,8 +244,14 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       : 'A new database appears on the database server only after the backups are downloaded, checked and unpacked.';
   }
   window.db2wormRestoreWaitHint = restoreWaitHint;
+  // The estimate changes all the time, so seconds would only pretend to be exact.
+  function formatRoughDuration(secs) {
+    if (secs < 60) return isDe ? '1 Minute' : '1 minute';
+    if (secs < 5400) return Math.ceil(secs / 60) + ' min';
+    return Math.floor(secs / 3600) + ' h ' + String(Math.floor(secs / 60) % 60).padStart(2, '0') + ' min';
+  }
   // What the database server does right now and how far it is, e.g.
-  // "Restoring the full backup: 43 % · about 25m left", else "".
+  // "Restoring the full backup: 43 % · about 25 min left", else "". Rounds like `web/runs.rs`.
   function formatDbProgress(job) {
     const p = job.db_progress;
     if (!p) return '';
@@ -264,8 +274,7 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
     if (p.parts > 1) text += ' ' + p.part + (isDe ? ' von ' : ' of ') + p.parts;
     if (typeof p.percent === 'number') text += ': ' + Math.floor(p.percent) + ' %';
     if (p.remaining_secs) {
-      const min = Math.ceil(p.remaining_secs / 60);
-      const left = min < 90 ? min + ' min' : Math.floor(min / 60) + ' h ' + (min % 60) + ' min';
+      const left = formatRoughDuration(p.remaining_secs);
       text += isDe ? ' · noch etwa ' + left : ' · about ' + left + ' left';
     }
     return text;
@@ -287,15 +296,22 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
       }
       parent.appendChild(line);
     }
-    if (withLink && job.has_run_profile) {
+    if (withLink) appendRunLink(parent, job);
+  }
+  // Links to the chart of a run, also after its end.
+  function appendRunLink(parent, job) {
+    if (job.has_run_profile) {
       const runLink = document.createElement('a');
       runLink.className = 'small run-link';
-      runLink.href = '/history/run/' + encodeURIComponent(job.operation_id);
+      runLink.href = buildSafeRelativeUrl(
+        '/history/run/' + encodeURIComponent(job.operation_id), currentLang, activeTheme(), false
+      );
       runLink.textContent = isDe ? 'Schritte und Serverlast ansehen' : 'Show steps and server load';
       parent.appendChild(runLink);
     }
   }
   window.db2wormAppendRunDetails = appendRunDetails;
+  window.db2wormAppendRunLink = appendRunLink;
   async function parseJsonResponse(resp) {
     const text = await resp.text();
     if (!resp.ok) {
@@ -509,7 +525,7 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
   const currentPath = Object.prototype.hasOwnProperty.call(SAFE_UI_PATHS, rawBodyPath)
     ? SAFE_UI_PATHS[rawBodyPath]
     : '/';
-  const SAFE_VIEW_PARAMS = ['db', 'engine', 'stop_at', 'q', 'outcome', 'sort', 'dir', 'edit', 'new', 'wizard'];
+  const SAFE_VIEW_PARAMS = ['db', 'engine', 'stop_at', 'q', 'outcome', 'sort', 'dir', 'edit', 'new', 'wizard', 'runs'];
 
   function activeTheme() {
     return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';

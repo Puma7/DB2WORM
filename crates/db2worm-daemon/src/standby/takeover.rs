@@ -184,6 +184,9 @@ pub async fn restore_point_and_take_over(
         return outcome;
     }
 
+    if let Some(p) = progress {
+        p.set_phase(PHASE_PROMOTING, Some(target_db.to_string()));
+    }
     let promotion = promote_standby_task_with_executor(
         task,
         target_conn,
