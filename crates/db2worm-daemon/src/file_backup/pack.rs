@@ -236,6 +236,7 @@ impl TarWriter {
         // Taken before reading: a change during the backup then counts as new in the next one.
         entry.size = meta.len();
         entry.mtime_ns = meta.modified().map_or(0, mtime_ns);
+        entry.mode = super::scan::mode(&meta);
         // The size may have changed a lot since the scan.
         self.check_state(entry.size)?;
         header.set_metadata(&meta);

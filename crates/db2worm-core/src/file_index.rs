@@ -35,6 +35,9 @@ pub struct IndexEntry {
     pub size: u64,
     #[serde(rename = "m")]
     pub mtime_ns: i64,
+    /// Access rights (`rwxrwxrwx`), only on Unix. A change of them alone also makes a file new.
+    #[serde(rename = "r", default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u32>,
     /// Unchanged since the FULL, so its content is only there.
     #[serde(rename = "b", default, skip_serializing_if = "std::ops::Not::not")]
     pub is_in_base: bool,

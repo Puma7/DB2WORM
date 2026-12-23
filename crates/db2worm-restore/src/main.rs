@@ -1411,6 +1411,7 @@ mod tests {
                             kind: EntryKind::File,
                             size: content.len() as u64,
                             mtime_ns: 1,
+                            mode: None,
                             is_in_base: *is_in_base,
                         })
                         .collect(),

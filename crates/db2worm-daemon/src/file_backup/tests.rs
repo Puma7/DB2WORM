@@ -422,7 +422,13 @@ async fn links_rights_and_odd_names_survive() {
     fs::create_dir_all(setup.path("src").join("d".repeat(120))).unwrap();
     fs::write(setup.path("src").join(&long), "long").unwrap();
     fs::set_permissions(setup.path("src/a.txt"), fs::Permissions::from_mode(0o4640)).unwrap();
+    fs::write(setup.path("src/run.sh"), "echo").unwrap();
+    let set_mode = |mode| {
+        fs::set_permissions(setup.path("src/run.sh"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(0o600);
     setup.back_up_ok().await;
+    set_mode(0o750); // changes neither size nor date
     setup.back_up_ok().await;
 
     let done = setup.restore(&setup.stored()[0], "out").await;
@@ -441,6 +447,8 @@ async fn links_rights_and_odd_names_survive() {
     );
     let mode = fs::metadata(at("a.txt")).unwrap().permissions().mode();
     assert_eq!(mode & 0o7777, 0o640, "never setuid");
+    let mode = fs::metadata(at("run.sh")).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o750);
 }
 
 #[test]
@@ -456,6 +464,7 @@ fn a_file_that_shrinks_while_it_is_read_leaves_the_archive_intact() {
                 kind: EntryKind::File,
                 size,
                 mtime_ns: 1,
+                mode: None,
                 is_in_base: false,
             },
         }
@@ -534,37 +543,29 @@ async fn an_excluded_source_folder_is_left_out() {
     }
 }
 
-#[cfg(unix)]
 #[test]
-fn one_entry_below_the_root_folder_is_not_an_empty_drive() {
-    let scan_root = |keep: &str| {
-        let job = FileJobConfig {
-            folders: vec!["/".into()],
-            exclude: fs::read_dir("/")
-                .unwrap()
-                .map(|e| e.unwrap().path().display().to_string())
-                .filter(|path| path != keep)
-                .collect(),
-            ..FileJobConfig::default()
-        };
-        let base = BaseState {
-            backup_id: BackupId::new(),
-            created_at_utc: Utc::now(),
-            source_id: String::new(),
-            target_id: String::new(),
-            subdir: String::new(),
-            rel_path: String::new(),
-            archive_bytes: 0,
-            entries: vec![IndexEntry {
-                path: "gone/old.txt".to_string(),
-                kind: EntryKind::File,
-                size: 1,
-                mtime_ns: 0,
-                is_in_base: false,
-            }],
-        };
-        super::scan::scan(&job, &[], Some(&base), &AtomicBool::new(false)).unwrap()
+fn exclusions_do_not_make_a_folder_an_unplugged_drive() {
+    let mut setup = Setup::new();
+    let base = BaseState {
+        backup_id: BackupId::new(),
+        created_at_utc: Utc::now(),
+        source_id: String::new(),
+        target_id: String::new(),
+        subdir: String::new(),
+        rel_path: String::new(),
+        archive_bytes: 0,
+        entries: super::scan::scan(&setup.job, &[], None, &AtomicBool::new(false))
+            .unwrap()
+            .found
+            .into_iter()
+            .map(|f| f.entry)
+            .collect(),
     };
-    assert!(scan_root("/bin").problems.is_empty());
-    assert_eq!(scan_root("").problems.len(), 1, "nothing is left");
+    setup.job.exclude = vec!["a.txt".to_string(), "2026".to_string()];
+    let scan = || super::scan::scan(&setup.job, &[], Some(&base), &AtomicBool::new(false)).unwrap();
+    assert!(scan().problems.is_empty());
+
+    fs::remove_dir_all(setup.path("src")).unwrap();
+    fs::create_dir(setup.path("src")).unwrap();
+    assert_eq!(scan().problems.len(), 1);
 }

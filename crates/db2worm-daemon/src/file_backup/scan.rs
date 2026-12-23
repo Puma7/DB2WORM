@@ -40,8 +40,9 @@ impl Scan {
             base.entries.iter().map(|e| (e.path.as_str(), e)).collect();
         for item in &mut self.found {
             item.entry.is_in_base = known.get(item.entry.path.as_str()).is_some_and(|old| {
-                (old.kind, old.size, old.mtime_ns)
-                    == (item.entry.kind, item.entry.size, item.entry.mtime_ns)
+                let new = &item.entry;
+                (old.kind, old.size, old.mtime_ns, old.mode)
+                    == (new.kind, new.size, new.mtime_ns, new.mode)
             });
         }
     }
@@ -109,17 +110,15 @@ pub(super) fn scan(
             );
             continue;
         }
-        let entries_before = result.found.len();
+        // Nothing at all, so not only because of the exclusions.
+        let is_empty = std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none());
         walk(root, in_archive.clone(), &own, &rules, &mut result, cancel)?;
-        let is_empty = result.found[entries_before..]
-            .iter()
-            .all(|f| f.entry.path == in_archive);
         let had_files = base.is_some_and(|b| {
             b.entries
                 .iter()
                 .any(|e| e.kind == EntryKind::File && is_below(&e.path, &in_archive))
         });
-        if is_empty && had_files && folder.is_dir() && !result.unreadable.contains(&in_archive) {
+        if is_empty && had_files {
             // Typical for a drive that is not connected: only its empty mount point is left.
             result.add_unreadable(
                 folder,
@@ -204,11 +203,26 @@ fn walk(
                     0
                 },
                 mtime_ns: meta.modified().map_or(0, mtime_ns),
+                mode: mode(&meta),
                 is_in_base: false,
             },
         });
     }
     Some(())
+}
+
+/// See [`IndexEntry::mode`].
+pub(super) fn mode(meta: &std::fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Some(meta.permissions().mode() & 0o777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
 }
 
 pub(super) fn reason(err: &std::io::Error) -> String {

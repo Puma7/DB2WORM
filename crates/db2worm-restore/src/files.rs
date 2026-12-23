@@ -460,6 +460,7 @@ mod tests {
             kind,
             size,
             mtime_ns: 1_000,
+            mode: None,
             is_in_base: false,
         }
     }
