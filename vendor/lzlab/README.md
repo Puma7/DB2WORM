@@ -1,4 +1,4 @@
-# LZLab 0.9.0
+# LZLab 0.9.3
 
 These programs ship inside the DB2WORM packages (MSI, Windows ZIP, Linux tarball). DB2WORM uses them
 for `.lzl` archives and for repair data (`.lzr`, `.lzf`). The LZLab rights holder permits this use;
@@ -6,12 +6,12 @@ for `.lzl` archives and for repair data (`.lzr`, `.lzf`). The LZLab rights holde
 
 | File | Origin |
 |---|---|
-| `linux-x64/lzlab` | `lzlab-static` from the LZLab 0.9.0 Linux release. Static, so it runs on every glibc version. |
-| `windows-x64/lzlab.exe` | `lzlab.exe` from the LZLab 0.9.0 Windows release |
+| `linux-x64/lzlab` | `lzlab-static` from the LZLab 0.9.3 Linux release. Static, so it runs on every glibc version. |
+| `windows-x64/lzlab.exe` | `lzlab.exe` from the LZLab 0.9.3 Windows release |
 | `LICENSE.md`, `LICENSE.de.md` | License of LZLab. DB2WORM has its own terms, see `LICENSE` and `COMMERCIAL-LICENSE.md`. |
 | `THIRD-PARTY-NOTICES.txt` | Notices for the libraries inside LZLab |
 
-Built from LZLab commit `1b2617e1807c7f60c4ebd0d830e8be5e09db187e`.
+Built from LZLab commit `06efdb92479616761aef55733737442edf214a61`.
 
 ## Update to a new LZLab version
 
