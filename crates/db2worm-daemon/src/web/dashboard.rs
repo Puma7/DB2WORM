@@ -730,8 +730,9 @@ pub(super) async fn history_handler(
 
     let st_bg = Arc::clone(&state);
     let q_bg = (!search_query.is_empty()).then(|| search_query.clone());
-    let raw_events = tokio::task::spawn_blocking(move || {
-        st_bg
+    let shows_log_runs = params.runs.as_deref() == Some("all");
+    let (raw_events, run_profiles) = tokio::task::spawn_blocking(move || {
+        let events = st_bg
             .catalog
             .lock()
             .map(|c| {
@@ -743,15 +744,24 @@ pub(super) async fn history_handler(
                     limit: MAX_HISTORY_VIEW_EVENTS,
                 })
                 .unwrap_or_default()
+                .into_iter()
+                .map(|ev| {
+                    let has_run_profile = c
+                        .has_run_profile(&ev.operation_id.to_string())
+                        .unwrap_or(false);
+                    (ev, has_run_profile)
+                })
+                .collect::<Vec<_>>()
             })
-            .unwrap_or_default()
+            .unwrap_or_default();
+        (events, runs::load_run_rows(&st_bg, shows_log_runs))
     })
     .await
     .unwrap_or_default();
 
     let events: Vec<EventRowView> = raw_events
         .into_iter()
-        .map(|ev| {
+        .map(|(ev, has_run_profile)| {
             let (outcome, outcome_badge_class) = match ev.outcome {
                 db2worm_core::AuditOutcome::Success => (
                     if locale == Locale::De {
@@ -781,6 +791,7 @@ pub(super) async fn history_handler(
             EventRowView {
                 time_utc: clock.format(ev.timestamp_utc, "%Y-%m-%d %H:%M:%S"),
                 operation_id: ev.operation_id.to_string(),
+                has_run_profile,
                 action: ev.action,
                 outcome: outcome.to_string(),
                 outcome_badge_class: outcome_badge_class.to_string(),
@@ -858,6 +869,8 @@ pub(super) async fn history_handler(
     );
 
     render_template(HistoryTemplate {
+        runs: runs::run_rows(&run_profiles, &chrome, &clock, locale),
+        shows_log_runs,
         is_de: locale == Locale::De,
         lang: chrome.lang,
         theme: chrome.theme,

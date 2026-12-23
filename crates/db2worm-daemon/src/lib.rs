@@ -16,6 +16,7 @@ pub mod pipeline;
 pub mod producers;
 pub mod recovery_sheet;
 mod run_lock;
+pub mod run_profile;
 pub mod schedule_clock;
 mod scheduled_runs;
 pub mod scheduler;
@@ -36,7 +37,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use db2worm_catalog::CatalogStore;
+use db2worm_catalog::{CatalogStore, RunProfileRow};
 use db2worm_core::{AuditEvent, OperationId};
 use serde::Serialize;
 use tokio::net::TcpListener;
@@ -138,6 +139,7 @@ pub use recovery_sheet::{
     render_recovery_sheet_html, render_recovery_sheet_markdown,
 };
 pub use run_lock::ExclusiveRunLock;
+use run_profile::{RunProfile, RunRecorder};
 pub use schedule_clock::{ScheduleClock, ScheduleTimeBasis, switch_schedules_to_local_time};
 use schedule_clock::{due_job_runs, due_schedule_runs};
 use scheduled_runs::{ScheduledRun, ScheduledRuns};
@@ -400,6 +402,10 @@ pub struct BackgroundJobStatus {
     /// Negotiated storage transport summary (e.g. `SMB3.1.1 · Aes128Gcm · 1024 KiB × 2 streams`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport_detail: Option<String>,
+    /// The page `/history/run/{operation_id}` shows the steps and the server load of this run.
+    pub has_run_profile: bool,
+    #[serde(skip)]
+    recorder: Option<Arc<RunRecorder>>,
 }
 
 impl BackgroundJobStatus {
@@ -439,6 +445,8 @@ impl BackgroundJobStatus {
             network_path: None,
             network_relayed: false,
             transport_detail: None,
+            has_run_profile: false,
+            recorder: None,
         }
     }
 
@@ -744,6 +752,9 @@ impl JobProgressHandle {
     pub fn set_phase(&self, phase: &str, detail: Option<String>) {
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            if let Some(ref recorder) = entry.recorder {
+                recorder.enter(phase);
+            }
             entry.phase = Some(phase.to_string());
             if detail.is_some() {
                 entry.phase_detail = detail;
@@ -755,11 +766,44 @@ impl JobProgressHandle {
     pub fn set_current_db(&self, db: Option<String>, completed: usize, total: usize) {
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            if let Some(ref recorder) = entry.recorder {
+                recorder.set_database(db.clone());
+            }
             entry.current_db = db;
             entry.completed_dbs_count = completed;
             entry.total_dbs_count = total;
             entry.updated_at_utc = Some(Utc::now());
         }
+    }
+
+    fn with_recorder(&self, record: impl FnOnce(&RunRecorder)) {
+        let recorder = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&self.op_id.to_string())
+            .and_then(|entry| entry.recorder.clone());
+        if let Some(recorder) = recorder {
+            record(&recorder);
+        }
+    }
+
+    /// Notes how much data the latest step with one of `phases` worked on.
+    pub(crate) fn add_step_bytes(&self, phases: &[&str], bytes: u64) {
+        self.with_recorder(|recorder| recorder.add_bytes(phases, bytes));
+    }
+
+    pub(crate) fn set_encrypted(&self, encrypted: bool) {
+        self.with_recorder(|recorder| recorder.set_encrypted(encrypted));
+    }
+
+    /// Times work that runs beside the current phase.
+    pub(crate) fn begin_side_step(&self, phase: &str) {
+        self.with_recorder(|recorder| recorder.begin_side_step(phase));
+    }
+
+    pub(crate) fn end_side_step(&self, phase: &str) {
+        self.with_recorder(|recorder| recorder.end_side_step(phase));
     }
 
     pub fn set_staging_dir(&self, dir: Option<PathBuf>) {
@@ -843,6 +887,9 @@ impl JobProgressHandle {
         let now = Utc::now();
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&self.op_id.to_string()) {
+            if let Some(ref recorder) = entry.recorder {
+                recorder.on_transfer(direction);
+            }
             let need_reset = entry
                 .transfer
                 .as_ref()
@@ -1065,9 +1112,37 @@ impl Drop for RunningCountGuard {
                 entry.active_staging_dir = None;
                 entry.finished_at_utc = Some(Utc::now());
                 entry.updated_at_utc = entry.finished_at_utc;
+                entry.has_run_profile = false;
+                entry.recorder = None;
             }
         }
     }
+}
+
+fn store_run_profile(
+    catalog: &Mutex<CatalogStore>,
+    op_id: OperationId,
+    profile: &RunProfile,
+) -> bool {
+    let stored = (|| -> Result<(), String> {
+        let summary = serde_json::to_string(profile).map_err(|e| e.to_string())?;
+        let samples = serde_json::to_string(&profile.samples).map_err(|e| e.to_string())?;
+        catalog
+            .lock()
+            .map_err(|_| "catalog mutex poisoned".to_string())?
+            .record_run_profile(&RunProfileRow {
+                operation_id: op_id.to_string(),
+                started_at_utc: profile.started_at_utc,
+                is_log: profile.action == ScheduledAction::Log,
+                summary_json: summary,
+                samples_json: samples,
+            })
+            .map_err(|e| e.to_string())
+    })();
+    if let Err(ref error) = stored {
+        warn!(operation_id = %op_id, error, "Cannot store the step times of this run; the run itself is not affected");
+    }
+    stored.is_ok()
 }
 
 /// Optional per-run storage target and one-time credential override for Wizard 3 one-time
@@ -1534,6 +1609,8 @@ impl JobCoordinator {
                     .clone()
                     .or_else(|| entry.job_id.clone())
                     .unwrap_or_else(|| format!("{:?}", entry.action));
+                entry.recorder = Some(RunRecorder::start(entry.action, entry.job_name.clone()));
+                entry.has_run_profile = true;
                 Some((label, entry.action))
             } else {
                 None
@@ -1599,7 +1676,39 @@ impl JobCoordinator {
         }
     }
 
-    fn finish_job_entry(&self, op_id: OperationId, summary: ActionRunSummary) {
+    /// `(operation_id, profile)` of all runs that have not ended yet, newest first.
+    #[must_use]
+    pub fn live_run_profiles(&self) -> Vec<(String, RunProfile)> {
+        let mut live: Vec<_> = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .filter_map(|(id, entry)| Some((id.clone(), entry.recorder.clone()?)))
+            .map(|(id, recorder)| (id, recorder.snapshot()))
+            .collect();
+        live.sort_by_key(|(_, profile)| std::cmp::Reverse(profile.started_at_utc));
+        live
+    }
+
+    /// Steps and server load of a run that has not ended yet.
+    #[must_use]
+    pub fn live_run_profile(&self, id: &str) -> Option<RunProfile> {
+        let recorder = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(id.trim())
+            .and_then(|entry| entry.recorder.clone())?;
+        Some(recorder.snapshot())
+    }
+
+    fn finish_job_entry(
+        &self,
+        op_id: OperationId,
+        summary: ActionRunSummary,
+        catalog: &Mutex<CatalogStore>,
+    ) {
         let is_cancelled = summary.alert_decision == "cancelled";
         let final_state = if is_cancelled {
             "cancelled"
@@ -1608,9 +1717,21 @@ impl JobCoordinator {
         } else {
             "failed"
         };
+        // Stored before the live copy goes away, so that the page of the run never disappears.
+        let recorder = self
+            .jobs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&op_id.to_string())
+            .and_then(|entry| entry.recorder.clone());
+        let is_profile_stored = recorder.is_some_and(|recorder| {
+            store_run_profile(catalog, op_id, &recorder.finish(final_state))
+        });
         let now = Utc::now();
         let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(entry) = g.get_mut(&op_id.to_string()) {
+            entry.recorder = None;
+            entry.has_run_profile = is_profile_stored;
             entry.state = final_state.to_string();
             entry.phase = Some(final_state.to_string());
             entry.active_pid = None;
@@ -1715,7 +1836,9 @@ impl JobCoordinator {
             let trigger_standby = !summary.succeeded_dbs.is_empty()
                 && summary.alert_decision != "cancelled"
                 && !matches!(action, ScheduledAction::RestoreTest);
-            state.coordinator.finish_job_entry(op_id, summary);
+            state
+                .coordinator
+                .finish_job_entry(op_id, summary, &state.catalog);
             run_guard.mark_completed();
             drop(_guard);
             drop(run_guard);
@@ -1846,7 +1969,9 @@ impl JobCoordinator {
             let trigger_standby = !summary.succeeded_dbs.is_empty()
                 && summary.alert_decision != "cancelled"
                 && !matches!(action, ScheduledAction::RestoreTest);
-            state.coordinator.finish_job_entry(op_id, summary);
+            state
+                .coordinator
+                .finish_job_entry(op_id, summary, &state.catalog);
             run_guard.mark_completed();
             drop(_guard);
             drop(run_guard);
@@ -2070,7 +2195,9 @@ impl JobCoordinator {
                 dead_man_pinged: false,
                 preflight_warnings: vec![outcome.summary],
             };
-            state.coordinator.finish_job_entry(op_id, summary);
+            state
+                .coordinator
+                .finish_job_entry(op_id, summary, &state.catalog);
             run_guard.mark_completed();
         });
         op_id
@@ -2185,7 +2312,9 @@ impl JobCoordinator {
                 },
                 dead_man_pinged: false,
             };
-            state.coordinator.finish_job_entry(op_id, action_summary);
+            state
+                .coordinator
+                .finish_job_entry(op_id, action_summary, &state.catalog);
             run_guard.mark_completed();
         });
         op_id
@@ -2279,7 +2408,9 @@ impl JobCoordinator {
                 progress.set_phase("benchmark", None);
             }
             let summary = task_fn(Arc::clone(&state), op_id).await;
-            state.coordinator.finish_job_entry(op_id, summary);
+            state
+                .coordinator
+                .finish_job_entry(op_id, summary, &state.catalog);
             run_guard.mark_completed();
         });
         op_id
@@ -2346,7 +2477,9 @@ impl JobCoordinator {
                 .coordinator
                 .mark_running(op_id, &dedup_key, &state.catalog);
             let summary = task_fn(Arc::clone(&state), op_id, progress).await;
-            state.coordinator.finish_job_entry(op_id, summary);
+            state
+                .coordinator
+                .finish_job_entry(op_id, summary, &state.catalog);
             run_guard.mark_completed();
         });
         op_id
@@ -3114,6 +3247,100 @@ mod watermark_tests {
         // Corrupt JSON recovers safely to None.
         std::fs::write(dir.path().join(SCHEDULER_WATERMARK_FILE), b"{corrupt").unwrap();
         assert!(load_scheduler_watermark(dir.path(), now).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_finished_run_leaves_its_steps_in_the_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            ..Default::default()
+        };
+        let state = Arc::new(AppState::new_with_token(
+            cfg,
+            CatalogStore::open_in_memory().unwrap(),
+            dir.path().join("db2worm.toml"),
+            None,
+        ));
+        let op_id = state.coordinator.spawn_progress_task(
+            Arc::clone(&state),
+            ScheduledAction::FullCopyOnly,
+            "test:profile".to_string(),
+            "Nightly".to_string(),
+            false,
+            |state, op_id, progress| async move {
+                progress.set_encrypted(true);
+                progress.set_current_db(Some("shop".to_string()), 0, 1);
+                progress.set_phase("sql_backup", None);
+                progress.add_step_bytes(&["sql_backup"], 4096);
+                progress.set_phase("uploading", None);
+                progress.begin_side_step(run_profile::PHASE_LOCAL_COPY);
+                progress.update_transfer_progress(
+                    db2worm_storage::TransferDirection::VerifyRead,
+                    1,
+                    2,
+                );
+                progress.end_side_step(run_profile::PHASE_LOCAL_COPY);
+                // Long enough for the first load sample.
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let live = state
+                    .coordinator
+                    .live_run_profile(&op_id.to_string())
+                    .unwrap();
+                assert_eq!(live.state, "running");
+                assert_eq!(state.coordinator.live_run_profiles().len(), 1);
+                assert!(live.duration_ms >= 700);
+                ActionRunSummary {
+                    operation_id: op_id,
+                    action: ScheduledAction::FullCopyOnly,
+                    succeeded_dbs: vec!["shop".to_string()],
+                    failed_dbs: Vec::new(),
+                    preflight_warnings: Vec::new(),
+                    alert_decision: "none".to_string(),
+                    dead_man_pinged: false,
+                }
+            },
+        );
+        let id = op_id.to_string();
+        for _ in 0..200 {
+            if state.coordinator.job_status(op_id).unwrap().state == "completed" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(state.coordinator.job_status(op_id).unwrap().has_run_profile);
+        assert!(state.coordinator.live_run_profile(&id).is_none());
+        assert!(state.coordinator.live_run_profiles().is_empty());
+
+        let (summary, samples) = state
+            .catalog
+            .lock()
+            .unwrap()
+            .run_profile(&id)
+            .unwrap()
+            .unwrap();
+        let profile: RunProfile = serde_json::from_str(&summary).unwrap();
+        let samples: Vec<run_profile::LoadSample> = serde_json::from_str(&samples).unwrap();
+        assert_eq!(profile.state, "completed");
+        assert!(profile.encrypted);
+        let phases: Vec<_> = profile.steps.iter().map(|s| s.phase.as_str()).collect();
+        assert_eq!(
+            phases,
+            [
+                "preflight",
+                "preflight",
+                "sql_backup",
+                "uploading",
+                "local_copy",
+                "verifying_remote"
+            ]
+        );
+        assert_eq!(profile.steps[2].bytes, Some(4096));
+        assert_eq!(profile.steps[2].database.as_deref(), Some("shop"));
+        assert!(profile.steps.iter().all(|s| s.end_ms.is_some()));
+        assert!(!samples.is_empty());
+        assert!(profile.memory_total >= profile.load.mem_max);
+        assert!(samples[0].mem > 0 && samples[0].own.mem > 0);
     }
 
     #[tokio::test]

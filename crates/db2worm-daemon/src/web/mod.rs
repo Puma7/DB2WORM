@@ -132,6 +132,7 @@ mod benchmarks;
 mod dashboard;
 mod jobs;
 mod restore;
+mod runs;
 mod settings;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
@@ -928,6 +929,8 @@ pub struct UiParams {
     pub new: Option<String>,
     pub flash_id: Option<String>,
     pub next: Option<String>,
+    /// `all` lists LOG runs in the history too.
+    pub runs: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1812,6 +1815,7 @@ const MAX_EXPORT_AUDIT_EVENTS: usize = 10_000;
 struct EventRowView {
     time_utc: String,
     operation_id: String,
+    has_run_profile: bool,
     action: String,
     outcome: String,
     outcome_badge_class: String,
@@ -1858,6 +1862,8 @@ struct HistoryTemplate {
     max_history_view_events: usize,
     empty_events: String,
     events: Vec<EventRowView>,
+    runs: Vec<runs::RunRowView>,
+    shows_log_runs: bool,
     csrf_token: String,
     auth_active: bool,
 }
@@ -2080,6 +2086,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(preview_restore_task_handler),
         )
         .route("/history", get(history_handler))
+        .route("/history/run/{id}", get(runs::run_handler))
         .route("/settings", get(settings_handler))
         .route("/settings/save", post(save_settings_handler))
         .route("/settings/updates/save", post(save_update_settings_handler))

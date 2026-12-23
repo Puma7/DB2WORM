@@ -3715,3 +3715,67 @@ fn worm_lock_weakening_covers_the_s3_mode() {
     assert_eq!(weaker(Some(Governance), Some(Compliance), true), None);
     assert_eq!(weaker(None, Some(Compliance), true), None);
 }
+
+#[tokio::test]
+async fn history_lists_runs_and_shows_the_steps_of_one() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let full_id = db2worm_core::OperationId::new();
+    let log_id = db2worm_core::OperationId::new();
+    let summary = |name: &str| {
+        serde_json::json!({
+            "action": "full_regular",
+            "job_name": name,
+            "started_at_utc": "2026-12-23T07:00:00Z",
+            "duration_ms": 90_000,
+            "state": "completed",
+            "encrypted": true,
+            "memory_total": 1000,
+            "load": {"measured_ms": 90_000, "cpu_ms": 4_500_000.0, "cpu_max": 97.0, "mem_max": 600,
+                     "disk_read_bytes": 0, "disk_write_bytes": 0, "net_in_bytes": 0, "net_out_bytes": 0},
+            "steps": [
+                {"phase": "sql_backup", "database": "shop", "start_ms": 0, "end_ms": 30_000, "bytes": 3_000_000_000u64},
+                {"phase": "compressing", "database": "shop", "start_ms": 30_000, "end_ms": 90_000}
+            ]
+        })
+        .to_string()
+    };
+    {
+        let cat = state.catalog.lock().unwrap();
+        for (id, is_log, name) in [(full_id, false, "Nightly <b>"), (log_id, true, "LogJob")] {
+            cat.record_run_profile(&db2worm_catalog::RunProfileRow {
+                operation_id: id.to_string(),
+                started_at_utc: Utc::now(),
+                is_log,
+                summary_json: summary(name),
+                samples_json: "[]".to_string(),
+            })
+            .unwrap();
+            cat.record_audit_event(&AuditEvent::success(id, "job.started", "started"))
+                .unwrap();
+        }
+    }
+    let client = reqwest::Client::new();
+    let get = async |path: String| {
+        let resp = client.get(format!("{base}{path}")).send().await.unwrap();
+        (resp.status().as_u16(), resp.text().await.unwrap())
+    };
+    let (_, history) = get("/history?lang=de".to_string()).await;
+    assert!(history.contains("Letzte Läufe"));
+    assert!(!history.contains("Nightly <b>") && history.contains("Nightly"));
+    assert!(!history.contains("LogJob"));
+    assert!(history.contains("30,0 s") && history.contains("1 min 00 s"));
+    // The events of the run lead to it too.
+    assert!(history.matches(&format!("/history/run/{full_id}")).count() >= 2);
+    let (_, with_logs) = get("/history?lang=de&runs=all".to_string()).await;
+    assert!(with_logs.contains("LogJob"));
+
+    let (status, page) = get(format!("/history/run/{full_id}?lang=de")).await;
+    assert_eq!(status, 200);
+    assert!(page.contains("Packen und verschlüsseln"));
+    assert!(page.contains("100,0 MB/s"));
+    assert!(page.contains("data-live=\"false\""));
+    let (status, page) = get("/history/run/unknown?lang=en".to_string()).await;
+    assert_eq!(status, 404);
+    assert!(page.contains("No measurements"));
+    handle.abort();
+}

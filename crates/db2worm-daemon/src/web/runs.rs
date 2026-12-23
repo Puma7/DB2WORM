@@ -1,0 +1,585 @@
+//! Steps, duration and server load of single runs: a list in the history and a page per run.
+
+use super::*;
+use crate::run_profile::{LoadSample, LoadTotals, RunProfile, RunStep};
+use crate::scheduler::ScheduledAction;
+
+/// Runs listed on the history page.
+const MAX_LISTED_RUNS: usize = 15;
+/// Shorter steps without data are not worth a row.
+const MIN_SHOWN_STEP_MS: u64 = 100;
+
+const BACKUP_PHASES: &[&str] = &["sql_backup", "sql_verify"];
+const PACK_PHASES: &[&str] = &[
+    "hashing_source",
+    "compressing",
+    "compressing_and_verifying",
+    "verifying",
+    "protecting",
+    "auditing_parity",
+];
+const UPLOAD_PHASES: &[&str] = &["uploading", "verifying_remote"];
+
+pub(super) struct RunRowView {
+    pub(super) url: String,
+    pub(super) time: String,
+    pub(super) name: String,
+    pub(super) kind: &'static str,
+    pub(super) state: String,
+    pub(super) state_class: &'static str,
+    pub(super) total: String,
+    pub(super) backup: String,
+    pub(super) pack: String,
+    pub(super) upload: String,
+    pub(super) cpu_max: String,
+    pub(super) mem_max: String,
+}
+
+struct StepRowView {
+    database: String,
+    label: String,
+    duration: String,
+    share: String,
+    bytes: String,
+    speed: String,
+    cpu: String,
+    mem: String,
+    disk: String,
+    net: String,
+}
+
+#[derive(Template)]
+#[template(path = "history_run.html")]
+struct RunTemplate {
+    is_de: bool,
+    lang: String,
+    theme: String,
+    alt_theme: String,
+    theme_toggle_label: String,
+    mode_label: String,
+    /// Zone of every time on the page, e.g. `Europe/Berlin`.
+    time_zone: String,
+    nav_overview: String,
+    nav_jobs: String,
+    nav_restore: String,
+    nav_standby: String,
+    nav_history: String,
+    nav_settings: String,
+    css_version: &'static str,
+    current_path: String,
+    page_title: String,
+    csrf_token: String,
+    auth_active: bool,
+    operation_id: String,
+    is_live: bool,
+    run: Option<RunRowView>,
+    /// What took longest and whether the server was at its limit then.
+    findings: Vec<String>,
+    has_several_databases: bool,
+    steps: Vec<StepRowView>,
+    /// Data of the chart as JSON.
+    chart: String,
+}
+
+fn duration_label(ms: u64, locale: Locale) -> String {
+    let secs = ms / 1000;
+    if ms < 60_000 {
+        decimal(ms as f64 / 1000.0, locale) + " s"
+    } else if secs < 3600 {
+        format!("{} min {:02} s", secs / 60, secs % 60)
+    } else {
+        format!("{} h {:02} min", secs / 3600, secs / 60 % 60)
+    }
+}
+
+fn decimal(value: f64, locale: Locale) -> String {
+    let text = format!("{value:.1}");
+    match locale {
+        Locale::De => text.replace('.', ","),
+        Locale::En => text,
+    }
+}
+
+fn size_label(bytes: u64, locale: Locale) -> String {
+    let text = crate::status::format_bytes_human(bytes);
+    match locale {
+        Locale::De => text.replace('.', ","),
+        Locale::En => text,
+    }
+}
+
+/// Amount per second, in MB like the upload speeds elsewhere.
+fn speed_label(bytes: u64, ms: u64, locale: Locale) -> String {
+    if ms == 0 {
+        return "–".to_string();
+    }
+    decimal(bytes as f64 / 1000.0 / ms as f64, locale) + " MB/s"
+}
+
+fn phase_label(phase: &str, encrypted: bool, locale: Locale) -> String {
+    let (de, en) = match (phase, encrypted) {
+        ("preflight", _) => ("Vorbereitung", "Preparation"),
+        ("discovering", _) => ("Datenbanken suchen", "Find databases"),
+        ("sql_backup", _) => ("Datenbank sichern", "Back up the database"),
+        ("sql_verify", _) => ("Prüfung durch SQL Server", "Check by SQL Server"),
+        ("hashing_source", _) => ("Prüfsumme der Sicherung", "Checksum of the backup"),
+        ("compressing", true) => ("Packen und verschlüsseln", "Compress and encrypt"),
+        ("compressing", false) => ("Packen", "Compress"),
+        ("compressing_and_verifying", true) => (
+            "Packen, verschlüsseln und prüfen",
+            "Compress, encrypt and check",
+        ),
+        ("compressing_and_verifying", false) => ("Packen und prüfen", "Compress and check"),
+        ("verifying", _) => ("Archiv prüfen", "Check the archive"),
+        ("protecting", _) => ("Reparaturdaten erzeugen", "Create repair data"),
+        ("auditing_parity", _) => ("Reparaturdaten prüfen", "Check repair data"),
+        ("uploading", _) => ("Hochladen", "Upload"),
+        ("verifying_remote", _) => ("Zur Kontrolle zurücklesen", "Read back to check"),
+        ("local_copy", _) => ("Zweite Kopie schreiben", "Write the second copy"),
+        ("cleanup", _) => ("Aufräumen", "Clean up"),
+        ("finishing", _) => ("Abschluss", "Finish"),
+        ("reconstructing", _) => ("Sicherungen auf dem Speicher suchen", "Scan the storage"),
+        ("downloading", _) => ("Herunterladen", "Download"),
+        ("extracting", _) => ("Entpacken", "Extract"),
+        ("repairing", _) => ("Reparieren", "Repair"),
+        ("restoring_db", _) => ("Datenbank wiederherstellen", "Restore the database"),
+        ("checkdb", _) => ("Datenbank prüfen (CHECKDB)", "Check the database (CHECKDB)"),
+        ("restore_test", _) => ("Restore-Test", "Restore test"),
+        ("benchmark", _) => ("Kompressionstest", "Compression test"),
+        (other, _) => return other.to_string(),
+    };
+    match locale {
+        Locale::De => de,
+        Locale::En => en,
+    }
+    .to_string()
+}
+
+fn state_label(state: &str, locale: Locale) -> (String, &'static str) {
+    let (de, en, class) = match state {
+        "completed" => ("Fertig", "Done", "badge-ok"),
+        "running" => ("Läuft", "Running", "badge-info"),
+        "cancelled" => ("Abgebrochen", "Cancelled", "badge-warn"),
+        _ => ("Fehlgeschlagen", "Failed", "badge-err"),
+    };
+    let label = match locale {
+        Locale::De => de,
+        Locale::En => en,
+    };
+    (label.to_string(), class)
+}
+
+const fn kind_label(action: ScheduledAction) -> &'static str {
+    match action {
+        ScheduledAction::FullCopyOnly | ScheduledAction::FullRegular => "FULL",
+        ScheduledAction::Diff => "DIFF",
+        ScheduledAction::Log => "LOG",
+        ScheduledAction::RestoreTest => "",
+    }
+}
+
+fn percent_of(part: u64, whole: u64) -> Option<f64> {
+    (whole > 0).then(|| part as f64 * 100.0 / whole as f64)
+}
+
+fn run_row(
+    operation_id: &str,
+    profile: &RunProfile,
+    chrome: &UiChrome,
+    clock: &DisplayClock,
+    locale: Locale,
+) -> RunRowView {
+    let time_in = |phases: &[&str]| {
+        let ms: u64 = profile
+            .steps
+            .iter()
+            .filter(|step| phases.contains(&step.phase.as_str()))
+            .map(|step| step.duration_ms(profile.duration_ms))
+            .sum();
+        if ms == 0 {
+            "–".to_string()
+        } else {
+            duration_label(ms, locale)
+        }
+    };
+    let is_measured = profile.load.measured_ms > 0;
+    let (state, state_class) = state_label(&profile.state, locale);
+    RunRowView {
+        url: format!(
+            "/history/run/{}?lang={}&theme={}",
+            percent_encode_query_value(operation_id),
+            chrome.lang,
+            chrome.theme
+        ),
+        time: clock.format(profile.started_at_utc, "%Y-%m-%d %H:%M"),
+        name: profile.job_name.clone().unwrap_or_default(),
+        kind: kind_label(profile.action),
+        state,
+        state_class,
+        total: duration_label(profile.duration_ms, locale),
+        backup: time_in(BACKUP_PHASES),
+        pack: time_in(PACK_PHASES),
+        upload: time_in(UPLOAD_PHASES),
+        cpu_max: if is_measured {
+            format!("{:.0} %", profile.load.cpu_max)
+        } else {
+            "–".to_string()
+        },
+        mem_max: percent_of(profile.load.mem_max, profile.memory_total)
+            .filter(|_| is_measured)
+            .map_or_else(|| "–".to_string(), |percent| format!("{percent:.0} %")),
+    }
+}
+
+/// All steps of one kind for one database.
+struct StepSum<'a> {
+    database: Option<&'a str>,
+    phase: &'a str,
+    duration_ms: u64,
+    bytes: Option<u64>,
+    load: LoadTotals,
+}
+
+/// Adds up repeated steps, in the order in which they first ran.
+fn sum_steps(steps: &[RunStep], now_ms: u64) -> Vec<StepSum<'_>> {
+    let mut sums: Vec<StepSum<'_>> = Vec::new();
+    for step in steps {
+        let database = step.database.as_deref();
+        let index = sums
+            .iter()
+            .position(|sum| sum.phase == step.phase && sum.database == database)
+            .unwrap_or_else(|| {
+                sums.push(StepSum {
+                    database,
+                    phase: &step.phase,
+                    duration_ms: 0,
+                    bytes: None,
+                    load: LoadTotals::default(),
+                });
+                sums.len() - 1
+            });
+        let sum = &mut sums[index];
+        sum.duration_ms += step.duration_ms(now_ms);
+        if let Some(bytes) = step.bytes {
+            sum.bytes = Some(sum.bytes.unwrap_or(0) + bytes);
+        }
+        sum.load.merge(&step.load);
+    }
+    sums.retain(|sum| sum.duration_ms >= MIN_SHOWN_STEP_MS || sum.bytes.is_some());
+    sums
+}
+
+fn step_row(sum: &StepSum<'_>, profile: &RunProfile, locale: Locale) -> StepRowView {
+    let load = &sum.load;
+    let measured = |text: String| {
+        if load.measured_ms > 0 {
+            text
+        } else {
+            "–".to_string()
+        }
+    };
+    let rate = |bytes: u64| speed_label(bytes, load.measured_ms, locale);
+    StepRowView {
+        database: sum.database.unwrap_or_default().to_string(),
+        label: phase_label(sum.phase, profile.encrypted, locale),
+        duration: duration_label(sum.duration_ms, locale),
+        share: percent_of(sum.duration_ms, profile.duration_ms)
+            .map_or_else(String::new, |share| format!("{share:.0} %")),
+        bytes: sum
+            .bytes
+            .map_or_else(|| "–".to_string(), |bytes| size_label(bytes, locale)),
+        speed: sum.bytes.map_or_else(
+            || "–".to_string(),
+            |bytes| speed_label(bytes, sum.duration_ms, locale),
+        ),
+        cpu: load.cpu_average().map_or_else(
+            || "–".to_string(),
+            |average| format!("{average:.0} % / {:.0} %", load.cpu_max),
+        ),
+        mem: measured(size_label(load.mem_max, locale)),
+        disk: measured(format!(
+            "{} / {}",
+            rate(load.disk_read_bytes),
+            rate(load.disk_write_bytes)
+        )),
+        net: measured(format!(
+            "{} / {}",
+            rate(load.net_in_bytes),
+            rate(load.net_out_bytes)
+        )),
+    }
+}
+
+fn findings(profile: &RunProfile, sums: &[StepSum<'_>], locale: Locale) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut by_phase: Vec<(&str, u64, LoadTotals)> = Vec::new();
+    // The second copy runs beside the upload and does not make the run longer by its own time.
+    for sum in sums.iter().filter(|sum| sum.phase != "local_copy") {
+        match by_phase.iter_mut().find(|(phase, ..)| *phase == sum.phase) {
+            Some((_, ms, load)) => {
+                *ms += sum.duration_ms;
+                load.merge(&sum.load);
+            }
+            None => by_phase.push((sum.phase, sum.duration_ms, sum.load)),
+        }
+    }
+    if let Some((phase, ms, load)) = by_phase.iter().max_by_key(|(_, ms, _)| *ms)
+        && let Some(share) = percent_of(*ms, profile.duration_ms)
+    {
+        let step = phase_label(phase, profile.encrypted, locale);
+        let time = duration_label(*ms, locale);
+        found.push(say!(
+            locale,
+            "Am längsten dauerte „{step}“: {time}, das sind {share:.0} % der Zeit.",
+            "“{step}” took longest: {time}, that is {share:.0} % of the time.",
+        ));
+        if load.cpu_average().is_some_and(|cpu| cpu >= 85.0) {
+            found.push(say!(
+                locale,
+                "Der Prozessor war dabei fast voll ausgelastet und bremst diesen Schritt vermutlich.",
+                "The processor was almost fully busy during it and probably limits this step.",
+            ));
+        }
+    }
+    if percent_of(profile.load.mem_max, profile.memory_total).is_some_and(|mem| mem >= 95.0) {
+        found.push(say!(
+            locale,
+            "Der Arbeitsspeicher war zeitweise fast voll. SQL Server belegt ohne eingestellte Obergrenze oft fast alles; das ist normal, lässt anderen Programmen aber wenig Platz.",
+            "Memory was almost full at times. Without a limit, SQL Server often takes nearly all of it. That is normal, but leaves little room for other programs.",
+        ));
+    }
+    found
+}
+
+fn chart_json(profile: &RunProfile, locale: Locale) -> String {
+    let steps: Vec<_> = profile
+        .steps
+        .iter()
+        .filter(|step| {
+            step.bytes.is_some() || step.duration_ms(profile.duration_ms) >= MIN_SHOWN_STEP_MS
+        })
+        .map(|step| {
+            serde_json::json!({
+                "label": phase_label(&step.phase, profile.encrypted, locale),
+                "database": step.database,
+                "start": step.start_ms,
+                "end": step.end_ms.unwrap_or(profile.duration_ms),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "started": profile.started_at_utc,
+        "duration": profile.duration_ms,
+        "memoryTotal": profile.memory_total,
+        "steps": steps,
+        "samples": profile.samples,
+    })
+    .to_string()
+}
+
+/// Active runs and the latest finished ones for the history page.
+pub(super) fn load_run_rows(state: &AppState, include_logs: bool) -> Vec<(String, RunProfile)> {
+    let mut runs = state.coordinator.live_run_profiles();
+    runs.retain(|(_, run)| include_logs || run.action != ScheduledAction::Log);
+    let finished = state
+        .catalog
+        .lock()
+        .ok()
+        .and_then(|cat| cat.list_run_profiles(include_logs, MAX_LISTED_RUNS).ok())
+        .unwrap_or_default();
+    for (id, summary) in finished {
+        // A run that is just being stored is in both lists.
+        if runs.iter().all(|(live_id, _)| *live_id != id)
+            && let Ok(profile) = serde_json::from_str(&summary)
+        {
+            runs.push((id, profile));
+        }
+    }
+    runs
+}
+
+pub(super) fn run_rows(
+    runs: &[(String, RunProfile)],
+    chrome: &UiChrome,
+    clock: &DisplayClock,
+    locale: Locale,
+) -> Vec<RunRowView> {
+    runs.iter()
+        .map(|(id, profile)| run_row(id, profile, chrome, clock, locale))
+        .collect()
+}
+
+fn load_stored_run(catalog: &Mutex<CatalogStore>, id: &str) -> Option<RunProfile> {
+    let (summary, samples) = catalog.lock().ok()?.run_profile(id).ok()??;
+    let mut profile: RunProfile = serde_json::from_str(&summary).ok()?;
+    profile.samples = serde_json::from_str::<Vec<LoadSample>>(&samples).unwrap_or_default();
+    Some(profile)
+}
+
+pub(super) async fn run_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(id): AxumPath<String>,
+    Query(params): Query<UiParams>,
+) -> Response {
+    let cfg = state.config_arc();
+    let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    let chrome = UiChrome::build(&cfg, locale, theme);
+    let clock = cfg.display_clock(locale);
+
+    let st_bg = Arc::clone(&state);
+    let id_bg = id.clone();
+    let (profile, is_live) =
+        tokio::task::spawn_blocking(move || match st_bg.coordinator.live_run_profile(&id_bg) {
+            Some(profile) => (Some(profile), true),
+            None => (load_stored_run(&st_bg.catalog, &id_bg), false),
+        })
+        .await
+        .unwrap_or((None, false));
+
+    let status = if profile.is_some() {
+        StatusCode::OK
+    } else {
+        StatusCode::NOT_FOUND
+    };
+    let sums = profile
+        .as_ref()
+        .map(|p| sum_steps(&p.steps, p.duration_ms))
+        .unwrap_or_default();
+    let databases: HashSet<_> = sums.iter().filter_map(|sum| sum.database).collect();
+    let page = render_template(RunTemplate {
+        is_de: locale == Locale::De,
+        run: profile
+            .as_ref()
+            .map(|p| run_row(&id, p, &chrome, &clock, locale)),
+        findings: profile
+            .as_ref()
+            .filter(|_| !is_live)
+            .map(|p| findings(p, &sums, locale))
+            .unwrap_or_default(),
+        has_several_databases: databases.len() > 1,
+        steps: profile
+            .as_ref()
+            .map(|p| sums.iter().map(|sum| step_row(sum, p, locale)).collect())
+            .unwrap_or_default(),
+        chart: profile
+            .as_ref()
+            .map(|p| chart_json(p, locale))
+            .unwrap_or_default(),
+        is_live,
+        current_path: format!("/history/run/{}", percent_encode_query_value(&id)),
+        operation_id: id,
+        page_title: say!(locale, "Ablauf und Serverlast", "Steps and Server Load"),
+        lang: chrome.lang,
+        theme: chrome.theme,
+        alt_theme: chrome.alt_theme,
+        theme_toggle_label: chrome.theme_toggle_label,
+        mode_label: chrome.mode_label,
+        time_zone: chrome.time_zone,
+        nav_overview: chrome.nav_overview,
+        nav_jobs: chrome.nav_jobs,
+        nav_restore: chrome.nav_restore,
+        nav_standby: chrome.nav_standby,
+        nav_history: chrome.nav_history,
+        nav_settings: chrome.nav_settings,
+        css_version: chrome.css_version,
+        csrf_token: state.csrf_token.clone(),
+        auth_active: state.admin_token.is_some(),
+    });
+    (status, page).into_response()
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn step(phase: &str, database: &str, start_ms: u64, end_ms: u64) -> RunStep {
+        RunStep {
+            phase: phase.to_string(),
+            database: Some(database.to_string()),
+            start_ms,
+            end_ms: Some(end_ms),
+            bytes: None,
+            load: LoadTotals::default(),
+        }
+    }
+
+    fn profile(steps: Vec<RunStep>) -> RunProfile {
+        RunProfile {
+            action: ScheduledAction::FullRegular,
+            job_name: Some("Nightly".to_string()),
+            started_at_utc: Utc::now(),
+            duration_ms: 100_000,
+            state: "completed".to_string(),
+            encrypted: true,
+            memory_total: 100,
+            load: LoadTotals::default(),
+            steps,
+            samples: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn durations_and_speeds_are_readable() {
+        assert_eq!(duration_label(3_240, Locale::De), "3,2 s");
+        assert_eq!(duration_label(59_999, Locale::En), "60.0 s");
+        assert_eq!(duration_label(60_000, Locale::En), "1 min 00 s");
+        assert_eq!(duration_label(3_900_000, Locale::De), "1 h 05 min");
+        assert_eq!(speed_label(250_000_000, 2_000, Locale::De), "125,0 MB/s");
+        assert_eq!(speed_label(1, 0, Locale::De), "–");
+    }
+
+    #[test]
+    fn repeated_steps_are_added_up_per_database() {
+        let mut upload = step("uploading", "a", 1_000, 2_000);
+        upload.bytes = Some(10);
+        let mut second_file = step("uploading", "a", 3_000, 3_500);
+        second_file.bytes = Some(5);
+        let mut quick = step("compressing", "a", 0, 1);
+        quick.bytes = Some(7);
+        let steps = [
+            step("preflight", "a", 0, 50),
+            quick,
+            upload,
+            step("verifying_remote", "a", 2_000, 3_000),
+            second_file,
+            step("uploading", "b", 4_000, 5_000),
+        ];
+        let sums: Vec<_> = sum_steps(&steps, 5_000)
+            .into_iter()
+            .map(|s| (s.phase, s.database, s.duration_ms, s.bytes))
+            .collect();
+        assert_eq!(
+            sums,
+            [
+                ("compressing", Some("a"), 1, Some(7)),
+                ("uploading", Some("a"), 1_500, Some(15)),
+                ("verifying_remote", Some("a"), 1_000, None),
+                ("uploading", Some("b"), 1_000, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn findings_name_the_longest_step_and_a_busy_server() {
+        let mut pack = step("compressing", "a", 0, 60_000);
+        pack.load = LoadTotals {
+            measured_ms: 60_000,
+            cpu_ms: 90.0 * 60_000.0,
+            cpu_max: 100.0,
+            ..LoadTotals::default()
+        };
+        let mut run = profile(vec![pack, step("local_copy", "a", 0, 90_000)]);
+        run.load.mem_max = 95;
+        let sums = sum_steps(&run.steps, run.duration_ms);
+        let found = findings(&run, &sums, Locale::De);
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found[0].contains("„Packen und verschlüsseln“: 1 min 00 s, das sind 60 %"));
+        assert!(found[1].contains("Prozessor"));
+        assert!(found[2].contains("Arbeitsspeicher"));
+
+        let run = profile(vec![step("uploading", "a", 0, 60_000)]);
+        let sums = sum_steps(&run.steps, run.duration_ms);
+        assert_eq!(findings(&run, &sums, Locale::En).len(), 1);
+    }
+}

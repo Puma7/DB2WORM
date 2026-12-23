@@ -1,0 +1,84 @@
+{% extends "base.html" %}
+{% block content %}
+<p class="run-back"><a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}">← {% if is_de %}Zum Verlauf{% else %}Back to history{% endif %}</a></p>
+<div id="run-body" data-live="{{ is_live }}">
+{% if let Some(run) = run %}
+<div class="card">
+  <div class="card-header">
+    <div>
+      <h2>{{ run.name }}{% if run.kind != "" %} · {{ run.kind }}{% endif %}</h2>
+      <div class="card-subtitle">{{ run.time }} · <span class="mono">{{ operation_id }}</span></div>
+    </div>
+    <span class="badge {{ run.state_class }}">{{ run.state }}</span>
+  </div>
+  <div class="run-facts">
+    <div><span>{% if is_de %}Gesamt{% else %}Total{% endif %}</span><strong>{{ run.total }}</strong></div>
+    <div><span>{% if is_de %}Datenbank sichern{% else %}Database backup{% endif %}</span><strong>{{ run.backup }}</strong></div>
+    <div><span>{% if is_de %}Packen, verschlüsseln, prüfen{% else %}Compress, encrypt, check{% endif %}</span><strong>{{ run.pack }}</strong></div>
+    <div><span>{% if is_de %}Hochladen{% else %}Upload{% endif %}</span><strong>{{ run.upload }}</strong></div>
+    <div><span>{% if is_de %}CPU, höchster Wert{% else %}CPU, highest{% endif %}</span><strong>{{ run.cpu_max }}</strong></div>
+    <div><span>{% if is_de %}RAM, höchster Wert{% else %}RAM, highest{% endif %}</span><strong>{{ run.mem_max }}</strong></div>
+  </div>
+  {% for finding in findings %}
+  <p class="run-finding">{{ finding }}</p>
+  {% endfor %}
+</div>
+
+<div class="card">
+  <h2>{% if is_de %}Verlauf der Serverlast{% else %}Server load over time{% endif %}</h2>
+  <div class="card-subtitle">
+    {% if is_de %}Gemessen wird der Server, auf dem DB2WORM läuft, mit allen anderen Programmen darauf. Läuft die Datenbank auf einem anderen Server, fehlt deren Last hier.{% else %}This measures the server that DB2WORM runs on, including all other programs. If the database runs on another server, its load is missing here.{% endif %}
+  </div>
+  <div id="run-chart" class="run-chart" data-run="{{ chart }}"></div>
+</div>
+
+<div class="card">
+  <h2 class="run-steps-title">{% if is_de %}Schritte im Einzelnen{% else %}Steps in detail{% endif %}</h2>
+  <div class="table-wrap run-table">
+    <table>
+      <thead>
+        <tr>
+          {% if has_several_databases %}<th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th>{% endif %}
+          <th>{% if is_de %}Schritt{% else %}Step{% endif %}</th>
+          <th>{% if is_de %}Dauer{% else %}Duration{% endif %}</th>
+          <th>{% if is_de %}Anteil{% else %}Share{% endif %}</th>
+          <th>{% if is_de %}Daten{% else %}Data{% endif %}</th>
+          <th>{% if is_de %}Tempo{% else %}Speed{% endif %}</th>
+          <th>{% if is_de %}CPU Ø / max.{% else %}CPU avg / max{% endif %}</th>
+          <th>{% if is_de %}RAM max.{% else %}RAM max{% endif %}</th>
+          <th>{% if is_de %}Platte lesen / schreiben{% else %}Disk read / write{% endif %}</th>
+          <th>{% if is_de %}Netz ein / aus{% else %}Network in / out{% endif %}</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for step in steps %}
+        <tr>
+          {% if has_several_databases %}<td>{{ step.database }}</td>{% endif %}
+          <td class="cell-nowrap">{{ step.label }}</td>
+          <td class="cell-nowrap"><strong>{{ step.duration }}</strong></td>
+          <td class="cell-nowrap">{{ step.share }}</td>
+          <td class="cell-nowrap">{{ step.bytes }}</td>
+          <td class="cell-nowrap">{{ step.speed }}</td>
+          <td class="cell-nowrap">{{ step.cpu }}</td>
+          <td class="cell-nowrap">{{ step.mem }}</td>
+          <td class="cell-nowrap">{{ step.disk }}</td>
+          <td class="cell-nowrap">{{ step.net }}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  <p class="small muted">{% if is_de %}Gemessen wird jede Sekunde. „–“ heißt: Der Schritt war dafür zu kurz oder der Wert ist nicht bekannt.{% else %}Values are taken every second. “–” means that the step was too short for that or the value is not known.{% endif %}</p>
+</div>
+{% else %}
+<div class="card">
+  <h2>{% if is_de %}Keine Messwerte{% else %}No measurements{% endif %}</h2>
+  <p>{% if is_de %}Zu diesem Lauf sind keine Zeiten gespeichert. Aufgezeichnet werden Läufe des Dienstes seit dieser Funktion, 90 Tage lang.{% else %}No times are stored for this run. Runs of the service are recorded since this feature exists and kept for 90 days.{% endif %}</p>
+  <p class="small muted">Operation ID: <span class="mono">{{ operation_id }}</span></p>
+</div>
+{% endif %}
+</div>
+<script>
+{% include "run-chart.js" %}
+</script>
+{% endblock %}

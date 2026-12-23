@@ -18,9 +18,19 @@ use tracing::{info, warn};
 
 use crate::error::CatalogError;
 
-const CURRENT_SCHEMA_VERSION: i64 = 6;
+const CURRENT_SCHEMA_VERSION: i64 = 7;
 /// Maximum allowed `.manifest.json` size (4 MiB) to prevent OOM on corrupt/rogue files (#105).
 pub const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// Steps and server load of one finished run, as JSON of the daemon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunProfileRow {
+    pub operation_id: String,
+    pub started_at_utc: DateTime<Utc>,
+    pub is_log: bool,
+    pub summary_json: String,
+    pub samples_json: String,
+}
 
 /// Lifecycle state of a cataloged backup archive (#30).
 pub const LIFECYCLE_ACTIVE: &str = "active";
@@ -478,6 +488,24 @@ impl CatalogStore {
                     .execute_batch("ALTER TABLE restore_tests ADD COLUMN source_id TEXT;")?;
                 self.conn.execute(
                     "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
+                    params![6i64, Utc::now().to_rfc3339()],
+                )?;
+            }
+            if current < 7 {
+                // Schema v7: duration of the steps and server load of each run.
+                self.conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS run_profiles (
+                         operation_id TEXT PRIMARY KEY,
+                         started_at_utc TEXT NOT NULL,
+                         is_log INTEGER NOT NULL,
+                         summary_json TEXT NOT NULL,
+                         samples_json TEXT NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_run_profiles_time
+                         ON run_profiles (started_at_utc DESC, is_log);",
+                )?;
+                self.conn.execute(
+                    "INSERT INTO schema_migrations (version, applied_at_utc) VALUES (?1, ?2)",
                     params![CURRENT_SCHEMA_VERSION, Utc::now().to_rfc3339()],
                 )?;
             }
@@ -754,7 +782,7 @@ impl CatalogStore {
         Ok(out)
     }
 
-    /// Prunes old `audit_events`, already-`'deleted'` backup rows, and `restore_tests` (>365d),
+    /// Prunes old `audit_events` and `run_profiles`, already-`'deleted'` backup rows, and `restore_tests` (>365d),
     /// then reclaims freed SQLite pages via `incremental_vacuum` and truncates `-wal` (#104).
     pub fn prune_old_records(
         &self,
@@ -782,7 +810,11 @@ impl CatalogStore {
             "DELETE FROM restore_tests WHERE tested_at_utc < ?1",
             params![restore_tests_cutoff],
         )?;
-        if audit_pruned > 0 || deleted_pruned > 0 || restore_pruned > 0 {
+        let profiles_pruned = self.conn.execute(
+            "DELETE FROM run_profiles WHERE started_at_utc < ?1",
+            params![audit_cutoff],
+        )?;
+        if audit_pruned + deleted_pruned + restore_pruned + profiles_pruned > 0 {
             let _ = self.reclaim_free_pages();
         }
         Ok((audit_pruned, deleted_pruned))
@@ -1601,6 +1633,61 @@ impl CatalogStore {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    /// Stores the steps and the load of a finished run.
+    pub fn record_run_profile(&self, row: &RunProfileRow) -> Result<(), CatalogError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO run_profiles
+                 (operation_id, started_at_utc, is_log, summary_json, samples_json)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                row.operation_id,
+                row.started_at_utc.to_rfc3339(),
+                row.is_log,
+                row.summary_json,
+                row.samples_json,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// `(operation_id, summary_json)` of the latest runs, newest first.
+    pub fn list_run_profiles(
+        &self,
+        include_logs: bool,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT operation_id, summary_json FROM run_profiles
+             WHERE ?1 OR is_log = 0
+             ORDER BY started_at_utc DESC LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![include_logs, limit as i64], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// `(summary_json, samples_json)` of one run.
+    pub fn run_profile(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<(String, String)>, CatalogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT summary_json, samples_json FROM run_profiles WHERE operation_id = ?1",
+        )?;
+        let mut rows =
+            stmt.query_map(params![operation_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.next().transpose()?)
+    }
+
+    /// Whether [`Self::run_profile`] has something to show for a run.
+    pub fn has_run_profile(&self, operation_id: &str) -> Result<bool, CatalogError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT 1 FROM run_profiles WHERE operation_id = ?1")?;
+        Ok(stmt.exists(params![operation_id])?)
     }
 
     pub fn record_audit_event(&self, ev: &AuditEvent) -> Result<(), CatalogError> {

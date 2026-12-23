@@ -1,4 +1,5 @@
 use super::*;
+use crate::run_profile::PHASE_LOCAL_COPY;
 
 /// Optional RAII guard that removes a staging directory on error ONLY while armed and no
 /// irreplaceable regular `LOG` commit hook has fired. Sharing `committed` via `Arc<AtomicBool>`
@@ -418,6 +419,7 @@ pub async fn execute_backup_pipeline_with_options(
         if requested_irreplaceable_log {
             p.set_irreplaceable_log_active(true);
         }
+        p.set_encrypted(cfg.encrypt_archives);
         p.set_phase(
             "sql_backup",
             Some(format!("{database_name} ({})", backup_kind.as_str())),
@@ -516,6 +518,10 @@ pub async fn execute_backup_pipeline_with_options(
             return Err(err);
         }
     };
+
+    if let Some(ref p) = opts.progress {
+        p.add_step_bytes(&["sql_backup"], produced.original_size_bytes);
+    }
 
     let now = Utc::now();
     update_staging_marker_engine(&staging_dir, produced.engine);
@@ -954,6 +960,14 @@ pub async fn execute_backup_pipeline_with_options(
         }
     };
 
+    if let Some(ref p) = opts.progress {
+        p.add_step_bytes(&["hashing_source"], produced.original_size_bytes);
+        p.add_step_bytes(
+            &["compressing", "compressing_and_verifying"],
+            produced.original_size_bytes,
+        );
+    }
+
     // Path 1 (LZLab): Attach detached `.lzf` (`LZRF01`) parity protection to an existing
     // sealed `.7z`/`.zip`/raw backup without touching encryption or modifying the archive bytes.
     if opts.archive_format != ArchiveFormat::LzLab
@@ -1216,6 +1230,11 @@ pub async fn execute_backup_pipeline_with_options(
             || opts.override_stuck_part_breaker,
         ..Default::default()
     };
+    let stored_bytes = manifest.archive_size_bytes
+        + manifest
+            .recovery_sidecar
+            .as_ref()
+            .map_or(0, |sidecar| sidecar.size_bytes);
     let upload_started = Instant::now();
     let progress_cb =
         make_transfer_progress_callback(opts.progress.as_ref(), manifest.archive_file_name.clone());
@@ -1240,18 +1259,26 @@ pub async fn execute_backup_pipeline_with_options(
     // copy is the backup that is left.
     let local_copy = async {
         let target = opts.local_copy.as_ref()?;
-        Some(
-            write_local_copy(
-                cfg,
-                opts.staging_root_override.as_deref(),
-                target,
-                &local_archive_path,
-                local_sidecar_path.as_deref(),
-                &manifest,
-                op_id,
-            )
-            .await,
+        if let Some(ref p) = opts.progress {
+            p.begin_side_step(PHASE_LOCAL_COPY);
+        }
+        let copied = write_local_copy(
+            cfg,
+            opts.staging_root_override.as_deref(),
+            target,
+            &local_archive_path,
+            local_sidecar_path.as_deref(),
+            &manifest,
+            op_id,
         )
+        .await;
+        if let Some(ref p) = opts.progress {
+            p.end_side_step(PHASE_LOCAL_COPY);
+            if copied.is_ok() {
+                p.add_step_bytes(&[PHASE_LOCAL_COPY], stored_bytes);
+            }
+        }
+        Some(copied)
     };
     let ((uploaded, live_network_path), local_copy) = tokio::join!(upload, local_copy);
     let (local_copy_path, local_copy_error) = match local_copy {
@@ -1355,15 +1382,14 @@ pub async fn execute_backup_pipeline_with_options(
         resumes_used = telemetry.as_ref().map(|t| t.resumes_used).unwrap_or(0),
         "Backup archive upload throughput recorded"
     );
-    let uploaded_bytes = manifest.archive_size_bytes
-        + manifest
-            .recovery_sidecar
-            .as_ref()
-            .map_or(0, |sidecar| sidecar.size_bytes);
+    if let Some(ref p) = opts.progress {
+        p.add_step_bytes(&["uploading"], stored_bytes);
+        p.add_step_bytes(&["verifying_remote"], stored_bytes);
+    }
     super::benchmark::save_backup_upload_speed(
         &cfg.data_dir,
         &cfg.storage,
-        uploaded_bytes,
+        stored_bytes,
         pure_upload_elapsed,
         Utc::now(),
     );

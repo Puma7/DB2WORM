@@ -592,6 +592,9 @@ impl BackupProducer for MsSqlBackupProducer {
                     {
                         return;
                     }
+                    if let Some(ref p) = progress_for_commit {
+                        p.set_phase(crate::run_profile::PHASE_SQL_VERIFY, None);
+                    }
                     if is_irreplaceable_log {
                         // Disarm staging cleanup immediately once BACKUP LOG finishes (before
                         // VERIFYONLY / header / filelist / metadata checks can fail, #13).
