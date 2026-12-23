@@ -43,7 +43,8 @@ struct FileJobView {
     name: String,
     folders: Vec<String>,
     schedule: String,
-    last_backup: String,
+    last_backup: TimeCell,
+    last_run: Option<runs::LastRunView>,
     next_run: String,
     stored: String,
     state_class: &'static str,
@@ -168,7 +169,9 @@ fn rows_of<'a>(
 }
 
 fn job_views(
+    state: &AppState,
     cfg: &DaemonConfig,
+    chrome: &UiChrome,
     rows: &[CatalogBackupRow],
     running: &HashMap<String, OperationId>,
     clock: &DisplayClock,
@@ -207,7 +210,15 @@ fn job_views(
                     .map(|f| f.display().to_string())
                     .collect(),
                 schedule: schedule_label(job, locale),
-                last_backup: fmt_opt_time(clock, last),
+                last_backup: TimeCell::new(clock, last, Utc::now(), locale),
+                last_run: runs::last_run_of_job(
+                    state,
+                    &job.alert_scope(),
+                    None,
+                    chrome,
+                    clock,
+                    locale,
+                ),
                 next_run: fmt_opt_time(
                     clock,
                     job.enabled
@@ -343,6 +354,7 @@ async fn render_page(
         // Without a job the form is the next step.
         let form = form
             .or_else(|| (cfg.file_jobs.is_empty() && rows.is_empty()).then(FileJobConfig::default));
+        let jobs = job_views(&state, &cfg, &chrome, &rows, &running, &clock, locale);
         render_template(FilesTemplate {
             is_de: locale == Locale::De,
             lang: chrome.lang,
@@ -368,7 +380,7 @@ async fn render_page(
             is_windows: cfg!(windows),
             max_full_every_days: MAX_FULL_EVERY_DAYS,
             running_op: running_op.map(|op| op.to_string()).unwrap_or_default(),
-            jobs: job_views(&cfg, &rows, &running, &clock, locale),
+            jobs,
             form: form.map(|job| form_view(&job, locale)),
             backups: backup_views(&cfg, &rows, &clock, locale),
             default_target: cfg.data_dir.join("restored-files").display().to_string(),

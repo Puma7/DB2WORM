@@ -1689,6 +1689,31 @@ impl CatalogStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// `(operation_id, summary_json)` of the latest backup run of a job. `old_name` also finds
+    /// runs that were stored without the ID of their job.
+    pub fn last_backup_run(
+        &self,
+        job_id: &str,
+        old_name: Option<&str>,
+    ) -> Result<Option<(String, String)>, CatalogError> {
+        // `CASE` keeps `json_extract` away from damaged rows, which would fail the whole query.
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT operation_id, summary_json FROM run_profiles
+             WHERE is_backup = 1
+               AND CASE WHEN json_valid(summary_json) THEN
+                       CASE WHEN json_extract(summary_json, '$.job_id') IS NULL
+                            THEN json_extract(summary_json, '$.job_name') = ?2
+                            ELSE json_extract(summary_json, '$.job_id') = ?1 COLLATE NOCASE
+                       END
+                   END
+             ORDER BY started_at_utc DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query_map(params![job_id, old_name], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+        Ok(rows.next().transpose()?)
+    }
+
     /// `(summary_json, samples_json)` of one run.
     pub fn run_profile(
         &self,

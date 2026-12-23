@@ -7,7 +7,7 @@
   <div class="card-header">
     <div>
       <h2>{% if run.is_backup %}{{ run.name }} · {{ run.kind }}{% else %}{{ run.kind }}{% if run.name != "" %} · {{ run.name }}{% endif %}{% endif %}</h2>
-      <div class="card-subtitle">{{ run.time }} · <span class="mono">{{ operation_id }}</span></div>
+      <div class="card-subtitle">{% if is_de %}Start: {{ run.started }} · Ende: {{ run.ended }}{% else %}Start: {{ run.started }} · End: {{ run.ended }}{% endif %} · <span class="mono">{{ operation_id }}</span></div>
     </div>
     <span class="badge {{ run.state_class }}">{{ run.state }}</span>
   </div>
@@ -54,6 +54,8 @@
         <tr>
           {% if has_several_databases %}<th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th>{% endif %}
           <th>{% if is_de %}Schritt{% else %}Step{% endif %}</th>
+          <th>Start</th>
+          <th>{% if is_de %}Ende{% else %}End{% endif %}</th>
           <th>{% if is_de %}Dauer{% else %}Duration{% endif %}</th>
           <th>{% if is_de %}Anteil{% else %}Share{% endif %}</th>
           <th>{% if is_de %}Daten{% else %}Data{% endif %}</th>
@@ -69,6 +71,8 @@
         <tr>
           {% if has_several_databases %}<td>{{ step.database }}</td>{% endif %}
           <td class="cell-nowrap">{{ step.label }}</td>
+          <td class="cell-time">{{ step.started }}</td>
+          <td class="cell-time">{{ step.ended }}</td>
           <td class="cell-nowrap"><strong>{{ step.duration }}</strong></td>
           <td class="cell-nowrap">{{ step.share }}</td>
           <td class="cell-nowrap">{{ step.bytes }}</td>

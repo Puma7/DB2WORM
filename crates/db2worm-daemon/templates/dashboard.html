@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "time_cell.html" as cells %}
 {% block content %}
 {% if !is_unused %}
 <section class="health-card health-{{ health.tone }}" id="health-verdict" role="status">
@@ -198,10 +199,10 @@
         {% for db in databases %}
         <tr>
           <td class="cell-wrap"><strong>{{ db.name }}</strong></td>
-          <td class="cell-time"><strong>{{ db.recoverable_until }}</strong></td>
-          <td class="cell-time">{{ db.latest_full }}</td>
-          <td class="cell-time">{{ db.latest_diff }}</td>
-          <td class="cell-time">{{ db.latest_log }}</td>
+          <td class="cell-time"><strong>{% call cells::time_cell(db.recoverable_until) %}</strong></td>
+          <td class="cell-time">{% call cells::time_cell(db.latest_full) %}</td>
+          <td class="cell-time">{% call cells::time_cell(db.latest_diff) %}</td>
+          <td class="cell-time">{% call cells::time_cell(db.latest_log) %}</td>
           <td><span class="badge {{ db.worm_badge_class }}" tabindex="0" data-tip="{{ db.worm_detail }}">{{ db.worm_label }}</span></td>
           <td class="cell-nowrap">
             <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name_url }}&engine={{ db.engine_url }}&lang={{ lang }}&theme={{ theme }}">
@@ -240,6 +241,7 @@
         <tr>
           <th>Job</th>
           <th>{% if is_de %}Datenbanken &amp; Ziel{% else %}Databases &amp; Destination{% endif %}</th>
+          <th>{% if is_de %}Letzter Lauf{% else %}Last Run{% endif %}</th>
           <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
           <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
         </tr>
@@ -256,6 +258,7 @@
             <div>{{ j.databases_label }}</div>
             <div class="small muted">→ {{ j.destination_label }}</div>
           </td>
+          <td>{% call cells::last_run_cell(j.last_run, is_de) %}</td>
           <td class="cell-wrap">
             <div class="small">{{ j.schedule_label }}</div>
             <div class="small muted">{% if is_de %}Nächste Vollsicherung:{% else %}Next full backup:{% endif %} {{ j.next_run_label }}</div>

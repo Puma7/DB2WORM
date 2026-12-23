@@ -1,0 +1,8 @@
+{% macro time_cell(time) %}{{ time.at }}{% if !time.age.is_empty() %}<span class="small muted" style="display:block;">{{ time.age }}</span>{% endif %}{% endmacro %}
+{% macro last_run_cell(last_run, is_de) %}
+{% if let Some(run) = last_run %}
+<div class="small cell-nowrap">Start: {{ run.started }}</div>
+<div class="small cell-nowrap">{% if is_de %}Ende:{% else %}End:{% endif %} {{ run.ended }}</div>
+<div class="small" style="margin-top:4px;"><a href="{{ run.url }}">{{ run.kind }}</a> <span class="badge {{ run.state_class }}">{{ run.state }}</span></div>
+{% else %}<span class="muted">—</span>{% endif %}
+{% endmacro %}

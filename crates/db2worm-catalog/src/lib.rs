@@ -114,6 +114,53 @@ mod tests {
     }
 
     #[test]
+    fn the_last_run_of_a_job_is_its_latest_backup() {
+        let store = CatalogStore::open_in_memory().unwrap();
+        let now = Utc::now();
+        for (id, summary, hours_ago, is_backup) in [
+            ("old", r#"{"job_name":"Nightly"}"#, 30, true),
+            (
+                "latest",
+                r#"{"job_id":"job-1","job_name":"Renamed"}"#,
+                6,
+                true,
+            ),
+            (
+                "other",
+                r#"{"job_id":"job-2","job_name":"Nightly"}"#,
+                5,
+                true,
+            ),
+            (
+                "restore",
+                r#"{"job_id":"job-1","job_name":"Nightly"}"#,
+                4,
+                false,
+            ),
+            ("damaged", "{", 3, true),
+        ] {
+            store
+                .record_run_profile(&RunProfileRow {
+                    operation_id: id.to_string(),
+                    started_at_utc: now - chrono::Duration::hours(hours_ago),
+                    is_log: false,
+                    is_backup,
+                    summary_json: summary.to_string(),
+                    samples_json: "[]".to_string(),
+                })
+                .unwrap();
+        }
+        let last = |id, old_name| {
+            let run = store.last_backup_run(id, old_name).unwrap();
+            run.map(|(id, _)| id)
+        };
+        assert_eq!(last("JOB-1", Some("Nightly")).as_deref(), Some("latest"));
+        // Runs without an ID belong to the job with their name.
+        assert_eq!(last("job-3", Some("Nightly")).as_deref(), Some("old"));
+        assert_eq!(last("job-3", None), None);
+    }
+
+    #[test]
     fn recording_a_backup_again_updates_size_and_hash() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("catalog.db");

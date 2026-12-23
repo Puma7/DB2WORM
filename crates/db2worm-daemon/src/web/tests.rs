@@ -3916,6 +3916,8 @@ async fn history_lists_runs_and_shows_the_steps_of_one() {
     assert!(!history.contains("Nightly <b>") && history.contains("Nightly"));
     assert!(!history.contains("LogJob"));
     assert!(history.contains("30,0 s") && history.contains("1 min 00 s"));
+    // Start and end, on this server in UTC.
+    assert!(history.contains("2026-12-23 07:00</a>") && history.contains("2026-12-23 07:01</td>"));
     // The events of the run lead to it too.
     assert!(history.matches(&format!("/history/run/{full_id}")).count() >= 2);
     let (_, with_logs) = get("/history?lang=de&runs=all".to_string()).await;
@@ -4005,6 +4007,9 @@ async fn history_lists_runs_and_shows_the_steps_of_one() {
     assert!(others.contains("Wiederherstellung <span class=\"muted\">shop</span>"));
     let (_, page) = get(format!("{link}?lang=de")).await;
     assert!(page.contains("Wiederherstellung · shop"));
+    assert!(page.contains("Start: 2026-12-23 08:00 · Ende: 2026-12-23 08:01"));
+    // Every step has its own start and end.
+    assert!(page.contains("2026-12-23 08:00:20") && page.contains("2026-12-23 08:01:30"));
     assert!(page.contains("Vollsicherung einspielen") && page.contains("1 min 10 s"));
     assert!(page.contains("Suchen und herunterladen") && !page.contains("<span>Hochladen</span>"));
 

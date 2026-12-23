@@ -42,7 +42,9 @@ const CHECK_PHASES: &[&str] = &[PHASE_CHECKDB, PHASE_PG_CHECK];
 
 pub(super) struct RunRowView {
     pub(super) url: String,
-    pub(super) time: String,
+    pub(super) started: String,
+    /// `–` while the run is active.
+    pub(super) ended: String,
     pub(super) name: String,
     pub(super) kind: String,
     pub(super) is_backup: bool,
@@ -63,6 +65,9 @@ pub(super) struct RunRowView {
 struct StepRowView {
     database: String,
     label: String,
+    started: String,
+    /// `–` while the step runs.
+    ended: String,
     duration: String,
     share: String,
     bytes: String,
@@ -366,7 +371,8 @@ fn run_row(
             chrome.lang,
             chrome.theme
         ),
-        time: clock.format(profile.started_at_utc, "%Y-%m-%d %H:%M"),
+        started: clock.format(profile.started_at_utc, "%Y-%m-%d %H:%M"),
+        ended: ended_label(profile, clock),
         name: run_name(profile, locale),
         kind: kind_label(profile, locale),
         is_backup: profile.is_backup(),
@@ -391,10 +397,69 @@ fn run_row(
     }
 }
 
+fn time_in_run(profile: &RunProfile, ms: u64) -> DateTime<Utc> {
+    profile.started_at_utc + chrono::Duration::milliseconds(i64::try_from(ms).unwrap_or(0))
+}
+
+fn ended_label(profile: &RunProfile, clock: &DisplayClock) -> String {
+    if profile.state == "running" {
+        "–".to_string()
+    } else {
+        clock.format(time_in_run(profile, profile.duration_ms), "%Y-%m-%d %H:%M")
+    }
+}
+
+/// The latest run of a job in the list of jobs.
+pub(super) struct LastRunView {
+    pub(super) url: String,
+    pub(super) kind: String,
+    pub(super) state: String,
+    pub(super) state_class: &'static str,
+    pub(super) started: String,
+    pub(super) ended: String,
+}
+
+/// `old_name` also finds runs that rc.31 stored without the ID of their job.
+pub(super) fn last_run_of_job(
+    state: &AppState,
+    job_id: &str,
+    old_name: Option<&str>,
+    chrome: &UiChrome,
+    clock: &DisplayClock,
+    locale: Locale,
+) -> Option<LastRunView> {
+    let live = state
+        .coordinator
+        .live_run_profiles()
+        .into_iter()
+        .find(|(_, run)| {
+            run.job_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(job_id))
+        });
+    let (id, profile) = live.or_else(|| {
+        let catalog = state.catalog.lock().ok()?;
+        let (id, summary) = catalog.last_backup_run(job_id, old_name).ok()??;
+        Some((id, serde_json::from_str(&summary).ok()?))
+    })?;
+    let row = run_row(&id, &profile, chrome, clock, locale);
+    Some(LastRunView {
+        url: row.url,
+        kind: row.kind,
+        state: row.state,
+        state_class: row.state_class,
+        started: row.started,
+        ended: row.ended,
+    })
+}
+
 /// All steps of one kind for one database.
 struct StepSum<'a> {
     database: Option<&'a str>,
     phase: &'a str,
+    /// First start and last end; `None` while a step of this kind runs.
+    start_ms: u64,
+    end_ms: Option<u64>,
     duration_ms: u64,
     bytes: Option<u64>,
     load: LoadTotals,
@@ -412,6 +477,8 @@ fn sum_steps(steps: &[RunStep], now_ms: u64) -> Vec<StepSum<'_>> {
                 sums.push(StepSum {
                     database,
                     phase: &step.phase,
+                    start_ms: step.start_ms,
+                    end_ms: step.end_ms,
                     duration_ms: 0,
                     bytes: None,
                     load: LoadTotals::default(),
@@ -420,6 +487,8 @@ fn sum_steps(steps: &[RunStep], now_ms: u64) -> Vec<StepSum<'_>> {
             });
         let sum = &mut sums[index];
         sum.duration_ms += step.duration_ms(now_ms);
+        sum.start_ms = sum.start_ms.min(step.start_ms);
+        sum.end_ms = sum.end_ms.zip(step.end_ms).map(|(a, b)| a.max(b));
         if let Some(bytes) = step.bytes {
             sum.bytes = Some(sum.bytes.unwrap_or(0) + bytes);
         }
@@ -429,7 +498,13 @@ fn sum_steps(steps: &[RunStep], now_ms: u64) -> Vec<StepSum<'_>> {
     sums
 }
 
-fn step_row(sum: &StepSum<'_>, profile: &RunProfile, locale: Locale) -> StepRowView {
+fn step_row(
+    sum: &StepSum<'_>,
+    profile: &RunProfile,
+    clock: &DisplayClock,
+    locale: Locale,
+) -> StepRowView {
+    let time = |ms: u64| clock.format(time_in_run(profile, ms), "%Y-%m-%d %H:%M:%S");
     let load = &sum.load;
     let measured = |text: String| {
         if load.measured_ms > 0 {
@@ -442,6 +517,13 @@ fn step_row(sum: &StepSum<'_>, profile: &RunProfile, locale: Locale) -> StepRowV
     StepRowView {
         database: sum.database.unwrap_or_default().to_string(),
         label: phase_label(sum.phase, profile.encrypted, locale),
+        started: time(sum.start_ms),
+        ended: match sum.end_ms {
+            Some(ms) => time(ms),
+            None if profile.state == "running" => "–".to_string(),
+            // The run ended in the middle of this step.
+            None => time(profile.duration_ms),
+        },
         duration: duration_label(sum.duration_ms, locale),
         share: percent_of(sum.duration_ms, profile.duration_ms)
             .map_or_else(String::new, |share| format!("{share:.0} %")),
@@ -646,7 +728,11 @@ pub(super) async fn run_handler(
         has_several_databases: databases.len() > 1,
         steps: profile
             .as_ref()
-            .map(|p| sums.iter().map(|sum| step_row(sum, p, locale)).collect())
+            .map(|p| {
+                sums.iter()
+                    .map(|sum| step_row(sum, p, &clock, locale))
+                    .collect()
+            })
             .unwrap_or_default(),
         chart: profile
             .as_ref()
@@ -696,6 +782,7 @@ mod unit_tests {
         RunProfile {
             action: ScheduledAction::FullRegular,
             kind: None,
+            job_id: None,
             job_name: Some("Nightly".to_string()),
             started_at_utc: Utc::now(),
             duration_ms: 100_000,
@@ -706,6 +793,49 @@ mod unit_tests {
             steps,
             samples: Vec::new(),
             progress: StepProgress::default(),
+        }
+    }
+
+    #[test]
+    fn repeated_steps_run_from_the_first_start_to_the_last_end() {
+        let clock = DisplayClock::for_zone("Europe/Berlin", Locale::De);
+        let mut run = profile(vec![
+            step("restore_log", "shop", 1_000, 2_000),
+            step("checkdb", "shop", 2_000, 3_000),
+            step("restore_log", "shop", 5_000, 9_000),
+        ]);
+        run.started_at_utc = "2026-12-22T23:00:00Z".parse().unwrap();
+        let row = |run: &RunProfile| {
+            let sums = sum_steps(&run.steps, run.duration_ms);
+            let row = step_row(&sums[0], run, &clock, Locale::De);
+            (row.started, row.ended)
+        };
+        let started = "2026-12-23 00:00:01".to_string();
+        assert_eq!(row(&run), (started.clone(), "2026-12-23 00:00:09".into()));
+
+        // A run that failed in the middle of a step ended together with it.
+        run.steps[2].end_ms = None;
+        assert_eq!(row(&run), (started.clone(), "2026-12-23 00:01:40".into()));
+        assert_eq!(ended_label(&run, &clock), "2026-12-23 00:01");
+        run.state = "running".to_string();
+        assert_eq!(row(&run), (started, "–".into()));
+        assert_eq!(ended_label(&run, &clock), "–");
+    }
+
+    #[test]
+    fn ages_are_rounded_down() {
+        let now = Utc::now();
+        for (minutes, de, en) in [
+            (-3, "gerade eben", "just now"),
+            (0, "gerade eben", "just now"),
+            (59, "vor 59 Min.", "59 min ago"),
+            (60, "vor 1 Std.", "1 h ago"),
+            (47 * 60 + 59, "vor 47 Std.", "47 h ago"),
+            (48 * 60, "vor 2 Tagen", "2 days ago"),
+        ] {
+            let at = now - chrono::Duration::minutes(minutes);
+            assert_eq!(age_label(at, now, Locale::De), de);
+            assert_eq!(age_label(at, now, Locale::En), en);
         }
     }
 

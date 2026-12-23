@@ -272,6 +272,7 @@ pub(super) async fn dashboard_handler(
     let last_restore_test = restore_test_label(last_test.as_ref(), locale).to_string();
 
     let on_sftp = cfg.storage.kind() == StorageKind::Sftp;
+    let time_cell = |at| TimeCell::new(&clock, at, now_utc, locale);
     let databases: Vec<DbRowView> = all_summaries
         .into_iter()
         .map(|mut s| {
@@ -301,10 +302,10 @@ pub(super) async fn dashboard_handler(
                 name_url: percent_encode_query_value(&s.database_name),
                 engine_url: eng_str,
                 name: display_name,
-                latest_full: fmt_opt_time(&clock, s.latest_full_utc),
-                latest_diff: fmt_opt_time(&clock, s.latest_diff_utc),
-                latest_log: fmt_opt_time(&clock, s.latest_log_utc),
-                recoverable_until: fmt_opt_time(&clock, s.recoverable_until_utc),
+                latest_full: time_cell(s.latest_full_utc),
+                latest_diff: time_cell(s.latest_diff_utc),
+                latest_log: time_cell(s.latest_log_utc),
+                recoverable_until: time_cell(s.recoverable_until_utc),
                 worm_label: match (s.worm_level, locale) {
                     (WormProtectionLevel::Standard, Locale::De) if on_sftp => "Nicht geschützt",
                     (WormProtectionLevel::Standard, Locale::En) if on_sftp => "Not protected",
@@ -500,6 +501,7 @@ pub(super) async fn dashboard_handler(
     };
 
     let (lang, theme) = (chrome.lang.clone(), chrome.theme.clone());
+    let jobs = build_job_summary_views(&state, &cfg, &chrome, locale);
     let tmpl = DashboardTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -542,7 +544,7 @@ pub(super) async fn dashboard_handler(
         databases,
         host,
         connections,
-        jobs: build_job_summary_views(&cfg, locale),
+        jobs,
         server_role: cfg.server.role.as_str().to_string(),
         is_hotspare,
         health: HealthView::new(verdict, deletion_check == WormCheck::Running, &lang, &theme),

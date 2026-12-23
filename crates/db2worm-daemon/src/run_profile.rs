@@ -254,6 +254,10 @@ pub struct RunProfile {
     /// Missing in runs that rc.30 stored.
     #[serde(default)]
     pub(crate) kind: Option<RunKind>,
+    /// ID of a database job, or [`FILE_JOB_SCOPE`](crate::file_jobs::FILE_JOB_SCOPE) and the ID
+    /// of a file job. Missing in runs that rc.31 stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     pub job_name: Option<String>,
     pub started_at_utc: DateTime<Utc>,
     /// Length of the run, or its age while it is running.
@@ -340,6 +344,7 @@ impl Recording {
             profile: RunProfile {
                 action,
                 kind: Some(kind),
+                job_id: None,
                 job_name,
                 started_at_utc: now_utc,
                 duration_ms: 0,
@@ -582,12 +587,15 @@ impl RunRecorder {
     pub(crate) fn start(
         action: ScheduledAction,
         kind: RunKind,
+        job_id: Option<String>,
         job_name: Option<String>,
     ) -> Arc<Self> {
+        let mut recording = Recording::new(action, kind, job_name, Utc::now());
+        recording.profile.job_id = job_id;
         let recorder = Arc::new(Self {
             started: Instant::now(),
             finished: AtomicBool::new(false),
-            recording: Mutex::new(Recording::new(action, kind, job_name, Utc::now())),
+            recording: Mutex::new(recording),
         });
         let weak = Arc::downgrade(&recorder);
         let sampling = std::thread::Builder::new()

@@ -2605,6 +2605,9 @@ pub(super) struct WizardDisasterPlanRequest {
 #[derive(Debug, Serialize)]
 pub(super) struct WizardDisasterPlanStep {
     pub(super) kind: String,
+    /// Missing when the database server did not report it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) started_utc: Option<String>,
     pub(super) finished_utc: String,
     pub(super) archive_file_name: String,
     pub(super) archive_size_bytes: u64,
@@ -2968,6 +2971,9 @@ pub(super) async fn wizard_disaster_plan_handler(
         !db2worm_core::db_names_match(manifests[0].engine, &target_db, &db_name)
             && !is_system_target;
 
+    let started = |m: Option<&db2worm_core::BackupManifest>| {
+        m.and_then(|m| backup_times(m).0).map(|at| clock.second(at))
+    };
     if is_pg {
         match select_postgres_restore_strategy(&manifests, target_utc) {
             Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
@@ -2990,6 +2996,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                 total_archive_bytes = total_archive_bytes.saturating_add(base_bytes);
                 steps.push(WizardDisasterPlanStep {
                     kind: "FULL (pg_basebackup)".to_string(),
+                    started_utc: started(base_m),
                     finished_utc: clock.second(plan.base_backup.finished_at_utc),
                     archive_file_name: plan.base_backup.path.clone(),
                     archive_size_bytes: base_bytes,
@@ -3002,6 +3009,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                     let seg_ts = seg.last_commit_utc.unwrap_or(seg.archived_at_utc);
                     steps.push(WizardDisasterPlanStep {
                         kind: "WAL".to_string(),
+                        started_utc: started(wm),
                         finished_utc: clock.second(seg_ts),
                         archive_file_name: seg.path.clone(),
                         archive_size_bytes: seg_bytes,
@@ -3015,6 +3023,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                     total_archive_bytes = total_archive_bytes.saturating_add(hm.archive_size_bytes);
                     steps.push(WizardDisasterPlanStep {
                         kind: "HISTORY".to_string(),
+                        started_utc: started(Some(hm)),
                         finished_utc: clock.second(hm.created_at_utc),
                         archive_file_name: hm.archive_file_name.clone(),
                         archive_size_bytes: hm.archive_size_bytes,
@@ -3080,6 +3089,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                 };
                 let steps = vec![WizardDisasterPlanStep {
                     kind: m.backup_kind.as_str().to_string(),
+                    started_utc: started(Some(m)),
                     finished_utc: clock.second(m.created_at_utc),
                     archive_file_name: m.archive_file_name.clone(),
                     archive_size_bytes: m.archive_size_bytes,
@@ -3140,6 +3150,7 @@ pub(super) async fn wizard_disaster_plan_handler(
                         .unwrap_or_else(|| h.backup_set_guid.clone());
                     steps.push(WizardDisasterPlanStep {
                         kind: h.backup_kind.as_str().to_string(),
+                        started_utc: started(matched),
                         finished_utc: clock.second(h.backup_finish_utc),
                         archive_file_name: arch,
                         archive_size_bytes: size,

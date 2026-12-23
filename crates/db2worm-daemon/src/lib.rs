@@ -1182,7 +1182,7 @@ impl CommandRun {
         kind: run_profile::RunKind,
         name: Option<String>,
     ) -> Self {
-        let recorder = RunRecorder::start(action, kind, name.clone());
+        let recorder = RunRecorder::start(action, kind, None, name.clone());
         let mut status = BackgroundJobStatus::new_queued(op_id, action, None, name, false);
         status.recorder = Some(Arc::clone(&recorder));
         Self {
@@ -1987,6 +1987,8 @@ impl JobCoordinator {
             if let Some(entry) = jobs.get_mut(&op_id.to_string()) {
                 let now = Utc::now();
                 entry.state = "running".to_string();
+                // Until here it was the time at which the job began to wait.
+                entry.started_at_utc = now;
                 entry.phase = Some("preflight".to_string());
                 entry.updated_at_utc = Some(now);
                 let label = entry
@@ -1999,6 +2001,11 @@ impl JobCoordinator {
                 entry.recorder = Some(RunRecorder::start(
                     entry.action,
                     kind,
+                    entry.job_id.clone().or_else(|| {
+                        dedup_key
+                            .starts_with(file_jobs::FILE_JOB_SCOPE)
+                            .then(|| dedup_key.to_string())
+                    }),
                     entry.job_name.clone(),
                 ));
                 entry.has_run_profile = true;

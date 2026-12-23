@@ -105,7 +105,7 @@
       const line = html('tr', '', body);
       const name = html('td', '', line);
       html('strong', '', name, b.label);
-      html('div', 'small muted', name, b.database + ' · ' + new Date(b.created_at_utc).toLocaleDateString(isDe ? 'de-DE' : 'en-US') + ' · ' + gib(b.size_gb));
+      html('div', 'small muted', name, b.database + ' · ' + window.db2wormFormatTime(b.created_at_utc) + ' · ' + gib(b.size_gb));
       [percent(b.savings_percent), percent(b.expected_savings_percent), b.pack_minutes === null ? '–' : minutes(b.pack_minutes), minutes(b.expected_pack_minutes)]
         .forEach(function (value) { html('td', 'mono', line, value); });
     });
