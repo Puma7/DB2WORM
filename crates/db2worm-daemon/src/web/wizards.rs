@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{SFTP_PASSWORD_KEY, SFTP_PRIVATE_KEY_KEY};
 
 pub(super) fn clean_opt(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -79,6 +80,7 @@ pub(super) struct SetupTemplate {
     pub(super) cfg_webhook_urls: String,
     /// Alerts go out by email. The wizards cannot change that, unlike Telegram and webhooks.
     pub(super) has_email_alerts: bool,
+    pub(super) sftp: sftp::SftpView,
     pub(super) smb_secret_ready: bool,
     pub(super) seven_zip_secret_ready: bool,
     pub(super) telegram_secret_ready: bool,
@@ -277,19 +279,7 @@ pub(super) async fn setup_wizards_handler(
     .await
     .unwrap_or_else(|_| (SecretVault::default(), Vec::new()));
 
-    let active_storage_type = if cfg_for_bg.storage.local_path.is_some() {
-        "local"
-    } else if cfg_for_bg
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        "s3"
-    } else {
-        "smb"
-    }
-    .to_string();
+    let active_storage_type = sftp::storage_type_slug(&cfg_for_bg.storage).to_string();
 
     let tg_env = cfg_for_bg
         .notify
@@ -425,6 +415,7 @@ pub(super) async fn setup_wizards_handler(
             ..cfg_for_bg.notify.clone()
         })
         .is_ok_and(|notifier| notifier.has_alert_channels()),
+        sftp: sftp::SftpView::new(&cfg_for_bg.storage, &vault_snap),
         smb_secret_ready: vault_snap
             .source_for("DB2WORM_SMB_PASSWORD")
             .is_configured(),
@@ -474,6 +465,8 @@ pub(super) struct WizardDoctorRequest {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    #[serde(flatten)]
+    pub(super) sftp: sftp::SftpInput,
     pub(super) local_path: Option<String>,
     pub(super) subdir: Option<String>,
     pub(super) quota_gb: Option<u64>,
@@ -553,6 +546,7 @@ pub(super) async fn wizard_doctor_handler(
     let op_id = OperationId::new();
     let mut draft = saved_cfg.clone();
     let mut opts = DoctorRunOptions::default();
+    let sftp_once = req.sftp.login_once();
 
     if let Some(name) = clean_opt(req.server_name) {
         draft.server.server_name = name;
@@ -573,6 +567,7 @@ pub(super) async fn wizard_doctor_handler(
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
             s3_ca_cert_path: req.s3_ca_cert_path,
+            sftp: req.sftp,
             local_path: req.local_path,
             subdir: req.subdir,
             telegram_chat_id: req.telegram_chat_id,
@@ -588,6 +583,7 @@ pub(super) async fn wizard_doctor_handler(
             draft.storage.retention_days = lock_d;
         }
     }
+    draft.storage.align_profile_with_kind();
     if let Some(enc) = req.encrypt_archives {
         draft.encrypt_archives = enc;
     }
@@ -673,6 +669,23 @@ pub(super) async fn wizard_doctor_handler(
                     "Das S3-Ziel ist noch nicht gespeichert. Speichere es zuerst, dann nutzt die Prüfung die gespeicherten Schlüssel (#92).",
                     "S3 target differs from saved configuration — save storage settings first before testing with stored S3 keys (#92)."
                 ));
+            }
+        } else if draft.storage.kind() == StorageKind::Sftp {
+            if let Err(problem) =
+                sftp::choose_login(&mut draft.storage, &saved_cfg.storage, sftp_once, ui_locale)
+            {
+                opts.storage_exfil_block_reason = Some(problem);
+            }
+            if let Some(login) = draft.storage.sftp_login_once.clone() {
+                for (key, secret) in [
+                    (SFTP_PASSWORD_KEY, login.password),
+                    (SFTP_PRIVATE_KEY_KEY, login.private_key),
+                ] {
+                    opts.blocked_stored_keys.insert(key.to_string());
+                    if let Some(secret) = secret {
+                        opts.secret_overrides.insert(key.to_string(), secret);
+                    }
+                }
             }
         } else if draft.storage.smb_unc.is_some() {
             if !same_smb {
@@ -992,6 +1005,8 @@ pub(super) struct WizardReconstructRequest {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    #[serde(flatten)]
+    pub(super) sftp: sftp::SftpInput,
     pub(super) s3_access_key_once: Option<String>,
     pub(super) s3_secret_key_once: Option<String>,
     pub(super) subdir: Option<String>,
@@ -1018,6 +1033,7 @@ pub(super) struct WizardStorageOverrideInput {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    pub(super) sftp: sftp::SftpInput,
     pub(super) subdir: Option<String>,
 }
 
@@ -1058,8 +1074,9 @@ pub(super) fn apply_wizard_storage_override(
     if input.s3_ca_cert_path.is_some() {
         cfg.storage.s3_ca_cert_path = clean_opt(input.s3_ca_cert_path).map(PathBuf::from);
     }
-    if let Some(st) = clean_opt(input.storage_type) {
-        match st.as_str() {
+    let storage_type = clean_opt(input.storage_type);
+    if let Some(st) = storage_type.as_deref() {
+        match st {
             "smb" => {
                 cfg.storage.local_path = None;
                 cfg.storage.s3_endpoint = None;
@@ -1083,6 +1100,7 @@ pub(super) fn apply_wizard_storage_override(
             _ => {}
         }
     }
+    input.sftp.apply(&mut cfg.storage, storage_type.as_deref());
     if let Some(raw_sub) = input.subdir {
         cfg.storage.subdir = raw_sub.trim().to_string();
     }
@@ -1103,19 +1121,8 @@ pub(super) fn wizard_storage_matches_saved(
     candidate: &DaemonConfig,
     saved: &DaemonConfig,
 ) -> (bool, bool) {
-    let saved_is_local = saved.storage.local_path.is_some();
-    let saved_is_s3 = !saved_is_local
-        && saved
-            .storage
-            .s3_endpoint
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-    let saved_is_smb = !saved_is_local && !saved_is_s3;
-
-    let same_smb = saved_is_smb
-        && candidate.storage.local_path.is_none()
-        && candidate.storage.s3_endpoint.is_none()
+    let same_kind = |kind| saved.storage.kind() == kind && candidate.storage.kind() == kind;
+    let same_smb = same_kind(StorageKind::Smb)
         && candidate
             .storage
             .smb_unc
@@ -1123,8 +1130,7 @@ pub(super) fn wizard_storage_matches_saved(
             .map(str::trim)
             .zip(saved.storage.smb_unc.as_deref().map(str::trim))
             .is_some_and(|(a, b)| !a.is_empty() && a.eq_ignore_ascii_case(b));
-    let same_s3 = saved_is_s3
-        && candidate.storage.local_path.is_none()
+    let same_s3 = same_kind(StorageKind::S3)
         && candidate
             .storage
             .s3_endpoint
@@ -1156,6 +1162,7 @@ pub(super) async fn wizard_reconstruct_handler(
     let (ui_locale, _) = resolve_ui_prefs(&saved_cfg, &headers, None);
     let clock = saved_cfg.display_clock(ui_locale);
     let mut scan_cfg = saved_cfg.clone();
+    let sftp_once = req.sftp.login_once();
 
     apply_wizard_storage_override(
         &mut scan_cfg,
@@ -1170,6 +1177,7 @@ pub(super) async fn wizard_reconstruct_handler(
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
             s3_ca_cert_path: req.s3_ca_cert_path,
+            sftp: req.sftp,
             subdir: req.subdir,
         },
     );
@@ -1214,8 +1222,22 @@ pub(super) async fn wizard_reconstruct_handler(
         })
         .into_response();
     }
-    if scan_cfg.storage.local_path.is_none()
-        && scan_cfg.storage.s3_endpoint.is_none()
+    if let Err(problem) = sftp::choose_login(
+        &mut scan_cfg.storage,
+        &saved_cfg.storage,
+        sftp_once.clone(),
+        ui_locale,
+    ) {
+        return Json(WizardReconstructResponse {
+            ok: false,
+            summary: problem,
+            reconstructed_count: 0,
+            databases: Vec::new(),
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    if scan_cfg.storage.kind() == StorageKind::Smb
         && scan_cfg.storage.smb_unc.is_some()
         && !same_smb
         && pw_once.is_none()
@@ -1257,7 +1279,9 @@ pub(super) async fn wizard_reconstruct_handler(
         match open_configured_storage_interactive(&scan_cfg, smb_pw.as_ref(), s3_keys_once).await {
             Ok(b) => b,
             Err(err) => {
-                let safe1 = redact_secret(&err.to_string(), smb_pw.as_ref());
+                let shown =
+                    sftp::redact_login(&sftp::explain_error(&err, ui_locale), sftp_once.as_ref());
+                let safe1 = redact_secret(&shown, smb_pw.as_ref());
                 let safe2 = redact_secret(&safe1, s3_ak_once.as_ref());
                 let safe = redact_secret(&safe2, s3_sk_once.as_ref());
                 return Json(WizardReconstructResponse {
@@ -1423,6 +1447,8 @@ pub(super) struct WizardBackupApplyRequest {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    #[serde(flatten)]
+    pub(super) sftp: sftp::SftpInput,
     pub(super) local_path: Option<String>,
     pub(super) subdir: Option<String>,
     pub(super) encrypt_archives: Option<bool>,
@@ -1465,6 +1491,7 @@ pub(super) struct WizardStorageNotifyInput {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    pub(super) sftp: sftp::SftpInput,
     pub(super) local_path: Option<String>,
     pub(super) subdir: Option<String>,
     pub(super) telegram_chat_id: Option<String>,
@@ -1508,8 +1535,9 @@ pub(super) fn apply_wizard_storage_and_notify(
     if input.local_path.is_some() {
         candidate.storage.local_path = clean_opt(input.local_path).map(PathBuf::from);
     }
-    if let Some(st) = clean_opt(input.storage_type) {
-        match st.as_str() {
+    let storage_type = clean_opt(input.storage_type);
+    if let Some(st) = storage_type.as_deref() {
+        match st {
             "smb" => {
                 candidate.storage.local_path = None;
                 candidate.storage.s3_endpoint = None;
@@ -1533,6 +1561,9 @@ pub(super) fn apply_wizard_storage_and_notify(
             _ => {}
         }
     }
+    input
+        .sftp
+        .apply(&mut candidate.storage, storage_type.as_deref());
     if let Some(raw_sub) = input.subdir {
         candidate.storage.subdir = raw_sub.trim().to_string();
     }
@@ -1877,6 +1908,7 @@ pub(super) async fn wizard_apply_backup_handler(
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
             s3_ca_cert_path: req.s3_ca_cert_path,
+            sftp: req.sftp,
             local_path: req.local_path,
             subdir: req.subdir,
             telegram_chat_id: req.telegram_chat_id,
@@ -1898,6 +1930,22 @@ pub(super) async fn wizard_apply_backup_handler(
         if candidate.storage.retention_days < lock_d {
             candidate.storage.retention_days = lock_d;
         }
+    }
+    candidate.storage.align_profile_with_kind();
+    if let Err(problem) = sftp::check_before_save(&candidate.storage, ui_locale) {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: say!(
+                ui_locale,
+                "Nicht gespeichert: {problem} (op={op_id})",
+                "Not saved: {problem} (op={op_id})"
+            ),
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
     }
     let mut direct_fresh_cutover_approved = false;
     if let Some(mode_raw) = clean_opt(req.mode) {
@@ -2181,6 +2229,8 @@ pub(super) struct WizardHotspareApplyRequest {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    #[serde(flatten)]
+    pub(super) sftp: sftp::SftpInput,
     pub(super) local_path: Option<String>,
     pub(super) subdir: Option<String>,
     pub(super) engine: String,
@@ -2369,6 +2419,7 @@ pub(super) async fn wizard_apply_hotspare_handler(
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
             s3_ca_cert_path: req.s3_ca_cert_path,
+            sftp: req.sftp,
             local_path: req.local_path,
             subdir: req.subdir,
             telegram_chat_id: req.telegram_chat_id,
@@ -2377,6 +2428,21 @@ pub(super) async fn wizard_apply_hotspare_handler(
     );
     if let Some(enc) = req.encrypt_archives {
         candidate.encrypt_archives = enc;
+    }
+    if let Err(problem) = sftp::check_before_save(&candidate.storage, ui_locale) {
+        return Json(WizardApplyResponse {
+            ok: false,
+            summary: say!(
+                ui_locale,
+                "Nicht gespeichert: {problem} (op={op_id})",
+                "Not saved: {problem} (op={op_id})"
+            ),
+            operation_id: op_id.to_string(),
+            job_ids: Vec::new(),
+            server_role: candidate.server.role.as_str().to_string(),
+            mode: format!("{:?}", candidate.mode),
+        })
+        .into_response();
     }
 
     let mode = RestoreMirrorMode::parse_or_default(
@@ -2528,6 +2594,8 @@ pub(super) struct WizardDisasterPlanRequest {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    #[serde(flatten)]
+    pub(super) sftp: sftp::SftpInput,
 }
 
 #[derive(Debug, Serialize)]
@@ -2620,6 +2688,7 @@ pub(super) async fn wizard_disaster_plan_handler(
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
             s3_ca_cert_path: req.s3_ca_cert_path,
+            sftp: req.sftp,
             subdir: None,
         },
     );
@@ -3219,6 +3288,8 @@ pub(super) struct WizardDisasterExecuteRequest {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    #[serde(flatten)]
+    pub(super) sftp: sftp::SftpInput,
     pub(super) smb_password_once: Option<String>,
     pub(super) s3_access_key_once: Option<String>,
     pub(super) s3_secret_key_once: Option<String>,
@@ -3351,7 +3422,9 @@ pub(super) async fn wizard_disaster_execute_handler(
         || req.s3_endpoint.is_some()
         || req.s3_region.is_some()
         || req.s3_bucket.is_some()
-        || req.s3_ca_cert_path.is_some();
+        || req.s3_ca_cert_path.is_some()
+        || req.sftp.is_given();
+    let sftp_once = req.sftp.login_once();
 
     let mut exec_cfg = cfg.clone();
     apply_wizard_storage_override(
@@ -3367,14 +3440,12 @@ pub(super) async fn wizard_disaster_execute_handler(
             s3_region: req.s3_region,
             s3_bucket: req.s3_bucket,
             s3_ca_cert_path: req.s3_ca_cert_path,
+            sftp: req.sftp,
             subdir: Some(subdir.clone()),
         },
     );
 
-    if exec_cfg.storage.local_path.is_none()
-        && exec_cfg.storage.s3_endpoint.is_none()
-        && exec_cfg.storage.smb_unc.is_none()
-    {
+    if exec_cfg.storage.kind() == StorageKind::Smb && exec_cfg.storage.smb_unc.is_none() {
         return Json(WizardDisasterExecuteResponse {
             ok: false,
             summary: say!(ui_locale, "Bitte zuerst in Schritt 1 angeben, wo die Sicherungen liegen.", "Select a WORM storage target (SMB UNC, S3 endpoint/bucket, or local path) in Step 1 before executing live disaster restore."),
@@ -3430,8 +3501,25 @@ pub(super) async fn wizard_disaster_execute_handler(
         })
         .into_response();
     }
-    if exec_cfg.storage.local_path.is_none()
-        && exec_cfg.storage.s3_endpoint.is_none()
+    // The job runs in the background, so a missing server key is reported here and not later.
+    let sftp_problem = sftp::check_before_save(&exec_cfg.storage, ui_locale).and_then(|()| {
+        sftp::choose_login(
+            &mut exec_cfg.storage,
+            &cfg.storage,
+            sftp_once.clone(),
+            ui_locale,
+        )
+    });
+    if let Err(problem) = sftp_problem {
+        return Json(WizardDisasterExecuteResponse {
+            ok: false,
+            summary: problem,
+            job_id: None,
+            operation_id: op_id.to_string(),
+        })
+        .into_response();
+    }
+    if exec_cfg.storage.kind() == StorageKind::Smb
         && exec_cfg.storage.smb_unc.is_some()
         && !same_smb
         && smb_once.is_none()
@@ -3445,11 +3533,14 @@ pub(super) async fn wizard_disaster_execute_handler(
         .into_response();
     }
 
-    let storage_override = if has_storage_override || s3_keys_once.is_some() {
+    let storage_override = if has_storage_override || s3_keys_once.is_some() || sftp_once.is_some()
+    {
         let allow_stored_storage_secrets = if exec_cfg.storage.local_path.is_some() {
             false
         } else if exec_cfg.storage.s3_endpoint.is_some() {
             same_s3 && s3_keys_once.is_none()
+        } else if exec_cfg.storage.kind() == StorageKind::Sftp {
+            exec_cfg.storage.sftp_login_once.is_none()
         } else {
             same_smb
         };

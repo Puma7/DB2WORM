@@ -1,0 +1,64 @@
+{# SFTP target (beta). `p` prefixes the element ids. The script is in sftp.js. #}
+{% macro fields(p, net_id, ts_id, subdir_id, is_de, sftp) %}
+<div class="js-sftp-form" data-prefix="{{ p }}" data-net-id="{{ net_id }}" data-ts-id="{{ ts_id }}" data-subdir-id="{{ subdir_id }}">
+  <div class="sub-panel-title">
+    <span>{% if is_de %}SFTP-Server{% else %}SFTP Server{% endif %} {% include "beta_badge.html" %}</span>
+  </div>
+  <div class="alert alert-warn" style="display:block;">
+    <strong>{% if is_de %}Backups auf SFTP sind nicht gegen Löschen geschützt.{% else %}Backups on SFTP are not protected against deletion.{% endif %}</strong>
+    <div class="small" style="margin-top:4px;">{% if is_de %}SFTP kennt keine Sperre für Dateien. Wer die Zugangsdaten hat, zum Beispiel ein Angreifer auf diesem Server, kann alle Backups dort löschen. Bewahre deshalb zusätzlich eine Kopie an einem Ort auf, an den dieser Server nicht herankommt.{% else %}SFTP has no lock for files. Anyone who has the login, for example an attacker on this server, can delete all backups there. So keep another copy in a place that this server cannot reach.{% endif %}</div>
+  </div>
+  <div class="field-grid-2" style="margin-top:10px;">
+    <div class="field">
+      <label class="field-label" for="{{ p }}sftp_host">{% if is_de %}Server (Name oder IP-Adresse){% else %}Server (name or IP address){% endif %}</label>
+      <input id="{{ p }}sftp_host" class="js-sftp-host" type="text" name="sftp_host" value="{{ sftp.host }}" placeholder="backup.example.com" autocorrect="off" autocapitalize="none" spellcheck="false" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="{{ p }}sftp_port">Port</label>
+      <input id="{{ p }}sftp_port" type="number" min="1" max="65535" name="sftp_port" value="{{ sftp.port }}" placeholder="22" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="{{ p }}sftp_username">{% if is_de %}Benutzername{% else %}User name{% endif %}</label>
+      <input id="{{ p }}sftp_username" type="text" name="sftp_username" value="{{ sftp.username }}" placeholder="backup" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" />
+    </div>
+    <div class="field">
+      <label class="field-label" for="{{ p }}sftp_path">
+        {% if is_de %}Ordner auf dem Server (optional){% else %}Folder on the server (optional){% endif %}
+        <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Darin legt DB2WORM den Backup-Unterordner an. Leer lassen für den Ordner, in dem du nach der Anmeldung landest.{% else %}DB2WORM creates the backup subfolder in it. Leave empty for the folder you land in after the login.{% endif %}">?</span>
+      </label>
+      <input id="{{ p }}sftp_path" type="text" name="sftp_path" value="{{ sftp.path }}" placeholder="/backups" autocorrect="off" autocapitalize="none" spellcheck="false" />
+    </div>
+  </div>
+  <div class="field" style="margin-top:10px;">
+    <label class="field-label" for="{{ p }}sftp_host_key">
+      {% if is_de %}Serverschlüssel{% else %}Server key{% endif %}
+      <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Daran erkennt DB2WORM, dass es mit dem richtigen Server spricht. Zeigt der Server später einen anderen Schlüssel, werden weder Zugangsdaten noch Backups gesendet.{% else %}It tells DB2WORM that it talks to the right server. If the server shows a different key later, neither the login nor backups are sent.{% endif %}">?</span>
+    </label>
+    <div class="pw-input-row">
+      <input id="{{ p }}sftp_host_key" class="mono" type="text" name="sftp_host_key" value="{{ sftp.host_key }}" placeholder="SHA256:…" autocorrect="off" autocapitalize="none" spellcheck="false" />
+      <button type="button" class="btn-secondary btn-sm js-sftp-read-key">{% if is_de %}Serverschlüssel lesen{% else %}Read server key{% endif %}</button>
+    </div>
+    <div class="field-hint">{% if is_de %}Lies den Schlüssel vom Server und vergleiche ihn mit der Angabe deines Anbieters.{% else %}Read the key from the server and compare it with the one your provider publishes.{% endif %}</div>
+    <div id="{{ p }}sftp-key-result" class="inline-result" role="status" aria-live="polite"></div>
+  </div>
+  <div class="field" style="margin-top:10px;">
+    <label class="field-label" for="{{ p }}sftp_pw">{% if is_de %}Passwort{% else %}Password{% endif %}</label>
+    <div class="pw-input-row">
+      <input id="{{ p }}sftp_pw" type="password" autocomplete="new-password" placeholder="{% if sftp.password_stored %}{% if is_de %}Bereits hinterlegt, zum Ändern neu eingeben{% else %}Already stored, enter a new one to change it{% endif %}{% else %}••••••••{% endif %}" />
+      <button type="button" class="btn-secondary btn-sm js-toggle-pw" data-target="{{ p }}sftp_pw" aria-pressed="false">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button>
+    </div>
+  </div>
+  <details class="advanced"{% if sftp.private_key_stored %} open{% endif %}>
+    <summary>{% if is_de %}Mit privatem Schlüssel anmelden (SSH-Key){% else %}Log in with a private key (SSH key){% endif %}</summary>
+    <div class="field" style="margin-top:10px;">
+      <label class="field-label" for="{{ p }}sftp_key">{% if is_de %}Privater Schlüssel{% else %}Private key{% endif %}</label>
+      <textarea id="{{ p }}sftp_key" class="mono" rows="5" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="{% if sftp.private_key_stored %}{% if is_de %}Bereits hinterlegt, zum Ändern neu einfügen{% else %}Already stored, paste a new one to change it{% endif %}{% else %}-----BEGIN OPENSSH PRIVATE KEY-----{% endif %}"></textarea>
+      <div class="field-hint">{% if is_de %}Geeignet sind Ed25519- und ECDSA-Schlüssel, RSA noch nicht. Ist der Schlüssel mit einem Passwort geschützt, trage es oben ein.{% else %}Ed25519 and ECDSA keys work, RSA does not yet. If the key is protected by a passphrase, enter it above.{% endif %}</div>
+    </div>
+  </details>
+  <div class="btn-row">
+    <button type="button" class="btn-success btn-sm js-sftp-save-login">{% if is_de %}Zugangsdaten sicher speichern{% else %}Store login securely{% endif %}</button>
+  </div>
+  <div id="{{ p }}sftp-login-result" class="inline-result" role="status" aria-live="polite"></div>
+</div>
+{% endmacro %}

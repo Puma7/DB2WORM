@@ -36,9 +36,9 @@ use db2worm_restore::{
 };
 use db2worm_storage::{
     LocalStorageBackend, S3Config, S3ObjectLockBackend, S3ObjectLockMode, SMB_MAX_PARALLEL_STREAMS,
-    Smb3Config, Smb3NegotiatedInfo, Smb3StorageBackend, StorageBackend, StorageError,
-    TransferDirection, TransferProgressCallback, UploadOptions, extract_host_from_endpoint,
-    join_rel, normalize_rel_path, upload_backup_atomic_with_progress,
+    SftpConfig, SftpStorageBackend, Smb3Config, Smb3NegotiatedInfo, Smb3StorageBackend,
+    StorageBackend, StorageError, TransferDirection, TransferProgressCallback, UploadOptions,
+    extract_host_from_endpoint, join_rel, normalize_rel_path, upload_backup_atomic_with_progress,
 };
 use db2worm_tailscale::{PreflightReport, TailscaleConfig, TailscaleLinkMode, run_preflight};
 use serde::{Deserialize, Serialize};
@@ -46,8 +46,9 @@ use thiserror::Error;
 use tracing::{info, warn};
 
 use crate::config::{
-    DaemonConfig, LZLAB_MISSING, RemoteVerifyMode, ensure_lzlab_self_tested,
-    extract_tailscale_ip_from_storage, resolve_lzlab_archiver,
+    DaemonConfig, LZLAB_MISSING, RemoteVerifyMode, SFTP_PASSWORD_KEY, SFTP_PRIVATE_KEY_KEY,
+    SftpLogin, StorageKind, ensure_lzlab_self_tested, extract_tailscale_ip_from_storage,
+    resolve_lzlab_archiver,
 };
 use crate::jobs::{ArchiveFormat, render_backup_filename};
 

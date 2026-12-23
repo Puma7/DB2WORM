@@ -13,7 +13,10 @@ use db2worm_storage::NasVendorProfile;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode};
+use crate::config::{
+    DaemonConfig, OperatingMode, PostgreSqlBackupMode, SFTP_PASSWORD_KEY, SFTP_PRIVATE_KEY_KEY,
+    StorageKind,
+};
 use crate::jobs::DatabaseSelectionMode;
 use crate::local_time::DisplayClock;
 use crate::secrets::{SecretSource, SecretVault};
@@ -111,6 +114,22 @@ pub fn build_restore_prepare_cli_command(
             cli_quote(ep),
             cli_quote(region),
             cli_quote(cfg.storage.s3_bucket.as_deref().unwrap_or_default())
+        )
+    } else if cfg.storage.kind() == StorageKind::Sftp {
+        let storage = &cfg.storage;
+        let text = |value: &Option<String>| cli_quote(value.as_deref().unwrap_or_default().trim());
+        let folder = match storage.sftp_path.as_deref() {
+            Some(path) if !path.trim().is_empty() => {
+                format!(" --sftp-path {}", text(&storage.sftp_path))
+            }
+            _ => String::new(),
+        };
+        format!(
+            "--sftp-host {} --sftp-port {} --sftp-user {}{folder} --sftp-host-key {}",
+            text(&storage.sftp_host),
+            storage.sftp_port_or_default(),
+            text(&storage.sftp_username),
+            text(&storage.sftp_host_key),
         )
     } else {
         format!(
@@ -254,6 +273,7 @@ fn vendor_profile_label(profile: NasVendorProfile) -> &'static str {
         NasVendorProfile::S3ObjectLock => "S3 Object Lock (WORM)",
         NasVendorProfile::GenericSmb => "Generic SMB",
         NasVendorProfile::LocalUsbOffline => "Local / Offline USB",
+        NasVendorProfile::Sftp => "SFTP (Beta, no deletion protection)",
     }
 }
 
@@ -321,6 +341,15 @@ where
             (
                 "S3".to_string(),
                 format!("{ep} · bucket={bucket} · region={region} · lock={lock_mode}"),
+            )
+        } else if cfg.storage.kind() == StorageKind::Sftp {
+            (
+                "SFTP".to_string(),
+                format!(
+                    "{} · host key={}",
+                    cfg.storage.sftp_address(),
+                    cfg.storage.sftp_host_key.as_deref().unwrap_or("-")
+                ),
             )
         } else if let Some(unc) = cfg
             .storage
@@ -398,6 +427,25 @@ where
                 "SMB/NAS storage credential"
             },
         ));
+    } else if storage_backend_kind == "SFTP" {
+        for (key, purpose_de, purpose_en) in [
+            (
+                SFTP_PASSWORD_KEY,
+                "SFTP-Passwort (oder Passwort des privaten Schlüssels)",
+                "SFTP password (or passphrase of the private key)",
+            ),
+            (
+                SFTP_PRIVATE_KEY_KEY,
+                "Privater Schlüssel für SFTP: als Datei an `--sftp-key-file` übergeben",
+                "Private key for SFTP: pass it as a file with `--sftp-key-file`",
+            ),
+        ] {
+            // One of the two is enough, so only name what is in use.
+            let entry = resolve_entry(key, if is_de { purpose_de } else { purpose_en });
+            if entry.verification_fingerprint.is_some() && seen_keys.insert(key.to_string()) {
+                key_checks.push(entry);
+            }
+        }
     } else if storage_backend_kind == "S3" {
         // Match exact runtime defaults in `pipeline::open_configured_storage_with_s3_override`.
         let ak_env = cfg
@@ -468,7 +516,8 @@ where
     if let Some(store) = catalog {
         match store.database_summaries() {
             Ok(summaries) => {
-                for s in summaries {
+                for mut s in summaries {
+                    s.worm_level = cfg.storage.shown_worm_level(s.worm_level);
                     let source_id = s
                         .source_id
                         .as_deref()

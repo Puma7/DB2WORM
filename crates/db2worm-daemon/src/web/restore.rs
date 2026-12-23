@@ -214,7 +214,8 @@ pub(super) fn render_restore_page(
             build_database_chain_overview(&rows, cfg.storage.worm_lock_days, now_utc)
                 .into_iter()
                 .take(24)
-                .map(|g| {
+                .map(|mut g| {
+                    g.worm_level = cfg.storage.shown_worm_level(g.worm_level);
                     let (worm_lock_badge_class, worm_lock_label) = match g.worm_level {
                         WormProtectionLevel::Standard => (
                             "badge-info",
@@ -677,10 +678,16 @@ fn second_server_facts(cfg: &DaemonConfig, locale: Locale) -> Vec<(&'static str,
     let pick = |de: &'static str, en: &'static str| if is_de { de } else { en };
     let storage = &cfg.storage;
     let mut facts = Vec::new();
+    let sftp_server = (storage.kind() == StorageKind::Sftp).then(|| storage.sftp_address());
     let addresses = [
         (pick("NAS-Freigabe", "NAS share"), &storage.smb_unc),
         ("S3 Endpoint", &storage.s3_endpoint),
         ("S3 Bucket", &storage.s3_bucket),
+        (pick("SFTP-Server", "SFTP server"), &sftp_server),
+        (
+            pick("SFTP-Serverschlüssel", "SFTP server key"),
+            &storage.sftp_host_key,
+        ),
     ];
     for (label, value) in addresses {
         if let Some(value) = value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {

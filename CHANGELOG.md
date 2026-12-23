@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Alerts to Microsoft Teams, Slack and Discord (Beta) (`db2worm-notify`, `db2worm-daemon`, `db2worm-watch`):** Enter the webhook link of a channel in the existing webhook field. DB2WORM recognizes the service by the link and sends a message in its format. Before, every webhook received the same general format, which Teams and Discord cannot show. The settings and the setup wizard explain how to get the link, the test names the services, and a rejected link gets a clear message with the next step. Old Teams links (`webhook.office.com`), which Microsoft switched off in May 2026, are named as such.
+- **SFTP as Storage Target (Beta) (`db2worm-storage`, `db2worm-daemon`, `db2worm-restore`):** Backups can be stored on a server with SFTP and restored from there, in the web interface, on a standby server and with `db2worm-restore --sftp-host`. SFTP cannot lock files, so the interface says that these backups are not protected against deletion and never shows them as protected. The key of the server has to be confirmed once; without it, or when it changes, no login is sent. Login with a password or an Ed25519 or ECDSA key, not with RSA keys. Interrupted uploads continue where they stopped. `db2worm-watch` cannot check SFTP targets yet.
 - **Beta Label (`db2worm-daemon`):** Features that are built in but not fully supported yet carry a "Beta" label in the interface and are listed under "Beta Features" in the README.
 
 ### Changed

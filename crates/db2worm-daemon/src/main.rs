@@ -9,7 +9,7 @@ use db2worm_daemon::{
     DEFAULT_FULL_SAMPLE_MIB, DEFAULT_PROJECTED_DB_GB, DEFAULT_SAMPLE_MIB,
     DEFAULT_SUPPORT_WINDOW_DAYS, DaemonConfig, ExclusiveRunLock, JobExecutionOptions,
     MAX_SUPPORT_BUNDLE_JSON_BYTES, OperatingMode, RecoverySheetFormat, ScheduledAction,
-    SecretSource, ServiceLogMakeWriter, SupportBundleOptions, TeeStderrLogMakeWriter,
+    SecretSource, ServiceLogMakeWriter, StorageKind, SupportBundleOptions, TeeStderrLogMakeWriter,
     UPLOAD_AB_BENCHMARK_AUTO_MIB, anchor_relative_data_dir, archive_postgres_wal_segment,
     build_daemon_runtime, clear_admin_token_in_vault, collect_daemon_status,
     default_benchmark_profiles, execute_named_backup_job_with_override,
@@ -526,7 +526,7 @@ fn derive_config_error_next_step(err: &db2worm_daemon::ConfigError, _locale: Loc
                 || lower.contains("s3_")
                 || lower.contains("storage")
             {
-                "Configure a single valid target under `[storage]` (`smb_unc`, `s3_endpoint` + `s3_bucket`, or `local_path`) and comment out unused target keys, then run `db2wormd doctor`.".to_string()
+                "Configure a single valid target under `[storage]` (`smb_unc`, `s3_endpoint` + `s3_bucket`, `sftp_host` + `sftp_username`, or `local_path`) and comment out unused target keys, then run `db2wormd doctor`.".to_string()
             } else if lower.contains("hour")
                 || lower.contains("minute")
                 || lower.contains("weekday")
@@ -1110,12 +1110,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                     cfg.storage.worm_lock_days
                 );
             }
-            let smb_active = cfg.storage.local_path.is_none()
-                && cfg
-                    .storage
-                    .s3_endpoint
-                    .as_deref()
-                    .is_none_or(|e| e.trim().is_empty());
+            let smb_active = cfg.storage.kind() == StorageKind::Smb;
             let smb_pw = if smb_active {
                 resolve_secret_checked(&cfg.data_dir, "DB2WORM_SMB_PASSWORD")
                     .map_err(|err| format_vault_access_hint(&cfg.data_dir, &err))?
@@ -1373,12 +1368,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 check_b.storage.smb_transport_encryption = enc_override;
                 check_b.validate_smb_transport_policy()?;
             }
-            let smb_active = cfg.storage.local_path.is_none()
-                && cfg
-                    .storage
-                    .s3_endpoint
-                    .as_deref()
-                    .is_none_or(|e| e.trim().is_empty());
+            let smb_active = cfg.storage.kind() == StorageKind::Smb;
             let smb_pw = if smb_active {
                 resolve_secret_checked(&cfg.data_dir, "DB2WORM_SMB_PASSWORD")
                     .map_err(|err| format_vault_access_hint(&cfg.data_dir, &err))?

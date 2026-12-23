@@ -2446,7 +2446,10 @@ fn is_retryable_smb_upload_error(err: &StorageError, during_resume_open: bool) -
         | StorageError::RemoteManifestInvalid { .. }
         | StorageError::CircuitBreakerTripped { .. }
         | StorageError::Core(_)
-        | StorageError::S3(_) => false,
+        | StorageError::S3(_)
+        | StorageError::Sftp(_)
+        | StorageError::SftpHostKeyUnconfirmed { .. }
+        | StorageError::SftpHostKeyChanged { .. } => false,
         StorageError::InUse { .. } => during_resume_open,
         StorageError::Io(io_err) => {
             if matches!(
@@ -2623,7 +2626,10 @@ fn is_probe_fatal_error(err: &StorageError) -> bool {
         | StorageError::RemoteManifestInvalid { .. }
         | StorageError::CircuitBreakerTripped { .. }
         | StorageError::Core(_)
-        | StorageError::S3(_) => true,
+        | StorageError::S3(_)
+        | StorageError::Sftp(_)
+        | StorageError::SftpHostKeyUnconfirmed { .. }
+        | StorageError::SftpHostKeyChanged { .. } => true,
         StorageError::Io(io_err) => {
             if matches!(
                 io_err.kind(),

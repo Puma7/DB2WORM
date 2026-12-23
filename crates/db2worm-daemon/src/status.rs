@@ -11,7 +11,9 @@ use db2worm_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::benchmark::CompressionBenchmarkStore;
-use crate::config::{DaemonConfig, OperatingMode, PostgreSqlBackupMode, is_loopback_bind};
+use crate::config::{
+    DaemonConfig, OperatingMode, PostgreSqlBackupMode, StorageKind, is_loopback_bind,
+};
 use crate::config_history::list_config_snapshots;
 use crate::executor::load_worm_probe_state;
 use crate::health_verdict::{
@@ -651,7 +653,10 @@ where
 {
     let (summaries, on_target, active_backup_count, storage_used_bytes, last_restore_test) =
         if let Some(store) = catalog_store {
-            let summaries = store.database_summaries()?;
+            let mut summaries = store.database_summaries()?;
+            for s in &mut summaries {
+                s.worm_level = cfg.storage.shown_worm_level(s.worm_level);
+            }
             // Backups on an earlier target do not protect the databases on this one.
             let on_target = store.database_summaries_for_target(Some(&cfg.storage.target_id))?;
             let (cnt, used) = store.active_storage_totals()?;
@@ -725,6 +730,8 @@ where
     {
         let bucket = cfg.storage.s3_bucket.as_deref().unwrap_or("-");
         format!("s3:{s3}/{bucket}/{}", cfg.storage.subdir)
+    } else if cfg.storage.kind() == StorageKind::Sftp {
+        format!("sftp:{}/{}", cfg.storage.sftp_address(), cfg.storage.subdir)
     } else if let Some(unc) = cfg
         .storage
         .smb_unc
@@ -783,12 +790,7 @@ where
         .map(|s| summary_to_status_row(s, locale))
         .collect();
     let worm_locked_estimate_bytes = worm_proj.estimate.estimated_locked_bytes;
-    let smb_streaming = if cfg.storage.local_path.is_none()
-        && cfg
-            .storage
-            .s3_endpoint
-            .as_deref()
-            .is_none_or(|e| e.trim().is_empty())
+    let smb_streaming = if cfg.storage.kind() == StorageKind::Smb
         && cfg
             .storage
             .smb_unc

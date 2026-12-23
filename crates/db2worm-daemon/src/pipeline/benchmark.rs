@@ -443,12 +443,14 @@ pub fn upload_target_key(storage: &StorageTargetConfig) -> String {
             .filter(|v| !v.is_empty())
             .map(str::to_string)
     };
-    // Same precedence as when the storage is opened: local folder, S3, SMB3.
+    // Same precedence as when the storage is opened: local folder, S3, SFTP, SMB3.
     let target = if let Some(path) = &storage.local_path {
         format!("local|{}", path.display())
     } else if let Some(endpoint) = filled(&storage.s3_endpoint) {
         let bucket = filled(&storage.s3_bucket).unwrap_or_default();
         format!("s3|{}|{bucket}", endpoint.to_ascii_lowercase())
+    } else if storage.kind() == StorageKind::Sftp {
+        format!("sftp|{}", storage.sftp_address())
     } else {
         let unc = filled(&storage.smb_unc).unwrap_or_default();
         format!("smb3|{}", unc.replace('/', "\\").to_lowercase())
@@ -871,15 +873,7 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
     let rel_a = join_rel(&probe_dir, &format!("db2worm_speedtest_{op_id}_a.part"));
     let rel_b = join_rel(&probe_dir, &format!("db2worm_speedtest_{op_id}_b.part"));
 
-    let is_local = cfg.storage.local_path.is_some();
-    let is_s3 = !is_local
-        && cfg
-            .storage
-            .s3_endpoint
-            .as_deref()
-            .is_some_and(|e| !e.trim().is_empty());
-
-    if !is_local && !is_s3 {
+    if cfg.storage.kind() == StorageKind::Smb {
         let unc = cfg.storage.smb_unc.as_deref().ok_or_else(|| {
             PipelineError::InvalidStorageConfig("Configure `storage.smb_unc`.".to_string())
         })?;
@@ -1018,7 +1012,12 @@ pub async fn run_storage_ab_upload_benchmark_with_options(
         let _ = backend.close().await;
         return Err(PipelineError::Storage(err));
     }
-    let backend_kind = if is_s3 { "s3" } else { "local" }.to_string();
+    let backend_kind = match cfg.storage.kind() {
+        StorageKind::S3 => "s3",
+        StorageKind::Sftp => "sftp",
+        StorageKind::Local | StorageKind::Smb => "local",
+    }
+    .to_string();
 
     let run_generic = |rel: String, label: String| {
         let payload_ref = payload_path.clone();

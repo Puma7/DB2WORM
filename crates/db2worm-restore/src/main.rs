@@ -30,7 +30,7 @@ use db2worm_restore::{
 };
 use db2worm_storage::{
     DEFAULT_S3_MULTIPART_PART_BYTES, LocalStorageBackend, S3Config, S3ObjectLockBackend,
-    Smb3Config, Smb3StorageBackend, StorageBackend,
+    SftpConfig, SftpStorageBackend, Smb3Config, Smb3StorageBackend, StorageBackend,
 };
 use tracing::{error, info, warn};
 
@@ -66,6 +66,26 @@ struct Cli {
     /// Optional custom PEM CA certificate bundle for private-CA HTTPS S3 endpoints.
     #[arg(long, global = true, env = "DB2WORM_S3_CA_CERT")]
     s3_ca_cert: Option<PathBuf>,
+    /// SFTP server (beta): name or IP address.
+    #[arg(long, global = true)]
+    sftp_host: Option<String>,
+    #[arg(long, global = true, default_value_t = db2worm_storage::DEFAULT_SFTP_PORT)]
+    sftp_port: u16,
+    #[arg(long, global = true)]
+    sftp_user: Option<String>,
+    /// Folder on the SFTP server that holds `--subdir`. Without it, the folder after the login.
+    #[arg(long, global = true, default_value = "")]
+    sftp_path: String,
+    /// Fingerprint of the server key (`SHA256:...`). Without it nothing is sent and the error names
+    /// the key that the server shows.
+    #[arg(long, global = true)]
+    sftp_host_key: Option<String>,
+    /// File containing the SFTP password, or the passphrase of an encrypted key (or set env `DB2WORM_SFTP_PASSWORD`).
+    #[arg(long, global = true)]
+    sftp_password_file: Option<PathBuf>,
+    /// File containing the private key, Ed25519 or ECDSA (or set env `DB2WORM_SFTP_PRIVATE_KEY`).
+    #[arg(long, global = true)]
+    sftp_key_file: Option<PathBuf>,
     #[arg(long, global = true, default_value = "DB2WORM")]
     subdir: String,
 
@@ -308,6 +328,28 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             ca_cert_path: cli.s3_ca_cert,
             outage_tolerance_secs: db2worm_storage::DEFAULT_OUTAGE_TOLERANCE_SECS,
         })?)
+    } else if let Some(host) = cli.sftp_host {
+        let username = cli
+            .sftp_user
+            .ok_or("--sftp-user is required with --sftp-host")?;
+        let password = load_secret(cli.sftp_password_file.as_ref(), "DB2WORM_SFTP_PASSWORD")?;
+        let private_key = load_secret(cli.sftp_key_file.as_ref(), "DB2WORM_SFTP_PRIVATE_KEY")?;
+        if cli.sftp_host_key.is_some() && password.is_none() && private_key.is_none() {
+            return Err("--sftp-password-file, --sftp-key-file, DB2WORM_SFTP_PASSWORD or DB2WORM_SFTP_PRIVATE_KEY is required".into());
+        }
+        Box::new(
+            SftpStorageBackend::connect(&SftpConfig {
+                host,
+                port: cli.sftp_port,
+                username,
+                base_path: cli.sftp_path,
+                password,
+                private_key,
+                host_key: cli.sftp_host_key,
+                outage_tolerance_secs: db2worm_storage::DEFAULT_OUTAGE_TOLERANCE_SECS,
+            })
+            .await?,
+        )
     } else if let Some(unc) = cli.smb_unc {
         let user = cli
             .smb_user
@@ -316,7 +358,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             .ok_or("DB2WORM_SMB_PASSWORD env var or --smb-password-file is required")?;
         Box::new(Smb3StorageBackend::connect(&Smb3Config::new(unc, user, pass)).await?)
     } else {
-        return Err("Specify --local-dir, --s3-endpoint, or --smb-unc".into());
+        return Err("Specify --local-dir, --s3-endpoint, --sftp-host, or --smb-unc".into());
     };
 
     let report = reconstruct_all_timelines_with_diagnostics(backend.as_ref(), &cli.subdir).await?;
@@ -2411,6 +2453,59 @@ mod tests {
             script.contains(&format!("DISK = N'{}", absolute.display())),
             "{script}"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn prepare_reads_a_backup_from_an_sftp_server() {
+        let Some(server) = db2worm_storage::openssh_test_server::OpenSshServer::start() else {
+            return;
+        };
+        let tmp = tempdir().unwrap();
+        let archive = tmp.path().join("shop_FULL_raw.bak");
+        std::fs::write(&archive, b"RAW_MSSQL_NATIVE_BACKUP_BYTES").unwrap();
+        let (sha, len) = db2worm_core::sha256_file(&archive).unwrap();
+        let mut manifest = mssql_full_manifest("shop", "shop_FULL_raw.bak", Utc::now());
+        manifest.archive_sha256 = sha;
+        manifest.archive_size_bytes = len;
+        manifest.original_size_bytes = len;
+        let backend = SftpStorageBackend::connect(&server.config()).await.unwrap();
+        db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &archive, &manifest)
+            .await
+            .unwrap();
+
+        // Copied from an editor or a password manager, the last line break is often missing.
+        let key_file = tmp.path().join("key");
+        std::fs::write(&key_file, server.private_key.trim_end()).unwrap();
+        let out = tmp.path().join("out");
+        let (port, folder) = (server.port.to_string(), server.data_dir());
+        let restore = async |extra: &[&str]| {
+            let mut args = vec![
+                "db2worm-restore",
+                "--sftp-host",
+                "127.0.0.1",
+                "--sftp-port",
+                &port,
+                "--sftp-user",
+                &server.username,
+                "--sftp-path",
+                folder.to_str().unwrap(),
+            ];
+            args.extend(extra);
+            args.extend(["prepare", "--database", "shop", "--output-dir"]);
+            args.push(out.to_str().unwrap());
+            run(Cli::try_parse_from(args).unwrap(), OperationId::new())
+                .await
+                .map_err(|err| err.to_string())
+        };
+        let key_arg = ["--sftp-key-file", key_file.to_str().unwrap()];
+        let err = restore(&key_arg).await.unwrap_err();
+        assert!(err.contains(&server.host_key), "{err}");
+        let host_key_arg = ["--sftp-host-key", server.host_key.as_str()];
+        let err = restore(&host_key_arg).await.unwrap_err();
+        assert!(err.contains("--sftp-key-file"), "{err}");
+        restore(&[key_arg, host_key_arg].concat()).await.unwrap();
+        assert!(out.join("restore.sql").is_file());
     }
 
     #[tokio::test]
