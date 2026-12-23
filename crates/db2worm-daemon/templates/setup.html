@@ -1686,10 +1686,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     document.getElementById(prefix + '-finish')?.classList.toggle('hidden', cur < total);
   }
 
-  const HAS_ALERT_CHANNELS = {% if has_alert_channels %}true{% else %}false{% endif %};
+  const HAS_EMAIL_ALERTS = {% if has_email_alerts %}true{% else %}false{% endif %};
   function updateNoAlertsNote(prefix) {
     const isEmpty = function (id) { return !document.getElementById(prefix + id).value.trim(); };
-    const isSilent = !HAS_ALERT_CHANNELS && isEmpty('_tg_chat') && isEmpty('_webhooks');
+    const isSilent = !HAS_EMAIL_ALERTS && isEmpty('_tg_chat') && isEmpty('_webhooks');
     document.getElementById(prefix + '-no-alerts').classList.toggle('hidden', !isSilent);
   }
 

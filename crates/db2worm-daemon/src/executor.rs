@@ -1639,16 +1639,25 @@ async fn report_tailscale_warnings(cfg: &DaemonConfig, op_id: OperationId, warni
 
 /// Alerts when a transfer that is under way still goes through a relay, and closes the alert once
 /// the link is direct.
+///
+/// The end of the transfer cancels the caller. The alert goes on in its own task, because a message
+/// that went out without a note in the alert state would be sent again with the next transfer.
 pub(crate) async fn report_relay_during_transfer(
     cfg: &DaemonConfig,
     op_id: OperationId,
     warnings: &[String],
 ) {
     let relayed = warnings_with(warnings, RELAY_WARNING);
-    if relayed.is_empty() {
-        clear_derp_relay_warning_alert(cfg, op_id).await;
-    } else {
-        dispatch_derp_relay_warning_alert(cfg, op_id, &relayed).await;
+    let cfg = cfg.clone();
+    let alert = tokio::spawn(async move {
+        if relayed.is_empty() {
+            clear_derp_relay_warning_alert(&cfg, op_id).await;
+        } else {
+            dispatch_derp_relay_warning_alert(&cfg, op_id, &relayed).await;
+        }
+    });
+    if let Err(err) = alert.await {
+        tracing::warn!(operation_id = %op_id, error = %err, "relay alert failed");
     }
 }
 
@@ -3403,8 +3412,17 @@ pub async fn execute_standby_mirror_task(
     force_verify: bool,
     op_id: OperationId,
 ) -> StandbyTaskRunSummary {
-    execute_standby_mirror_task_with_progress(cfg, catalog, task_id, force_verify, op_id, None)
-        .await
+    // Only the handle knows when bytes move, and without that nobody hears about a slow relay.
+    let progress = crate::JobProgressHandle::detached(op_id, ScheduledAction::RestoreTest);
+    execute_standby_mirror_task_with_progress(
+        cfg,
+        catalog,
+        task_id,
+        force_verify,
+        op_id,
+        Some(progress),
+    )
+    .await
 }
 
 /// Same as [`execute_standby_mirror_task`], with live phase/PID/staging reporting and race-free
@@ -4766,6 +4784,44 @@ mod tests {
         report_relay_during_transfer(&cfg, op_id, &relayed).await;
         report_tailscale_warnings(&cfg, op_id, &[]).await;
         assert!(!has_alert());
+    }
+
+    #[tokio::test]
+    async fn a_relay_alert_is_finished_although_the_transfer_ends() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.notify.allow_insecure_local_urls = true;
+        cfg.notify.webhook_urls = vec![format!("http://{}/", listener.local_addr().unwrap())];
+        let op_id = OperationId::new();
+        let relayed = [format!("Peer is currently {RELAY_WARNING} 'fra'")];
+        let mut receiver = tokio::select! {
+            () = report_relay_during_transfer(&cfg, op_id, &relayed) => panic!("nobody answered"),
+            receiver = listener.accept() => receiver.unwrap().0,
+        };
+        let mut request = [0_u8; 4096];
+        assert!(receiver.read(&mut request).await.unwrap() > 0);
+        receiver
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        // The next alert waits for the one that is still under way.
+        let _guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
+        let state = AlertState::load(&dir.path().join("daemon_alert_state.json")).unwrap();
+        assert!(state.scoped.contains_key("tailscale.derp"));
+    }
+
+    #[test]
+    fn a_run_from_the_command_line_knows_when_bytes_move() {
+        let progress =
+            crate::JobProgressHandle::detached(OperationId::new(), ScheduledAction::RestoreTest);
+        assert!(!progress.is_transferring());
+        progress.update_transfer_progress(db2worm_storage::TransferDirection::Download, 50, 100);
+        assert!(progress.is_transferring());
     }
 
     #[tokio::test]

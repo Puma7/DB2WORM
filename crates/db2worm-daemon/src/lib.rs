@@ -709,6 +709,17 @@ pub struct JobProgressHandle {
 }
 
 impl JobProgressHandle {
+    /// For a run that no [`JobCoordinator`] knows, such as one from the command line.
+    pub(crate) fn detached(op_id: OperationId, action: ScheduledAction) -> Self {
+        let entry = BackgroundJobStatus::new_queued(op_id, action, None, None, false);
+        Self {
+            op_id,
+            jobs: Arc::new(Mutex::new(HashMap::from([(op_id.to_string(), entry)]))),
+            cancel: JobCancelHandle::new(),
+            log_deferral: None,
+        }
+    }
+
     fn with_log_deferral(mut self, deferral: Option<LogDeferral>) -> Self {
         self.log_deferral = deferral;
         self
