@@ -5,10 +5,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Encrypted LZLab Archives (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, `db2worm-restore`):** A job with the format `LZLab (.lzl)` can now be encrypted, with the password it would use for 7-Zip. LZLab encrypts every 4 MiB block with AES-256-GCM under a random key per archive and derives the wrapping key with Argon2id. Recovery key check, recovery sheet, previous passwords, restore test, hotspare and `db2worm-restore` work as with 7-Zip, and repair needs no password. **Update hotspare, restore and watcher machines first:** older versions reject the manifest of an encrypted `.lzl` backup. 7-Zip stays the default. The LZLab format has not had an external cryptographic review yet.
+
+### Changed
+- **Compression Benchmark Encrypts LZLab Too (`db2worm-daemon`):** With encryption on, the LZLab rows are now measured encrypted, like the 7-Zip rows.
+
 ## [1.0.0-rc.29] - 2026-12-23
 
 ### Added
-- **Encrypted LZLab Archives (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, `db2worm-restore`):** A job with the format `LZLab (.lzl)` can now be encrypted, with the password it would use for 7-Zip. LZLab encrypts every 4 MiB block with AES-256-GCM under a random key per archive and derives the wrapping key with Argon2id. Recovery key check, recovery sheet, previous passwords, restore test, hotspare and `db2worm-restore` work as with 7-Zip, and repair needs no password. **Update hotspare, restore and watcher machines first:** older versions reject the manifest of an encrypted `.lzl` backup. 7-Zip stays the default. The LZLab format has not had an external cryptographic review yet.
 - **Minimum Lock Period in the Watcher (`db2worm-watch`):** `--min-worm-lock-days` / `DB2WORM_MIN_WORM_LOCK_DAYS` sets the shortest acceptable WORM lock on the watcher itself. On S3 it compares the live lock with the upload time recorded by the storage and raises an alarm if new backups are locked for a shorter time, even if the manifest says the same. On a NAS, backups must stay locked until the minimum and the date in the manifest have passed; the watcher cannot read the end date there. Existing S3 backups with a shorter lock are reported until they are older than the minimum.
 - **Confirmation and Alert for a Weaker WORM Lock (`db2worm-daemon`):** Lowering the lock period, or changing S3 from Compliance to Governance, now needs a confirmation in the settings and the setup wizard once backups exist. A critical alert goes out over the channels configured before the change, also when an older configuration is restored in the web UI. Changes made directly in `db2worm.toml` or with `db2wormd config rollback` are not reported.
 - **Alert When the Main Server Goes Silent (`db2worm-daemon`):** A standby server stayed green when no new backups arrived. It now learns the usual rhythm from the stored backups. If the longest gap of the last week is exceeded by half (at least 6 hours), the overview turns red and a notification goes out. In a `*` mirror, one database that stays silent for two weeks while others still get backups counts as removed.
@@ -31,7 +36,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Installation test (CI):** Every change is installed, used, upgraded and removed on a machine with real systemd.
 
 ### Changed
-- **Compression Benchmark Encrypts LZLab Too (`db2worm-daemon`):** With encryption on, the LZLab rows are now measured encrypted, like the 7-Zip rows.
 - **Integrity Check After Every New Full Backup (`db2worm-daemon`):** The standby wizard always entered 03:00 for `DBCC CHECKDB`, even with the field cleared. A full backup that arrived later was checked a night late, and the old one was downloaded again. Blank now means "after every new full backup" and is the default. Existing mirrors keep their hour.
 - **Job Form (`db2worm-daemon`):** The form opens at the top of the page and asks for server, databases, time and destination. Everything optional follows below. The database size is labelled as the size before compression, and the form says that DIFF and LOG backups only run in production.
 - **Reserve on the Local Drive (`db2worm-daemon`):** The field "Min Free Local Drive" is now called a reserve and explains that DB2WORM adds the space for the backup itself. The value and its effect are unchanged.
