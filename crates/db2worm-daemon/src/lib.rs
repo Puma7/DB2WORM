@@ -802,8 +802,9 @@ impl JobProgressHandle {
         self.with_recorder(|recorder| recorder.begin_side_step(phase));
     }
 
-    pub(crate) fn end_side_step(&self, phase: &str) {
-        self.with_recorder(|recorder| recorder.end_side_step(phase));
+    /// Ends a step that is over before the next phase begins.
+    pub(crate) fn end_step(&self, phase: &str) {
+        self.with_recorder(|recorder| recorder.end_step(phase));
     }
 
     pub fn set_staging_dir(&self, dir: Option<PathBuf>) {
@@ -3280,7 +3281,7 @@ mod watermark_tests {
                     1,
                     2,
                 );
-                progress.end_side_step(run_profile::PHASE_LOCAL_COPY);
+                progress.end_step(run_profile::PHASE_LOCAL_COPY);
                 // Long enough for the first load sample.
                 tokio::time::sleep(Duration::from_millis(700)).await;
                 let live = state

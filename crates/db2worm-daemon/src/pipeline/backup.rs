@@ -1,5 +1,5 @@
 use super::*;
-use crate::run_profile::PHASE_LOCAL_COPY;
+use crate::run_profile::{PHASE_LOCAL_COPY, PHASE_UPLOADING, PHASE_VERIFYING_REMOTE};
 
 /// Optional RAII guard that removes a staging directory on error ONLY while armed and no
 /// irreplaceable regular `LOG` commit hook has fired. Sharing `committed` via `Arc<AtomicBool>`
@@ -629,6 +629,14 @@ pub async fn execute_backup_pipeline_with_options(
         ));
     }
 
+    // PostgreSQL adds WAL, the manifest and further tablespaces beside the main file.
+    let native_total_bytes = produced
+        .sidecar_files
+        .iter()
+        .filter_map(|sidecar| std::fs::metadata(sidecar).ok())
+        .fold(produced.original_size_bytes, |sum, file| {
+            sum.saturating_add(file.len())
+        });
     let (
         archive_file_name,
         local_archive_path,
@@ -843,12 +851,6 @@ pub async fn execute_backup_pipeline_with_options(
             })?;
             // Layer 2 DiskGuard: verify remaining free disk space against the *actual* native
             // `.bak`/`.dump` size BEFORE 7-Zip starts writing the sibling archive.
-            let mut native_total_bytes = produced.original_size_bytes;
-            for sc in &produced.sidecar_files {
-                if let Ok(m) = std::fs::metadata(sc) {
-                    native_total_bytes = native_total_bytes.saturating_add(m.len());
-                }
-            }
             let comp_required = required_compression_staging_bytes(
                 native_total_bytes,
                 produced.backup_kind,
@@ -964,7 +966,7 @@ pub async fn execute_backup_pipeline_with_options(
         p.add_step_bytes(&["hashing_source"], produced.original_size_bytes);
         p.add_step_bytes(
             &["compressing", "compressing_and_verifying"],
-            produced.original_size_bytes,
+            native_total_bytes,
         );
     }
 
@@ -1238,23 +1240,32 @@ pub async fn execute_backup_pipeline_with_options(
     let upload_started = Instant::now();
     let progress_cb =
         make_transfer_progress_callback(opts.progress.as_ref(), manifest.archive_file_name.clone());
-    let upload = with_live_network_path(
-        opts.progress.as_ref(),
-        NETWORK_PATH_INTERVAL,
-        || observe_network_path(cfg),
-        with_live_transport_badge(
-            backend,
+    let upload = async {
+        let uploaded = with_live_network_path(
             opts.progress.as_ref(),
-            upload_backup_atomic_with_progress(
+            NETWORK_PATH_INTERVAL,
+            || observe_network_path(cfg),
+            with_live_transport_badge(
                 backend,
-                &cfg.storage.subdir,
-                &local_archive_path,
-                &manifest,
-                &upload_opts,
-                progress_cb,
+                opts.progress.as_ref(),
+                upload_backup_atomic_with_progress(
+                    backend,
+                    &cfg.storage.subdir,
+                    &local_archive_path,
+                    &manifest,
+                    &upload_opts,
+                    progress_cb,
+                ),
             ),
-        ),
-    );
+        )
+        .await;
+        // The local copy may still be running; its time does not belong to the upload.
+        if let Some(ref p) = opts.progress {
+            p.end_step(PHASE_UPLOADING);
+            p.end_step(PHASE_VERIFYING_REMOTE);
+        }
+        uploaded
+    };
     // The second copy runs beside the upload and does not depend on it: when the NAS fails, this
     // copy is the backup that is left.
     let local_copy = async {
@@ -1273,7 +1284,7 @@ pub async fn execute_backup_pipeline_with_options(
         )
         .await;
         if let Some(ref p) = opts.progress {
-            p.end_side_step(PHASE_LOCAL_COPY);
+            p.end_step(PHASE_LOCAL_COPY);
             if copied.is_ok() {
                 p.add_step_bytes(&[PHASE_LOCAL_COPY], stored_bytes);
             }

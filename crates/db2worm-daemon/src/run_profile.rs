@@ -33,8 +33,8 @@ pub const PHASE_SQL_VERIFY: &str = "sql_verify";
 /// Alerts and other work after the last database.
 const PHASE_FINISHING: &str = "finishing";
 const PHASE_PREFLIGHT: &str = "preflight";
-const PHASE_UPLOADING: &str = "uploading";
-const PHASE_VERIFYING_REMOTE: &str = "verifying_remote";
+pub const PHASE_UPLOADING: &str = "uploading";
+pub const PHASE_VERIFYING_REMOTE: &str = "verifying_remote";
 
 /// CPU in percent of the whole server and memory in bytes of a group of processes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
@@ -248,7 +248,8 @@ impl Recording {
             if step.phase == phase && step.database == self.database {
                 return;
             }
-            step.end_ms = Some(now_ms);
+            // `end_step` may have closed it already.
+            step.end_ms.get_or_insert(now_ms);
         }
         self.current = self.profile.steps.len();
         self.push_step(phase, now_ms);
@@ -282,7 +283,7 @@ impl Recording {
         }
     }
 
-    fn end_side_step(&mut self, phase: &str, now_ms: u64) {
+    fn end_step(&mut self, phase: &str, now_ms: u64) {
         if let Some(step) = self
             .profile
             .steps
@@ -423,8 +424,8 @@ impl RunRecorder {
         self.lock().push_step(phase, self.now_ms());
     }
 
-    pub(crate) fn end_side_step(&self, phase: &str) {
-        self.lock().end_side_step(phase, self.now_ms());
+    pub(crate) fn end_step(&self, phase: &str) {
+        self.lock().end_step(phase, self.now_ms());
     }
 
     /// Adds the amount of data to the latest step of the current database with one of `phases`.
@@ -660,7 +661,9 @@ mod tests {
         r.on_transfer(TransferDirection::Upload, 50);
         r.on_transfer(TransferDirection::Download, 55);
         r.on_transfer(TransferDirection::VerifyRead, 60);
-        r.end_side_step(PHASE_LOCAL_COPY, 65);
+        // The read-back ends before the slower local copy.
+        r.end_step(PHASE_VERIFYING_REMOTE, 63);
+        r.end_step(PHASE_LOCAL_COPY, 65);
         r.set_database(None, 70);
         r.finish("completed", 80);
         let a = Some("a");
@@ -672,7 +675,7 @@ mod tests {
                 ("sql_backup", a, 20, Some(40)),
                 ("uploading", a, 40, Some(60)),
                 ("local_copy", a, 45, Some(65)),
-                ("verifying_remote", a, 60, Some(70)),
+                ("verifying_remote", a, 60, Some(63)),
                 ("finishing", None, 70, Some(80)),
             ]
         );
