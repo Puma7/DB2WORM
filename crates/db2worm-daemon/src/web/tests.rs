@@ -1082,8 +1082,8 @@ async fn lzlab_web_api_settings_jobs_and_estimate_roundtrip() {
     assert_eq!(snap.lzlab.binary_path.as_deref(), Some(mock_bin.as_path()));
     assert_eq!(snap.lzlab.expected_sha256.as_deref(), Some(pin.as_str()));
 
-    // 4. `/backup-jobs/save` accepts Path 1 (encrypted 7-Zip + .lzf K32), rejects encrypted `.lzl`,
-    //    and accepts Path 2 (unencrypted `.lzl` lean L2 + `.lzr` K32)
+    // 4. `/backup-jobs/save` accepts encrypted 7-Zip + `.lzf` K32 and `.lzl` + `.lzr` K32,
+    //    encrypted or not
     let path1_resp = client
         .post(format!("{base}/backup-jobs/save"))
         .header(header::ORIGIN, &base)
@@ -1111,13 +1111,13 @@ async fn lzlab_web_api_settings_jobs_and_estimate_roundtrip() {
     assert_eq!(jobs[0].compression.recovery_parity_k, Some(32));
     assert!(jobs[0].compression.encrypt);
 
-    let blocked_lzl = client
+    let encrypted_lzl = client
         .post(format!("{base}/backup-jobs/save"))
         .header(header::ORIGIN, &base)
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(encode_form(&[
             ("csrf_token", csrf.as_str()),
-            ("name", "Blocked Encrypted Lzl"),
+            ("name", "Encrypted Lzl"),
             ("enabled", "true"),
             ("connection_id", "local-sql"),
             ("selection_mode", "selected"),
@@ -1130,15 +1130,13 @@ async fn lzlab_web_api_settings_jobs_and_estimate_roundtrip() {
         ]))
         .send()
         .await
-        .unwrap()
-        .text()
-        .await
         .unwrap();
-    assert!(
-        blocked_lzl.contains("encryption") || blocked_lzl.contains("LZLab"),
-        "encrypted .lzl job must be rejected with clear error"
-    );
-    assert_eq!(state.config_snapshot().jobs.len(), 1);
+    assert_eq!(encrypted_lzl.status(), StatusCode::OK);
+    let jobs = state.config_snapshot().jobs;
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[1].compression.format, ArchiveFormat::LzLab);
+    assert!(jobs[1].compression.encrypt);
+    assert_eq!(jobs[1].compression.password_env, "DB2WORM_7Z_PASSWORD");
 
     let path2_resp = client
         .post(format!("{base}/backup-jobs/save"))
@@ -1162,11 +1160,9 @@ async fn lzlab_web_api_settings_jobs_and_estimate_roundtrip() {
         .unwrap();
     assert_eq!(path2_resp.status(), StatusCode::OK);
     let jobs2 = state.config_snapshot().jobs;
-    assert_eq!(jobs2.len(), 2);
-    let lzl_job = jobs2
-        .iter()
-        .find(|j| j.compression.format == ArchiveFormat::LzLab)
-        .expect("LZLab job saved");
+    assert_eq!(jobs2.len(), 3);
+    let lzl_job = &jobs2[2];
+    assert_eq!(lzl_job.compression.format, ArchiveFormat::LzLab);
     assert_eq!(lzl_job.compression.lzlab_profile, LzLabProfile::Lean);
     assert_eq!(lzl_job.compression.lzlab_codec, LzLabCodec::ZstdFast1);
     assert_eq!(lzl_job.compression.lzlab_zstd_level, 2);

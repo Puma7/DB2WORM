@@ -356,9 +356,9 @@ where
         key_checks.push(resolve_entry(
             "DB2WORM_7Z_PASSWORD",
             if is_de {
-                "Archiv-Verschlüsselungsschlüssel (7-Zip AES-256)"
+                "Archiv-Verschlüsselungsschlüssel (AES-256, 7-Zip und LZLab)"
             } else {
-                "Archive encryption key (7-Zip AES-256)"
+                "Archive encryption key (AES-256, 7-Zip and LZLab)"
             },
         ));
     }

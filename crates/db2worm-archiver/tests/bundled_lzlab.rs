@@ -4,13 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use db2worm_archiver::recommended_auto_threads;
 use db2worm_archiver::{
-    ArchiveProgressHooks, LZLAB_LATEST_REVIEWED_VERSION, LzLabArchiver, LzLabConfig,
+    ArchiveProgressHooks, LZLAB_LATEST_REVIEWED_VERSION, LzLabArchiver, LzLabConfig, LzLabError,
     LzLabRecommendOptions,
 };
-#[cfg(unix)]
-use db2worm_archiver::{LzLabError, recommended_auto_threads};
-use db2worm_core::{LzLabCodec, LzLabProfile, sha256_file};
+use db2worm_core::{LzLabCodec, LzLabProfile, SecretString, sha256_file};
 
 fn vendor_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../vendor/lzlab")
@@ -70,6 +70,7 @@ async fn bundled_program_passes_the_contract_and_its_self_test() {
     assert_eq!((caps.cli, caps.exit_codes), (4, 2));
     assert!(caps.supports_adaptive() && caps.supports_hybrid() && caps.supports_pack_stream());
     assert!(caps.supports_plain() && caps.supports_utf16() && caps.reports_pack_receipt());
+    assert!(caps.supports_encryption());
 }
 
 #[tokio::test]
@@ -94,12 +95,14 @@ async fn lzl_archives_are_packed_repaired_and_unpacked() {
         let archive = dir.path().join(format!("{name}.lzl"));
         let parity = dir.path().join(format!("{name}.lzr"));
         let packed = lzlab
-            .pack_verified_with_codec(&source, &archive, &parity, profile, codec, 2, 32, &hooks)
+            .pack_verified_with_codec(
+                &source, &archive, &parity, profile, codec, 2, 32, None, &hooks,
+            )
             .await
             .unwrap();
         assert_eq!(packed.original_sha256, sha256, "{name}");
         assert!(packed.archive_size_bytes < size, "{name}");
-        // DB2WORM never asks for encryption, so the stable, unencrypted format is written.
+        // Without a password the unencrypted format is written.
         assert!(std::fs::read(&archive).unwrap().starts_with(b"LZLAB01"));
         lzlab
             .audit_archive(&archive, &parity, &sha256, &hooks)
@@ -138,6 +141,165 @@ async fn lzl_archives_are_packed_repaired_and_unpacked() {
             .unwrap();
         assert_eq!(unpacked.output_sha256, sha256, "{name}");
     }
+}
+
+#[tokio::test]
+async fn encrypted_lzl_archives_need_the_password_only_to_unpack() {
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = ArchiveProgressHooks::default();
+    let lzlab = bundled();
+    let (source, size, sha256) = sample_backup(dir.path());
+    let password = SecretString::new("Löwe 7 -- Archiv Größe!");
+    let wrong = SecretString::new("Löwe 7 -- Archiv Größe?");
+    let archive = dir.path().join("erp.lzl");
+    let parity = dir.path().join("erp.lzr");
+    let mut first = Vec::new();
+
+    for (profile, codec) in [
+        (LzLabProfile::Compact, LzLabCodec::Zstd),
+        (LzLabProfile::Utf16, LzLabCodec::Zstd),
+        (LzLabProfile::Hybrid, LzLabCodec::Zstd),
+        (LzLabProfile::Compact, LzLabCodec::Lz4),
+    ] {
+        let packed = lzlab
+            .pack_verified_with_codec(
+                &source,
+                &archive,
+                &parity,
+                profile,
+                codec,
+                2,
+                32,
+                Some(&password),
+                &hooks,
+            )
+            .await
+            .unwrap();
+        assert!(packed.encrypted);
+        assert_eq!(packed.original_sha256, sha256);
+        let bytes = std::fs::read(&archive).unwrap();
+        assert!(bytes.starts_with(b"LZLAB02"));
+        assert!(!bytes.windows(7).any(|w| w == b"Leipzig"));
+        // A new random key for every archive.
+        assert_ne!(bytes, first);
+        first = bytes;
+
+        // Checking and repairing work without the password.
+        let half = usize::try_from(packed.archive_size_bytes / 2).unwrap();
+        flip_byte(&archive, half);
+        let report = lzlab
+            .assess_archive(&archive, &parity, &packed.archive_sha256, &hooks)
+            .await
+            .unwrap();
+        assert_eq!(report.repairable, Some(true));
+        let out = dir.path().join("out.bak");
+        assert!(matches!(
+            lzlab
+                .unpack_verified_for_variant(
+                    &archive,
+                    &out,
+                    size,
+                    &sha256,
+                    None,
+                    Some(&password),
+                    &hooks
+                )
+                .await,
+            Err(LzLabError::DecryptionFailed)
+        ));
+        assert!(!out.exists());
+        let fixed = dir.path().join("fixed.lzl");
+        let repaired = lzlab
+            .repair_archive(&archive, &parity, &fixed, &packed.archive_sha256, &hooks)
+            .await
+            .unwrap();
+        assert_eq!(repaired.repaired_sha256, packed.archive_sha256);
+
+        for (candidate, opens) in [
+            (Some(&wrong), false),
+            (None, false),
+            (Some(&password), true),
+        ] {
+            let res = lzlab
+                .unpack_verified_for_variant(&fixed, &out, size, &sha256, None, candidate, &hooks)
+                .await;
+            assert_eq!(res.is_ok(), opens, "{res:?}");
+            assert_eq!(out.exists(), opens);
+            if candidate.is_some() && !opens {
+                assert!(matches!(res, Err(LzLabError::DecryptionFailed)));
+            }
+        }
+        for file in [&archive, &parity, &fixed, &out] {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn passwords_that_lzlab_would_read_differently_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, _, _) = sample_backup(dir.path());
+    for bad in ["", "two\nlines", "ends with return\r"] {
+        let res = bundled()
+            .pack_verified_with_codec(
+                &source,
+                &dir.path().join("a.lzl"),
+                &dir.path().join("a.lzr"),
+                LzLabProfile::Compact,
+                LzLabCodec::Zstd,
+                2,
+                32,
+                Some(&SecretString::new(bad)),
+                &ArchiveProgressHooks::default(),
+            )
+            .await;
+        assert!(
+            matches!(res, Err(LzLabError::InvalidPassword)),
+            "{bad:?}: {res:?}"
+        );
+        assert!(!dir.path().join("a.lzl").exists());
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_password_is_not_on_the_command_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let (source, size, sha256) = sample_backup(dir.path());
+    let (config, log) = recording(dir.path(), "");
+    let lzlab = LzLabArchiver::new(config).unwrap();
+    let password = SecretString::new("Visible-In-Ps-4711");
+    let hooks = ArchiveProgressHooks::default();
+    let archive = dir.path().join("erp.lzl");
+    lzlab
+        .pack_verified_with_codec(
+            &source,
+            &archive,
+            &dir.path().join("erp.lzr"),
+            LzLabProfile::Compact,
+            LzLabCodec::Zstd,
+            2,
+            32,
+            Some(&password),
+            &hooks,
+        )
+        .await
+        .unwrap();
+    lzlab
+        .unpack_verified_for_variant(
+            &archive,
+            &dir.path().join("out.bak"),
+            size,
+            &sha256,
+            None,
+            Some(&password),
+            &hooks,
+        )
+        .await
+        .unwrap();
+    let log = std::fs::read_to_string(log).unwrap();
+    assert_eq!(log.matches("--passphrase-stdin").count(), 2, "{log}");
+    assert!(!log.contains("4711"), "{log}");
 }
 
 #[tokio::test]
@@ -359,7 +521,7 @@ async fn automatic_threads_shrink_until_the_memory_limit_fits() {
     let plan = |config: LzLabConfig| async move {
         LzLabArchiver::new(config)
             .unwrap()
-            .plan_pack(LzLabProfile::Compact, LzLabCodec::Zstd, 2, size, 32)
+            .plan_pack(LzLabProfile::Compact, LzLabCodec::Zstd, 2, size, 32, false)
             .await
     };
 

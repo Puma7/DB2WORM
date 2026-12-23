@@ -975,6 +975,7 @@ impl LabSandbox {
                 lzl.label = "LZLab compact Zstd L2 +K32".to_string();
                 lzl.lzlab_profile = Some(db2worm_core::LzLabProfile::Compact);
                 lzl.lzlab_codec = Some(db2worm_core::LzLabCodec::Zstd);
+                lzl.can_encrypt = true;
                 lzl.parity_k = Some(32);
                 new_results.push(lzl);
                 let upload_speed = UploadSpeedEstimate {

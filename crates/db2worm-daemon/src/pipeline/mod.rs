@@ -295,6 +295,15 @@ async fn sync_verified_archive_durable(
     }
 }
 
+/// Repair data that LZLab writes next to its archive: `LZLR02` for encrypted, `LZLR01` for plain ones.
+pub(crate) const fn paired_recovery_format(encrypted: bool) -> RecoverySidecarFormat {
+    if encrypted {
+        RecoverySidecarFormat::Lzlr02
+    } else {
+        RecoverySidecarFormat::Lzlr01
+    }
+}
+
 /// Computes the initial per-object WORM lock expiry timestamp frozen at the moment the
 /// remote object is first uploaded to policy-backed WORM targets (e.g. Synology WriteOnce /
 /// QNAP SnapLock) where the storage backend does not expose a per-object retain-until API.

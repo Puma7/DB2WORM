@@ -958,7 +958,7 @@ async fn verify_or_repair_downloaded_archive(
                 )
                 .await
         }
-        RecoverySidecarFormat::Lzlr01 => {
+        RecoverySidecarFormat::Lzlr01 | RecoverySidecarFormat::Lzlr02 => {
             lzlab
                 .repair_archive(
                     local_archive,
@@ -1045,16 +1045,36 @@ async fn extract_verified_archive_step(
             on_phase: None,
             disk_floor: (hooks.disk_floor_bytes > 0).then_some((step_dir, hooks.disk_floor_bytes)),
         };
-        let unpack_res = lzlab
-            .unpack_verified_for_variant(
+        if manifest.encrypted && password.is_none() {
+            let _ = std::fs::remove_file(local_archive);
+            return Err(RestoreError::LzLab(LzLabError::InvalidConfig(format!(
+                "'{}' is encrypted and needs the archive password (DB2WORM_7Z_PASSWORD)",
+                manifest.archive_file_name
+            ))));
+        }
+        let unpack = |password| {
+            lzlab.unpack_verified_for_variant(
                 local_archive,
                 native_file,
                 manifest.original_size_bytes,
                 orig_sha,
                 manifest.effective_lzlab_variant(),
+                password,
                 &arch_hooks,
             )
-            .await;
+        };
+        let mut unpack_res = unpack(password.filter(|_| manifest.encrypted)).await;
+        // The SHA-256 of the archive is already verified here, so a failed decryption means a
+        // different password.
+        for previous in hooks.previous_passwords {
+            if !matches!(unpack_res, Err(LzLabError::DecryptionFailed)) {
+                break;
+            }
+            unpack_res = unpack(Some(previous)).await;
+            if unpack_res.is_ok() {
+                hooks.report_warning(&previous_password_warning(manifest));
+            }
+        }
         let _ = std::fs::remove_file(local_archive);
         match unpack_res {
             Ok(_) => Ok(()),
@@ -1090,10 +1110,7 @@ async fn extract_verified_archive_step(
                 .extract_archive_with_hooks(local_archive, step_dir, Some(previous), &arch_hooks)
                 .await;
             if retry.is_ok() {
-                hooks.report_warning(&format!(
-                    "Archive '{}' was opened with a previous archive password. Keep that password until the archive expires.",
-                    manifest.archive_file_name
-                ));
+                hooks.report_warning(&previous_password_warning(manifest));
             }
             extract_res = retry;
         }
@@ -1105,6 +1122,13 @@ async fn extract_verified_archive_step(
             Err(err) => Err(RestoreError::Archiver(err)),
         }
     }
+}
+
+fn previous_password_warning(manifest: &BackupManifest) -> String {
+    format!(
+        "Archive '{}' was opened with a previous archive password. Keep that password until the archive expires.",
+        manifest.archive_file_name
+    )
 }
 
 /// 7-Zip has no exit code of its own for a wrong password, but always names it in the message.
@@ -3321,6 +3345,7 @@ mod tests {
                 db2worm_core::LzLabCodec::Lz4,
                 2,
                 32,
+                None,
                 &ArchiveProgressHooks::default(),
             )
             .await
@@ -3440,6 +3465,7 @@ mod tests {
                 db2worm_core::LzLabCodec::Zstd,
                 2,
                 32,
+                None,
                 &ArchiveProgressHooks::default(),
             )
             .await
@@ -4633,5 +4659,144 @@ mod tests {
                 Err(RestoreError::InvalidTargetName(_))
             ));
         }
+    }
+
+    /// Changed, missing and wrong passwords for an encrypted `.lzl` archive, with the bundled
+    /// program.
+    #[cfg(all(target_arch = "x86_64", any(target_os = "linux", windows)))]
+    #[tokio::test]
+    async fn encrypted_lzl_opens_with_the_current_or_a_previous_password() {
+        use std::sync::Mutex as StdMutex;
+
+        use db2worm_core::{
+            LzLabProfile, MANIFEST_SCHEMA_VERSION_V2, RecoveryProtectionStatus,
+            RecoverySidecarMetadata,
+        };
+        use db2worm_storage::{
+            LocalStorageBackend, UploadOptions, upload_backup_atomic_with_options,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let program = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../vendor/lzlab")
+            .join(if cfg!(windows) {
+                "windows-x64/lzlab.exe"
+            } else {
+                "linux-x64/lzlab"
+            });
+        let lzlab = LzLabArchiver::new(db2worm_archiver::LzLabConfig::new(program)).unwrap();
+        let nas = dir.path().join("nas");
+        std::fs::create_dir_all(&nas).unwrap();
+        let backend = LocalStorageBackend::new(&nas).unwrap();
+        let content = b"PGDMP-ENCRYPTED-LZL".repeat(64);
+        let dump = dir.path().join("shop.dump");
+        std::fs::write(&dump, &content).unwrap();
+        let archive = dir.path().join("shop_full.lzl");
+        let parity = dir.path().join("shop_full.lzr");
+        let old = SecretString::new("Old-Password-2026");
+        let packed = lzlab
+            .pack_verified_with_codec(
+                &dump,
+                &archive,
+                &parity,
+                LzLabProfile::Compact,
+                db2worm_core::LzLabCodec::Zstd,
+                2,
+                32,
+                Some(&old),
+                &ArchiveProgressHooks::default(),
+            )
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let manifest = BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION_V2,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::PostgreSql,
+            database_name: "shop".to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: now,
+            created_at_epoch: now.timestamp(),
+            archive_file_name: "shop_full.lzl".to_string(),
+            archive_size_bytes: packed.archive_size_bytes,
+            archive_sha256: packed.archive_sha256.clone(),
+            original_file_name: "shop.dump".to_string(),
+            original_size_bytes: packed.original_size_bytes,
+            encrypted: true,
+            header_encrypted: true,
+            compression_level: 2,
+            server_free_bytes: 0,
+            worm_level_at_upload: db2worm_core::WormProtectionLevel::Configured,
+            mssql_lsn: None,
+            tool_version: "1.0.0".to_string(),
+            source_id: None,
+            pg_globals_status: Some(PgGlobalsStatus::Skipped),
+            archive_codec: Some(ArchiveCodec::LzLabV1),
+            original_sha256: Some(packed.original_sha256.clone()),
+            recovery_sidecar: Some(RecoverySidecarMetadata {
+                file_name: "shop_full.lzr".to_string(),
+                size_bytes: packed.sidecar_size_bytes,
+                sha256: packed.sidecar_sha256.clone(),
+                format: RecoverySidecarFormat::Lzlr02,
+                parity_k: 32,
+                tool_version: packed.tool_version.clone(),
+                tool_sha256: None,
+                status: RecoveryProtectionStatus::Verified,
+            }),
+            lzlab_variant: Some(db2worm_core::LzLabArchiveVariant {
+                profile: LzLabProfile::Compact,
+                codec: db2worm_core::LzLabCodec::Zstd,
+            }),
+            worm_lock_until_utc: None,
+            pg_pitr: None,
+        };
+        upload_backup_atomic_with_options(
+            &backend,
+            "DB2WORM",
+            &archive,
+            &manifest,
+            &UploadOptions {
+                local_recovery_sidecar_path: Some(parity),
+                ..UploadOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let new = SecretString::new("New-Password-2027");
+        let previous = [SecretString::new("Never-Used-1"), old.clone()];
+        let warnings = StdMutex::new(Vec::<String>::new());
+        let on_warn = |msg: &str| warnings.lock().unwrap().push(msg.to_string());
+        for (name, password, usable, opens) in [
+            ("current", Some(&old), &previous[..0], true),
+            ("rotated", Some(&new), &previous[..], true),
+            ("wrong", Some(&new), &previous[..1], false),
+            ("missing", None, &previous[..], false),
+        ] {
+            let res = stage_and_decrypt_postgres_dump_with_hooks(
+                &backend,
+                "DB2WORM",
+                &manifest,
+                None,
+                None,
+                password,
+                &dir.path().join(name),
+                &RestoreStageHooks {
+                    lzlab: Some(&lzlab),
+                    on_warning: Some(&on_warn),
+                    previous_passwords: usable,
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert_eq!(res.is_ok(), opens, "{name}: {res:?}");
+            if let Ok((staged, _)) = res {
+                assert_eq!(std::fs::read(staged).unwrap(), content, "{name}");
+            }
+        }
+        let warnings = warnings.into_inner().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("previous archive password"));
     }
 }

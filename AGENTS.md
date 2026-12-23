@@ -11,7 +11,7 @@ These standards are binding for all contributors and AI agents working on **DB2W
 * **Do one job extraordinarily well:** Install once, configure a few clear settings, and back up databases reliably and immutably forever.
 * **No speculative enterprise bloat:** A full Unified API, MCP server, bulk CSV importers, or complex RBAC are **not required** (optional read-only status/metrics endpoints may be considered later only if genuinely needed).
 * **Minimal dependencies, maximum efficiency:** Single static Rust binary (`#![forbid(unsafe_code)]`), tiny RAM/CPU footprint, zero runtime dependencies.
-* **No custom database dump engine or homegrown crypto:** Rely on native DB backup/verify tools (`BACKUP`/`RESTORE VERIFYONLY`/`CHECKDB`, `pg_dump`/`pg_basebackup`/`pg_verifybackup`) and hash-verified official 7-Zip (AES-256 + `-mhe=on`).
+* **No custom database dump engine or homegrown crypto:** Rely on native DB backup/verify tools (`BACKUP`/`RESTORE VERIFYONLY`/`CHECKDB`, `pg_dump`/`pg_basebackup`/`pg_verifybackup`) and hash-verified official 7-Zip (AES-256 + `-mhe=on`) or the hash-verified bundled LZLab (`LZLAB02`, AES-256-GCM). Never implement ciphers or key derivation in this repository.
 
 ---
 

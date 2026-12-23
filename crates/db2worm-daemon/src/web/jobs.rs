@@ -642,20 +642,17 @@ pub(super) fn build_job_summary_views(
                         LzLabCodec::Lz4 => "LZ4".to_string(),
                     };
                     format!(
-                        "LZLab {} {codec_tag} + .lzr K{k} ({thread_tag}) [Unencrypted]",
+                        "LZLab {} {codec_tag} + .lzr K{k} ({thread_tag})",
                         j.compression.lzlab_profile.as_str(),
                     )
                 }
             };
-            let mut compression_label = if j.compression.encrypt
-                && !matches!(
-                    j.compression.format,
-                    ArchiveFormat::None | ArchiveFormat::LzLab
-                ) {
-                format!("{fmt_str} + AES-256")
-            } else {
-                fmt_str
-            };
+            let mut compression_label =
+                if j.compression.encrypt && j.compression.format != ArchiveFormat::None {
+                    format!("{fmt_str} + AES-256")
+                } else {
+                    fmt_str
+                };
             if j.compression.format != ArchiveFormat::LzLab
                 && let Some(k) = j.compression.recovery_parity_k
             {

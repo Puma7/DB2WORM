@@ -491,8 +491,8 @@ pub async fn ensure_lzlab_self_tested(
     let cache_path = data_dir.join(LZLAB_SELFTEST_CACHE_FILE);
     if cache_path.is_file()
         && let Ok(raw) = std::fs::read_to_string(&cache_path)
-        // Receipts from before 1.0.0-rc.27 lack this capability, so the program is asked once more.
-        && raw.contains("\"utf16\"")
+        // Older receipts lack the list of ciphers, so the program is asked once more.
+        && raw.contains("\"ciphers\"")
         && let Ok(cached) = serde_json::from_str::<db2worm_archiver::LzLabSelfTestReport>(&raw)
         && cached.binary_sha256.eq_ignore_ascii_case(&actual_sha)
         && cached.capabilities.validate_contract().is_ok()
@@ -1912,7 +1912,7 @@ trust_server_certificate = true\n"
         let cache = dir.path().join(LZLAB_SELFTEST_CACHE_FILE);
         let old = std::fs::read_to_string(&cache)
             .unwrap()
-            .replace("\"utf16\"", "\"unknown\"");
+            .replace("\"ciphers\"", "\"unknown\"");
         std::fs::write(&cache, old).unwrap();
         ensure_lzlab_self_tested(dir.path(), &resolved_restore)
             .await
@@ -1920,7 +1920,7 @@ trust_server_certificate = true\n"
         assert!(
             std::fs::read_to_string(&cache)
                 .unwrap()
-                .contains("\"utf16\"")
+                .contains("\"ciphers\"")
         );
 
         // Stale cache SHA-256 must invalidate and re-run self-test
@@ -1947,22 +1947,22 @@ trust_server_certificate = true\n"
         };
         assert!(resolve_lzlab_archiver(&missing_bin, None, true).is_err());
 
-        // Job using LzLab with encrypt=true must be rejected by DaemonConfig::validate
-        let mut bad_lzl_enc = DaemonConfig {
+        // An encrypted LZLab job is a valid configuration.
+        let mut lzl_enc = DaemonConfig {
             connections: vec![sample_conn()],
             ..Default::default()
         };
-        let mut bad_job = BackupJobConfig {
+        let mut lzl_job = BackupJobConfig {
             id: "j-lzl".to_string(),
             name: "LZLab Encrypted".to_string(),
             connection_id: "c1".to_string(),
             enabled: true,
             ..Default::default()
         };
-        bad_job.compression.format = crate::jobs::ArchiveFormat::LzLab;
-        bad_job.compression.encrypt = true;
-        bad_lzl_enc.jobs = vec![bad_job];
-        assert!(bad_lzl_enc.validate().is_err());
+        lzl_job.compression.format = crate::jobs::ArchiveFormat::LzLab;
+        lzl_job.compression.encrypt = true;
+        lzl_enc.jobs = vec![lzl_job];
+        lzl_enc.validate().unwrap();
 
         // `resolve_verified_lzlab_for_restore` fails only when the configuration relies on LZLab:
         let verify_dir = tempfile::tempdir().unwrap();

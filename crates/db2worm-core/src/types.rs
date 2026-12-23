@@ -156,7 +156,7 @@ pub enum ArchiveCodec {
     SevenZip,
     Zip,
     None,
-    /// LZLab Zstandard/LZ4 container (`LZLAB01`, `.lzl`, unencrypted).
+    /// LZLab Zstandard/LZ4 container (`.lzl`; `LZLAB01`, or `LZLAB02` when encrypted).
     LzLabV1,
 }
 
@@ -324,8 +324,11 @@ impl LzLabArchiveVariant {
 pub enum RecoverySidecarFormat {
     /// Detached parity file (`.lzf`) protecting an external encrypted `.7z`/`.zip`/raw file.
     Lzrf01,
-    /// Paired parity file (`.lzr`) protecting an LZLab `.lzl` archive.
+    /// Paired parity file (`.lzr`) protecting an unencrypted LZLab `.lzl` archive.
     Lzlr01,
+    /// Paired parity file (`.lzr`) protecting an encrypted LZLab `.lzl` archive. It covers the
+    /// encrypted bytes only, so checking and repairing need no password.
+    Lzlr02,
 }
 
 impl RecoverySidecarFormat {
@@ -334,6 +337,7 @@ impl RecoverySidecarFormat {
         match self {
             Self::Lzrf01 => "LZRF01",
             Self::Lzlr01 => "LZLR01",
+            Self::Lzlr02 => "LZLR02",
         }
     }
 
@@ -341,7 +345,7 @@ impl RecoverySidecarFormat {
     pub const fn file_extension(self) -> &'static str {
         match self {
             Self::Lzrf01 => "lzf",
-            Self::Lzlr01 => "lzr",
+            Self::Lzlr01 | Self::Lzlr02 => "lzr",
         }
     }
 }

@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Encrypted LZLab Archives (`db2worm-core`, `db2worm-archiver`, `db2worm-daemon`, `db2worm-restore`):** A job with the format `LZLab (.lzl)` can now be encrypted, with the password it would use for 7-Zip. LZLab encrypts every 4 MiB block with AES-256-GCM under a random key per archive and derives the wrapping key with Argon2id. Recovery key check, recovery sheet, previous passwords, restore test, hotspare and `db2worm-restore` work as with 7-Zip, and repair needs no password. **Update hotspare, restore and watcher machines first:** older versions reject the manifest of an encrypted `.lzl` backup. 7-Zip stays the default. The LZLab format has not had an external cryptographic review yet.
+
+### Changed
+- **Compression Benchmark Encrypts LZLab Too (`db2worm-daemon`):** With encryption on, the LZLab rows are now measured encrypted, like the 7-Zip rows.
+
 ## [1.0.0-rc.29] - 2026-12-23
 
 ### Added

@@ -365,10 +365,10 @@ class SecondServerGuideTests(LabTestCase):
 class BenchmarkTests(LabTestCase):
     scenario = "windows-prod-safe-onboarding"
 
-    def test_benchmark_suggests_an_encrypted_and_the_fastest_profile(self):
+    def test_benchmark_suggests_the_recommended_and_the_fastest_profile(self):
         for lang, title, warning in [
-            ("en", "Fastest, without encryption", "Not encrypted"),
-            ("de", "Am schnellsten, ohne Verschlüsselung", "Nicht verschlüsselt"),
+            ("en", "Fastest", "Not encrypted"),
+            ("de", "Am schnellsten", "Nicht verschlüsselt"),
         ]:
             page = self.open("/backup-jobs", lang)
             page.locator("#compression-benchmark-card > summary").click()
@@ -378,8 +378,27 @@ class BenchmarkTests(LabTestCase):
             expect(boxes.nth(0)).to_contain_text("7z L")
             expect(boxes.nth(1)).to_contain_text(title)
             expect(boxes.nth(1)).to_contain_text("LZLab compact")
-            expect(boxes.nth(1)).to_contain_text(warning)
+            expect(boxes.nth(1)).not_to_contain_text(warning)
             self.assert_clean(page)
+
+    def test_job_form_warns_only_about_unencrypted_lzlab_archives(self):
+        page = self.open("/backup-jobs?new=1", "en")
+        for archive_format, encrypt, hidden in [
+            ("seven_zip", True, True),
+            ("lz_lab", True, True),
+            ("lz_lab", False, False),
+        ]:
+            page.evaluate(
+                """([format, encrypt]) => {
+                  document.getElementById('archive_format').value = format;
+                  document.getElementById('job_encrypt').checked = encrypt;
+                  syncCompressionFormatUi();
+                }""",
+                [archive_format, encrypt],
+            )
+            classes = page.locator("#lzlab-unencrypted-warning").get_attribute("class")
+            self.assertEqual("hidden" in classes.split(), hidden, archive_format)
+        self.assert_clean(page)
 
 
 class LoginTests(LabTestCase):

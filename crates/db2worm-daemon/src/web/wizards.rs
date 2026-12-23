@@ -2551,7 +2551,8 @@ pub(super) fn format_manifest_codec_badge(
         Some(sc) => {
             let ext = match sc.format {
                 db2worm_core::RecoverySidecarFormat::Lzrf01 => ".lzf",
-                db2worm_core::RecoverySidecarFormat::Lzlr01 => ".lzr",
+                db2worm_core::RecoverySidecarFormat::Lzlr01
+                | db2worm_core::RecoverySidecarFormat::Lzlr02 => ".lzr",
             };
             format!("{base} + {ext} K{}", sc.parity_k)
         }

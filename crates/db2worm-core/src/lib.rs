@@ -118,13 +118,11 @@ pub const fn lzlab_parity_overhead_bps(parity_k: u8) -> u64 {
 /// and benchmark flows (defaults to `compact` + `zstd` for callers not specifying codec/profile).
 pub fn validate_lzlab_job_settings(
     is_lzlab_archive: bool,
-    encrypt: bool,
     zstd_level: u8,
     parity_k: Option<u8>,
 ) -> Result<(), String> {
     validate_lzlab_job_settings_with_codec(
         is_lzlab_archive,
-        encrypt,
         LzLabProfile::Compact,
         LzLabCodec::Zstd,
         zstd_level,
@@ -135,19 +133,12 @@ pub fn validate_lzlab_job_settings(
 /// Full Single Source of Truth validation for LZLab job settings including profile & codec.
 pub fn validate_lzlab_job_settings_with_codec(
     is_lzlab_archive: bool,
-    encrypt: bool,
     profile: LzLabProfile,
     codec: LzLabCodec,
     zstd_level: u8,
     parity_k: Option<u8>,
 ) -> Result<(), String> {
     if is_lzlab_archive {
-        if encrypt {
-            return Err(
-                "LZLab archives (.lzl) are stored unencrypted. Turn off archive encryption for this job, or keep 7-Zip with AES-256 and add LZLab repair data (.lzf)"
-                    .to_string(),
-            );
-        }
         if codec == LzLabCodec::Zstd
             && !(LZLAB_MIN_ZSTD_LEVEL..=LZLAB_MAX_ZSTD_LEVEL).contains(&zstd_level)
         {
@@ -1649,6 +1640,8 @@ mod tests {
         assert_eq!(RecoverySidecarFormat::Lzlr01.as_str(), "LZLR01");
         assert_eq!(RecoverySidecarFormat::Lzrf01.file_extension(), "lzf");
         assert_eq!(RecoverySidecarFormat::Lzlr01.file_extension(), "lzr");
+        assert_eq!(RecoverySidecarFormat::Lzlr02.as_str(), "LZLR02");
+        assert_eq!(RecoverySidecarFormat::Lzlr02.file_extension(), "lzr");
         assert_eq!(
             serde_json::to_string(&RecoverySidecarFormat::Lzrf01).unwrap(),
             "\"LZRF01\""
@@ -1688,15 +1681,14 @@ mod tests {
         }
 
         // Single Source of Truth job settings validation
-        assert!(validate_lzlab_job_settings(false, true, 3, None).is_ok());
-        assert!(validate_lzlab_job_settings(true, true, 2, Some(32)).is_err());
-        assert!(validate_lzlab_job_settings(true, false, 0, Some(32)).is_err());
-        assert!(validate_lzlab_job_settings(true, false, 20, Some(32)).is_err());
-        assert!(validate_lzlab_job_settings(true, false, 1, Some(32)).is_ok());
-        assert!(validate_lzlab_job_settings(true, false, 19, Some(32)).is_ok());
-        assert!(validate_lzlab_job_settings(false, true, 3, Some(32)).is_ok());
-        assert!(validate_lzlab_job_settings(false, true, 3, Some(12)).is_err());
-        assert!(validate_lzlab_job_settings(true, false, 2, Some(12)).is_err());
+        assert!(validate_lzlab_job_settings(false, 3, None).is_ok());
+        assert!(validate_lzlab_job_settings(true, 0, Some(32)).is_err());
+        assert!(validate_lzlab_job_settings(true, 20, Some(32)).is_err());
+        assert!(validate_lzlab_job_settings(true, 1, Some(32)).is_ok());
+        assert!(validate_lzlab_job_settings(true, 19, Some(32)).is_ok());
+        assert!(validate_lzlab_job_settings(false, 3, Some(32)).is_ok());
+        assert!(validate_lzlab_job_settings(false, 3, Some(12)).is_err());
+        assert!(validate_lzlab_job_settings(true, 2, Some(12)).is_err());
 
         // Exact .lzf size formula (K=32, 1 group = 16 MiB):
         // G = 1, N = 80 + 32 = 112, size = 2*112 + 1*(1048576 + 512*34) = 224 + 1065984 = 1066208
@@ -1833,12 +1825,31 @@ mod tests {
         assert_eq!(v2_lzl.effective_codec(), ArchiveCodec::LzLabV1);
         assert!(v2_lzl.validate().is_ok());
 
-        // V2 .lzl failure cases
+        // Valid V2 encrypted .lzl + .lzr (LZLR02)
+        let mut v2_sealed = v2_lzl.clone();
+        v2_sealed.encrypted = true;
+        v2_sealed.header_encrypted = true;
+        v2_sealed.recovery_sidecar.as_mut().unwrap().format = RecoverySidecarFormat::Lzlr02;
+        assert!(v2_sealed.validate().is_ok());
+        let json = v2_sealed.to_pretty_json().unwrap();
+        assert!(json.contains("\"LZLR02\""));
+        assert_eq!(BackupManifest::from_json(&json).unwrap(), v2_sealed);
+        // The repair format has to match the encryption state in both directions.
+        let mut wrong = v2_sealed.clone();
+        wrong.recovery_sidecar.as_mut().unwrap().format = RecoverySidecarFormat::Lzlr01;
+        assert!(wrong.validate().is_err());
+        let mut wrong = v2_lzl.clone();
+        wrong.recovery_sidecar.as_mut().unwrap().format = RecoverySidecarFormat::Lzlr02;
+        assert!(wrong.validate().is_err());
+
+        // V2 .lzl failure cases (without repair data, so only the flags can be at fault)
         let mut bad_lzl = v2_lzl.clone();
+        bad_lzl.recovery_sidecar = None;
         bad_lzl.encrypted = true;
         assert!(bad_lzl.validate().is_err());
 
         let mut bad_lzl = v2_lzl.clone();
+        bad_lzl.recovery_sidecar = None;
         bad_lzl.header_encrypted = true;
         assert!(bad_lzl.validate().is_err());
 
@@ -2052,7 +2063,6 @@ mod tests {
         assert!(
             validate_lzlab_job_settings_with_codec(
                 true,
-                false,
                 LzLabProfile::Ratio,
                 LzLabCodec::Lz4,
                 2,
@@ -2063,7 +2073,6 @@ mod tests {
         assert!(
             validate_lzlab_job_settings_with_codec(
                 true,
-                false,
                 LzLabProfile::Hybrid,
                 LzLabCodec::Zstd,
                 2,
@@ -2074,7 +2083,6 @@ mod tests {
         assert!(
             validate_lzlab_job_settings_with_codec(
                 true,
-                false,
                 LzLabProfile::Hybrid,
                 LzLabCodec::Zstd,
                 3,
@@ -2085,7 +2093,6 @@ mod tests {
         assert!(
             validate_lzlab_job_settings_with_codec(
                 true,
-                false,
                 LzLabProfile::Hybrid,
                 LzLabCodec::Lz4,
                 2,
@@ -2096,7 +2103,6 @@ mod tests {
         assert!(
             validate_lzlab_job_settings_with_codec(
                 true,
-                false,
                 LzLabProfile::Adaptive,
                 LzLabCodec::ZstdFast1,
                 2,
@@ -2107,7 +2113,6 @@ mod tests {
         assert!(
             validate_lzlab_job_settings_with_codec(
                 true,
-                false,
                 LzLabProfile::Compact,
                 LzLabCodec::Lz4,
                 2,
@@ -2118,7 +2123,6 @@ mod tests {
         assert!(
             validate_lzlab_job_settings_with_codec(
                 true,
-                false,
                 LzLabProfile::Lean,
                 LzLabCodec::ZstdFast1,
                 2,

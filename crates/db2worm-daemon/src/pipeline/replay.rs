@@ -276,12 +276,11 @@ async fn reconstruct_native_from_plaintext_archive(
     disk_guard: Option<&DiskGuardConfig>,
     op_id: OperationId,
 ) -> Result<(), PipelineError> {
-    let arch = archiver.ok_or_else(|| {
-        PipelineError::Producer(
-            "7-Zip archiver is required to reconstruct native backup from cached plaintext archive for encrypted replay"
-                .to_string(),
-        )
-    })?;
+    // `.lzl` names its content only in the manifest, every other archive is opened by 7-Zip.
+    let lzl_original = rec.manifest.as_ref().and_then(|m| {
+        (m.effective_codec() == ArchiveCodec::LzLabV1)
+            .then(|| (m.original_sha256.clone(), m.effective_lzlab_variant()))
+    });
 
     let hash_path = arch_path.to_path_buf();
     let (actual_sha, _) = tokio::task::spawn_blocking(move || sha256_file(&hash_path))
@@ -327,8 +326,6 @@ async fn reconstruct_native_from_plaintext_archive(
     std::fs::create_dir_all(&recover_dir)?;
     let _recover_guard = RecoverDirGuard(recover_dir.clone());
 
-    arch.extract_archive(arch_path, &recover_dir, None).await?;
-
     let expected_native_name = rec
         .local_native_path
         .file_name()
@@ -336,6 +333,37 @@ async fn reconstruct_native_from_plaintext_archive(
         .filter(|s| !s.is_empty())
         .unwrap_or(rec.original_file_name.as_str());
     let extracted_native = recover_dir.join(expected_native_name);
+    if let Some((original_sha256, variant)) = lzl_original {
+        let original_sha256 = original_sha256.ok_or_else(|| {
+            PipelineError::Producer(format!(
+                "Manifest of pending archive '{}' lacks the SHA-256 of its content",
+                arch_path.display()
+            ))
+        })?;
+        let lz = resolve_lzlab_archiver(cfg, rec.lzlab_threads, true)
+            .map_err(PipelineError::Producer)?
+            .ok_or_else(|| PipelineError::Producer(LZLAB_MISSING.to_string()))?;
+        lz.unpack_verified_for_variant(
+            arch_path,
+            &extracted_native,
+            rec.original_size_bytes,
+            &original_sha256,
+            variant,
+            None,
+            &ArchiveProgressHooks::default(),
+        )
+        .await
+        .map_err(PipelineError::LzLab)?;
+    } else {
+        let arch = archiver.ok_or_else(|| {
+            PipelineError::Producer(
+                "7-Zip archiver is required to reconstruct native backup from cached plaintext archive for encrypted replay"
+                    .to_string(),
+            )
+        })?;
+        arch.extract_archive(arch_path, &recover_dir, None).await?;
+    }
+
     let native_meta = std::fs::metadata(&extracted_native).map_err(|_| {
         PipelineError::Producer(format!(
             "Reconstructed plaintext archive '{}' did not contain expected native file '{expected_native_name}'",
@@ -595,15 +623,10 @@ pub async fn replay_pending_uploads_filtered(
     for mut rec in pending {
         let op_id = OperationId::new();
         // If `encrypt_archives` is now active while a pending segment was created under an
-        // unencrypted format (`None` or `LzLab`), safely upgrade it to encrypted `SevenZip`
+        // unencrypted format (`None`), safely upgrade it to encrypted `SevenZip`
         // whenever its intact native input is still on disk and 7-Zip is available — preventing
         // format/encryption switches from permanently wedging the MS SQL LOG chain.
-        if cfg.encrypt_archives
-            && matches!(
-                rec.archive_format,
-                ArchiveFormat::None | ArchiveFormat::LzLab
-            )
-        {
+        if cfg.encrypt_archives && rec.archive_format == ArchiveFormat::None {
             let native_complete = rec.local_native_path.is_file()
                 && std::fs::metadata(&rec.local_native_path)
                     .is_ok_and(|meta| meta.len() == rec.original_size_bytes)
@@ -924,9 +947,6 @@ pub async fn replay_pending_uploads_filtered(
                         )
                     }
                     ArchiveFormat::LzLab => {
-                        if cfg.encrypt_archives {
-                            return Err(PipelineError::UnencryptedArchiveRejected);
-                        }
                         let lz = replay_lzlab.as_ref().ok_or_else(|| {
                             PipelineError::Producer(
                                 "LZLab CLI is required to replay pending .lzl segment".to_string(),
@@ -943,6 +963,7 @@ pub async fn replay_pending_uploads_filtered(
                                 rec.lzlab_zstd_level,
                                 native_bytes,
                                 eff_k,
+                                cfg.encrypt_archives,
                             )
                             .await
                             .map_err(PipelineError::LzLab)?;
@@ -992,6 +1013,7 @@ pub async fn replay_pending_uploads_filtered(
                                 rec.lzlab_codec,
                                 rec.lzlab_zstd_level,
                                 eff_k,
+                                archive_password.filter(|_| cfg.encrypt_archives),
                                 &replay_hooks,
                             )
                             .await
@@ -1010,13 +1032,16 @@ pub async fn replay_pending_uploads_filtered(
                             }
                             Err(err) => return Err(PipelineError::LzLab(err)),
                         };
+                        if cfg.encrypt_archives && !packed.encrypted {
+                            return Err(PipelineError::UnencryptedArchiveRejected);
+                        }
                         v2_codec = Some(ArchiveCodec::LzLabV1);
                         v2_orig_sha = Some(packed.original_sha256);
                         v2_sidecar = Some(RecoverySidecarMetadata {
                             file_name: lzr_name,
                             size_bytes: packed.sidecar_size_bytes,
                             sha256: packed.sidecar_sha256,
-                            format: RecoverySidecarFormat::Lzlr01,
+                            format: paired_recovery_format(packed.encrypted),
                             parity_k: packed.parity_k,
                             tool_version: packed.tool_version,
                             tool_sha256: Some(packed.tool_sha256),
@@ -1035,8 +1060,8 @@ pub async fn replay_pending_uploads_filtered(
                             packed.archive_path,
                             packed.archive_size_bytes,
                             packed.archive_sha256,
-                            false,
-                            false,
+                            packed.encrypted,
+                            packed.encrypted,
                             rec.lzlab_zstd_level,
                             pg_status,
                         )
