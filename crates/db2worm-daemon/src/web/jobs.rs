@@ -170,6 +170,72 @@ pub(super) async fn cancel_job_handler(
 
 /// Single Source of Truth live WORM locked-space estimator shared by the Backup Job Editor
 /// and Setup Wizard so browser previews always match backend confirmation enforcement 1:1.
+/// What the job in the editor needs on the drives of this server.
+fn server_space_notes(
+    cfg: &DaemonConfig,
+    job: &BackupJobConfig,
+    catalog: Option<&CatalogStore>,
+    largest_db_bytes: Option<u64>,
+    locale: Locale,
+) -> Vec<ServerSpaceNote> {
+    let mut notes = Vec::new();
+    if let Some(need) = staging_need(cfg, job, catalog, largest_db_bytes) {
+        let (required, free) = (need.required_gb(), need.available_gb());
+        let dir = need.dir.display();
+        notes.push(ServerSpaceNote {
+            text: if need.is_short() {
+                say!(
+                    locale,
+                    "Zu wenig Platz auf diesem Server: Eine Vollsicherung braucht vorübergehend {required} GB, frei sind {free} GB ({dir}). So würde sie abgebrochen.",
+                    "Not enough space on this server: a full backup needs {required} GB for a while, {free} GB are free ({dir}). It would be refused."
+                )
+            } else {
+                say!(
+                    locale,
+                    "Eine Vollsicherung braucht vorübergehend {required} GB auf diesem Server, frei sind {free} GB ({dir}).",
+                    "A full backup needs {required} GB on this server for a while, {free} GB are free ({dir})."
+                )
+            },
+            is_warning: need.is_short(),
+        });
+    }
+    let benchmarks = CompressionBenchmarkStore::load(&cfg.data_dir).unwrap_or_default();
+    if let Some(need) = copy_folder_need(cfg, job, catalog, &benchmarks) {
+        let (days, required) = (need.days, need.required_bytes.div_ceil(GIB));
+        let is_short = need
+            .available_bytes
+            .is_some_and(|free| free < need.required_bytes);
+        let mut text = say!(
+            locale,
+            "Die zusätzliche Kopie belegt für {days} Tage etwa {required} GB",
+            "The extra copy takes about {required} GB for {days} days"
+        );
+        if let Some(free) = need.available_bytes.map(|bytes| bytes / GIB) {
+            text.push_str(&say!(
+                locale,
+                ", frei sind {free} GB",
+                ", {free} GB are free"
+            ));
+        }
+        text.push('.');
+        notes.push(ServerSpaceNote {
+            text,
+            is_warning: is_short,
+        });
+    }
+    if let Some(service) = unencrypted_cloud_copy(job) {
+        notes.push(ServerSpaceNote {
+            text: say!(
+                locale,
+                "Der Kopie-Ordner gehört zu {service}, aber dieser Job verschlüsselt nicht. Damit liegen die Datenbanken lesbar in der Cloud. Schalte die Verschlüsselung ein oder wähle einen anderen Ordner.",
+                "The copy folder belongs to {service}, but this job does not encrypt. The databases would be readable in the cloud. Switch on encryption or choose another folder."
+            ),
+            is_warning: true,
+        });
+    }
+    notes
+}
+
 pub(super) async fn worm_estimate_api_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -214,6 +280,11 @@ pub(super) async fn worm_estimate_api_handler(
         _ => DatabaseSelectionMode::Selected,
     };
 
+    let largest_db_bytes = req
+        .largest_db_mb
+        .filter(|mb| *mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024));
+    let mut edited_job: Option<BackupJobConfig> = None;
     if req
         .source
         .as_deref()
@@ -397,17 +468,42 @@ pub(super) async fn worm_estimate_api_handler(
             if let Some(k) = req.recovery_parity_k {
                 job.compression.recovery_parity_k = if k == 0 { None } else { Some(k) };
             }
+            if let Some(encrypt) = req.encrypt {
+                job.compression.encrypt = encrypt;
+            }
+            let as_folder = |raw: String| Some(PathBuf::from(raw.trim())).filter(|p| p != "");
+            if let Some(dir) = req.temp_staging_dir {
+                job.options.temp_staging_dir = as_folder(dir);
+            }
+            if let Some(dir) = req.local_backup_copy_dir {
+                job.options.local_backup_copy_dir = as_folder(dir);
+                job.options.local_copy_retention_days = req.local_copy_retention_days;
+            }
+            edited_job = Some(job.clone());
             candidate.jobs.push(job);
         }
     }
 
     let st_bg = Arc::clone(&state);
-    let proj = tokio::task::spawn_blocking(move || {
+    let (proj, server_space) = tokio::task::spawn_blocking(move || {
         let cat = st_bg.catalog.lock().ok();
-        compute_worm_projection_sync(&candidate, None, cat.as_deref())
+        let space = edited_job
+            .map(|job| {
+                server_space_notes(&candidate, &job, cat.as_deref(), largest_db_bytes, locale)
+            })
+            .unwrap_or_default();
+        (
+            compute_worm_projection_sync(&candidate, None, cat.as_deref()),
+            space,
+        )
     })
     .await
-    .unwrap_or_else(|_| compute_worm_projection_sync(&current, None, None));
+    .unwrap_or_else(|_| {
+        (
+            compute_worm_projection_sync(&current, None, None),
+            Vec::new(),
+        )
+    });
 
     let e = &proj.estimate;
     Json(WormEstimateResponse {
@@ -419,6 +515,7 @@ pub(super) async fn worm_estimate_api_handler(
         estimated_locked_gb: e.estimated_locked_bytes.div_ceil(GIB),
         free_quota_gb: e.free_quota_bytes / GIB,
         quota_gb: e.quota_bytes / GIB,
+        server_space,
     })
     .into_response()
 }
@@ -597,6 +694,9 @@ pub(super) fn build_job_summary_views(
         .collect()
 }
 
+/// Days that the form suggests for a new copy folder.
+const SUGGESTED_COPY_RETENTION_DAYS: u32 = 14;
+
 pub(super) fn build_job_editor_view(job: &BackupJobConfig, clock: &DisplayClock) -> JobEditorView {
     let has_wd =
         |d: u32| job.schedule.run_weekdays.is_empty() || job.schedule.run_weekdays.contains(&d);
@@ -623,6 +723,15 @@ pub(super) fn build_job_editor_view(job: &BackupJobConfig, clock: &DisplayClock)
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default(),
+        // Without a folder there is nothing to delete yet, so the form can suggest a limit. An
+        // existing folder keeps what the operator chose.
+        local_copy_retention_days: match job.options.local_copy_retention_days {
+            Some(days) => days.to_string(),
+            None if job.options.local_backup_copy_dir.is_none() => {
+                SUGGESTED_COPY_RETENTION_DAYS.to_string()
+            }
+            None => String::new(),
+        },
         full_interval_hours: job.schedule.full_interval_hours,
         full_hour_utc: job.schedule.full_hour_utc,
         full_minute_utc: job.schedule.full_minute_utc,
@@ -655,6 +764,7 @@ pub(super) fn build_job_editor_view(job: &BackupJobConfig, clock: &DisplayClock)
             .unwrap_or_default(),
         run_missed_backups: job.schedule.run_missed_backups,
         restore_test_enabled: job.schedule.restore_test_enabled,
+        restore_tested_elsewhere: job.schedule.restore_tested_elsewhere,
         allow_restore_test_on_source_server: job.schedule.allow_restore_test_on_source_server,
         restore_test_weekday: job.schedule.restore_test_weekday,
         restore_test_hour_utc: job.schedule.restore_test_hour_utc,
@@ -1158,6 +1268,7 @@ pub(super) async fn save_backup_job_handler(
             run_missed_backups: get_b("run_missed_backups"),
             restore_test_enabled: get_b("restore_test_enabled"),
             allow_restore_test_on_source_server: get_b("allow_restore_test_on_source_server"),
+            restore_tested_elsewhere: get_b("restore_tested_elsewhere"),
             restore_test_weekday: parse_u32_field("restore_test_weekday", 7, &mut numeric_err),
             restore_test_hour_utc: parse_u32_field("restore_test_hour_utc", 6, &mut numeric_err),
             restore_test_minute_utc: parse_u32_field(
@@ -1263,6 +1374,10 @@ pub(super) async fn save_backup_job_handler(
                 Some("make_full_backup") => BrokenChainBehavior::MakeFullBackup,
                 _ => BrokenChainBehavior::GenerateError,
             },
+            local_copy_retention_days: get_s("local_backup_copy_dir")
+                .and_then(|_| get_s("local_copy_retention_days"))
+                .map(|_| parse_u32_field("local_copy_retention_days", 0, &mut numeric_err))
+                .filter(|days| *days > 0),
             local_backup_copy_dir: get_s("local_backup_copy_dir").map(PathBuf::from),
             pg_backup_mode: match get_s("pg_backup_mode").as_deref() {
                 Some("physical_base_and_wal") => {
@@ -1364,6 +1479,31 @@ pub(super) async fn save_backup_job_handler(
                 .into_response();
             }
         }
+    }
+
+    if let Some(target) = job.options.local_copy_target()
+        && let Some(reason) = local_copy_folder_conflict(
+            &current,
+            job.options.temp_staging_dir.as_deref(),
+            &target.root,
+        )
+    {
+        return render_backup_jobs_page_with_draft(
+            &current,
+            &state,
+            ui_locale,
+            ui_theme,
+            Some(&id),
+            false,
+            Some(draft_for_retry(job)),
+            say!(
+                ui_locale,
+                "Backup-Job nicht gespeichert: Der Ordner für die zusätzliche Kopie liegt im Backup-Speicher selbst oder im temporären Arbeitsordner. Bitte einen Ordner auf einem anderen Laufwerk wählen (op={op_id})",
+                "Backup job not saved, extra copy: {reason} (op={op_id})"
+            ),
+            true,
+        )
+        .into_response();
     }
 
     let mut candidate = current.clone();

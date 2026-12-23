@@ -37,7 +37,14 @@ impl ProblemKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScopedIncident {
     pub active_fingerprint: Option<String>,
+    /// `None` while nobody could be told, so the next run tries again.
     pub last_notified_utc: Option<DateTime<Utc>>,
+    /// The last run that failed. Files from before 1.0.0-rc.29 lack it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_failed_utc: Option<DateTime<Utc>>,
+    /// The operator switched alerts off for this job: shown, but not reported anywhere.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_silent: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +57,41 @@ pub struct AlertState {
 }
 
 impl AlertState {
+    /// Whether an open incident forbids the dead-man's-switch ping.
+    #[must_use]
+    pub fn blocks_heartbeat(&self) -> bool {
+        self.scoped.values().any(|incident| !incident.is_silent)
+    }
+
+    /// Records a failure of a job whose alerts are switched off.
+    pub fn mark_silent(&mut self, scope: &str) {
+        if let Some(incident) = self.scoped.get_mut(scope) {
+            incident.is_silent = true;
+            incident.last_notified_utc = None;
+        }
+    }
+
+    /// Corrects a planned transition whose message reached nobody. A failure is recorded and
+    /// reported again by the next run, a recovered incident stays open until the all-clear arrives.
+    /// What was delivered before stays recorded, so its recipients still get the all-clear.
+    pub fn mark_undelivered(&mut self, previous: &Self, scope: &str) {
+        if let Some(incident) = self.scoped.get_mut(scope) {
+            incident.last_notified_utc = None;
+            if let Some(told) = previous
+                .scoped
+                .get(scope)
+                .filter(|told| told.last_notified_utc.is_some())
+            {
+                incident
+                    .active_fingerprint
+                    .clone_from(&told.active_fingerprint);
+                incident.last_notified_utc = told.last_notified_utc;
+            }
+        } else if let Some(open) = previous.scoped.get(scope) {
+            self.scoped.insert(scope.to_string(), open.clone());
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self, NotifyError> {
         if !path.is_file() {
             return Ok(Self::default());
@@ -280,9 +322,8 @@ fn evaluate_incident(
 ) -> (AlertDecision, Option<ScopedIncident>) {
     let clamped_hours = reminder_hours.clamp(1, MAX_REMINDER_HOURS);
     let Some(fingerprint) = fp else {
-        if current
-            .and_then(|c| c.active_fingerprint.as_ref())
-            .is_some()
+        // Nobody waits for the all-clear of a failure that was never reported.
+        if current.is_some_and(|c| c.active_fingerprint.is_some() && c.last_notified_utc.is_some())
         {
             return (AlertDecision::SendRecovery, None);
         }
@@ -291,33 +332,29 @@ fn evaluate_incident(
 
     let same_problem =
         current.and_then(|c| c.active_fingerprint.as_deref()) == Some(fingerprint.as_str());
+    let last_notified_utc = current.and_then(|c| c.last_notified_utc);
+    let incident = |last_notified_utc| {
+        Some(ScopedIncident {
+            active_fingerprint: Some(fingerprint.clone()),
+            last_notified_utc,
+            last_failed_utc: Some(now_utc),
+            is_silent: false,
+        })
+    };
     if !same_problem {
-        return (
-            AlertDecision::SendNewAlert {
-                fingerprint: fingerprint.clone(),
-            },
-            Some(ScopedIncident {
-                active_fingerprint: Some(fingerprint),
-                last_notified_utc: Some(now_utc),
-            }),
-        );
+        let next = incident(Some(now_utc));
+        return (AlertDecision::SendNewAlert { fingerprint }, next);
     }
-
-    let reminder_due = current
-        .and_then(|c| c.last_notified_utc)
+    let reminder_due = last_notified_utc
         .is_none_or(|last| (now_utc - last).abs() >= Duration::hours(clamped_hours));
     if reminder_due {
-        (
-            AlertDecision::SendReminder {
-                fingerprint: fingerprint.clone(),
-            },
-            Some(ScopedIncident {
-                active_fingerprint: Some(fingerprint),
-                last_notified_utc: Some(now_utc),
-            }),
-        )
+        let next = incident(Some(now_utc));
+        (AlertDecision::SendReminder { fingerprint }, next)
     } else {
-        (AlertDecision::SuppressDuplicate, current.cloned())
+        (
+            AlertDecision::SuppressDuplicate,
+            incident(last_notified_utc),
+        )
     }
 }
 
@@ -332,6 +369,7 @@ pub fn plan_alert_transition(
     let cur_inc = ScopedIncident {
         active_fingerprint: current.active_fingerprint.clone(),
         last_notified_utc: current.last_notified_utc,
+        ..ScopedIncident::default()
     };
     let fp = (!problems.is_empty()).then(|| fingerprint_audit_problems(problems));
     let (decision, next_inc) = evaluate_incident(Some(&cur_inc), fp, reminder_hours, now_utc);
@@ -347,7 +385,8 @@ pub fn plan_alert_transition(
                 next.last_notified_utc = inc.last_notified_utc;
             }
         }
-        AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
+        AlertDecision::HealthyNoOp => next.active_fingerprint = None,
+        AlertDecision::SuppressDuplicate => {}
     }
     (decision, next)
 }
@@ -432,6 +471,85 @@ pub const fn diff_max_age_minutes(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undelivered_messages_keep_the_incident_for_the_next_run() {
+        let now = Utc::now();
+        let keys = [ProblemKey::new("db", "Log", "E_X")];
+        let plan = |state: &AlertState, keys: &[ProblemKey], minutes| {
+            plan_scoped_alert_transition(state, "Log", keys, 6, now + Duration::minutes(minutes))
+        };
+        let healthy = AlertState::default();
+        let (_, mut failed) = plan(&healthy, &keys, 0);
+        failed.mark_undelivered(&healthy, "Log");
+        assert_eq!(failed.scoped["Log"].last_notified_utc, None);
+        assert_eq!(failed.scoped["Log"].last_failed_utc, Some(now));
+        assert!(failed.blocks_heartbeat());
+
+        // The next run tries again long before the reminder is due.
+        let (decision, told) = plan(&failed, &keys, 10);
+        assert!(matches!(decision, AlertDecision::SendReminder { .. }));
+        assert_eq!(plan(&told, &keys, 20).0, AlertDecision::SuppressDuplicate);
+
+        // Nobody knows about the failure, so nobody waits for the all-clear.
+        let (decision, recovered) = plan(&failed, &[], 10);
+        assert_eq!(decision, AlertDecision::HealthyNoOp);
+        assert!(recovered.scoped.is_empty());
+        let (_, mut recovered) = plan(&told, &[], 20);
+        recovered.mark_undelivered(&told, "Log");
+        assert_eq!(recovered.scoped, told.scoped);
+    }
+
+    #[test]
+    fn a_failed_follow_up_is_retried_and_keeps_the_all_clear() {
+        let now = Utc::now();
+        let plan = |state: &AlertState, code: Option<&str>, hours| {
+            let keys: Vec<_> = code
+                .iter()
+                .map(|c| ProblemKey::new("db", "Log", *c))
+                .collect();
+            plan_scoped_alert_transition(state, "Log", &keys, 6, now + Duration::hours(hours))
+        };
+        let (_, told) = plan(&AlertState::default(), Some("E_X"), 0);
+
+        // The reminder fails.
+        let (decision, mut state) = plan(&told, Some("E_X"), 7);
+        assert!(matches!(decision, AlertDecision::SendReminder { .. }));
+        state.mark_undelivered(&told, "Log");
+        let last_failed = state.scoped["Log"].last_failed_utc;
+        assert_eq!(last_failed, Some(now + Duration::hours(7)));
+        let (decision, _) = plan(&state, Some("E_X"), 8);
+        assert!(matches!(decision, AlertDecision::SendReminder { .. }));
+        assert_eq!(plan(&state, None, 8).0, AlertDecision::SendRecovery);
+
+        // The message about another failure of the same job fails.
+        let (_, mut state) = plan(&told, Some("E_Y"), 1);
+        state.mark_undelivered(&told, "Log");
+        let (decision, _) = plan(&state, Some("E_Y"), 2);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+        assert_eq!(plan(&state, None, 2).0, AlertDecision::SendRecovery);
+    }
+
+    #[test]
+    fn silent_incidents_are_recorded_without_blocking_the_heartbeat() {
+        let keys = [ProblemKey::new("db", "Log", "E_X")];
+        let now = Utc::now();
+        let (_, mut state) =
+            plan_scoped_alert_transition(&AlertState::default(), "Log", &keys, 6, now);
+        state.mark_silent("Log");
+        assert!(state.scoped.contains_key("Log") && !state.blocks_heartbeat());
+        // Alerts switched on again: the next failure is reported.
+        let (decision, next) = plan_scoped_alert_transition(&state, "Log", &keys, 6, now);
+        assert!(matches!(decision, AlertDecision::SendReminder { .. }));
+        assert!(next.blocks_heartbeat());
+
+        let old: AlertState = serde_json::from_str(
+            r#"{"active_fingerprint":null,"last_notified_utc":null,
+                "scoped":{"Log":{"active_fingerprint":"a","last_notified_utc":null}}}"#,
+        )
+        .unwrap();
+        assert!(old.blocks_heartbeat());
+    }
 
     #[test]
     fn audit_fingerprint_keeps_quoted_names_and_drops_volatile_text() {

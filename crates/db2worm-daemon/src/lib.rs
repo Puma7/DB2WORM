@@ -2,7 +2,9 @@ mod alert_scopes;
 pub mod benchmark;
 pub mod config;
 pub mod config_history;
+pub mod coverage;
 pub mod discovery;
+pub mod disk_need;
 pub mod doctor;
 pub mod executor;
 pub mod health_verdict;
@@ -13,6 +15,7 @@ pub mod metrics;
 pub mod pipeline;
 pub mod producers;
 pub mod recovery_sheet;
+mod run_lock;
 pub mod schedule_clock;
 mod scheduled_runs;
 pub mod scheduler;
@@ -101,7 +104,7 @@ pub use jobs::{
     render_backup_filename, slugify_id, validate_db_password_env_name,
     validate_multi_server_config, validate_multi_server_config_with_legacy,
 };
-pub use lanes::{ExclusiveGuard, ExecutionLanes, Lane, LogDeferral};
+pub use lanes::{ExclusiveGuard, ExecutionLanes, Lane, LaneGuard, LogDeferral};
 pub use local_time::{DisplayClock, LocalTimeError, parse_time_zone, system_time_zone_name};
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, escape_prometheus_label, render_prometheus_metrics};
 pub use pipeline::{
@@ -134,6 +137,7 @@ pub use recovery_sheet::{
     default_recovery_sheet_filename, generate_recovery_sheet, generate_recovery_sheet_with_env,
     render_recovery_sheet_html, render_recovery_sheet_markdown,
 };
+pub use run_lock::ExclusiveRunLock;
 pub use schedule_clock::{ScheduleClock, ScheduleTimeBasis, switch_schedules_to_local_time};
 use schedule_clock::{due_job_runs, due_schedule_runs};
 use scheduled_runs::{ScheduledRun, ScheduledRuns};
@@ -2357,6 +2361,10 @@ impl JobCoordinator {
     }
 }
 
+/// How long a stop waits for running jobs. On Linux it has to fit into `TimeoutStopSec=120` of the
+/// systemd unit, on Windows into the 35 s announced to the service manager.
+const SHUTDOWN_DRAIN: Duration = Duration::from_secs(if cfg!(unix) { 100 } else { 30 });
+
 /// Builds a bounded multi-thread Tokio runtime tailored for the DB2WORM daemon.
 ///
 /// Caps worker threads (`2..=4`) and blocking pool size (`16`) so `db2wormd` stays
@@ -2634,6 +2642,58 @@ pub(crate) fn write_json_atomic<T: serde::Serialize>(
     Ok(())
 }
 
+/// Records and sends that `catalog.db` was unreadable and is being rebuilt.
+fn report_damaged_catalog(
+    state: &Arc<AppState>,
+    op_id: OperationId,
+    damaged: &std::path::Path,
+    rebuild_op_id: OperationId,
+) {
+    let detail = format!(
+        "The backup catalog was damaged and could not be opened. The file was moved to '{}', and DB2WORM is rebuilding the catalog from the backups on the storage target (operation {rebuild_op_id}). The backups themselves are not affected; the history before now is only in the moved file. Next step: check in the web interface that all databases are listed again. If not, start the rebuild once more in the settings, and check the local drive for errors",
+        damaged.display()
+    );
+    tracing::error!(operation_id = %op_id, "{detail}");
+    if let Ok(cat) = state.catalog.lock() {
+        let _ = cat.record_audit_event(&AuditEvent::failure(
+            op_id,
+            "catalog.damaged",
+            "E_CATALOG_DAMAGED",
+            detail.clone(),
+        ));
+    }
+    let notify_cfg = executor::hydrated_notify_config(&state.config_snapshot());
+    tokio::spawn(async move {
+        let Ok(notifier) = db2worm_notify::Notifier::new(notify_cfg) else {
+            return;
+        };
+        let sent = notifier
+            .dispatch_report(&db2worm_notify::NotificationMessage {
+                operation_id: op_id,
+                severity: "CRITICAL".to_string(),
+                title: "DB2WORM backup catalog was damaged".to_string(),
+                body: detail,
+            })
+            .await;
+        if !notifier.confirms_delivery(&sent) {
+            warn!(operation_id = %op_id, errors = ?sent.errors, "Could not send the alert about the damaged catalog");
+        }
+    });
+}
+
+/// Loads the configuration for the service. A new installation gets the time zone of this machine.
+fn load_service_config(cfg_path: &std::path::Path) -> Result<DaemonConfig, config::ConfigError> {
+    let mut cfg = DaemonConfig::load(cfg_path)?;
+    if cfg.fill_empty_time_zone()
+        && let Err(err) = cfg.save(cfg_path)
+    {
+        warn!(error = %err, "Could not save the time zone of this machine; it applies until the next restart");
+    }
+    // Only after saving: the file keeps the path as it was written.
+    anchor_relative_data_dir(&mut cfg, cfg_path);
+    Ok(cfg)
+}
+
 /// Same as `run_daemon_server`, invoking `on_ready` only AFTER config validation, SQLite catalog
 /// open, and `TcpListener::bind` succeed (used by the Windows SCM `StartPending -> Running` transition).
 pub async fn run_daemon_server_with_ready(
@@ -2650,8 +2710,7 @@ pub async fn run_daemon_server_with_ready(
         )
         .into());
     }
-    let mut cfg = DaemonConfig::load(&cfg_path)?;
-    anchor_relative_data_dir(&mut cfg, &cfg_path);
+    let cfg = load_service_config(&cfg_path)?;
 
     // Block accidental LAN/wildcard exposure under `tailscale_strict` BEFORE binding the listener.
     validate_bind_addr_for_profile(&cfg.bind_addr, cfg.network_profile)?;
@@ -2677,7 +2736,7 @@ pub async fn run_daemon_server_with_ready(
 
     let cleanup_data_dir = cfg.data_dir.clone();
     let db_path = cfg.data_dir.join("catalog.db");
-    let store = CatalogStore::open(&db_path)?;
+    let (store, damaged_catalog) = CatalogStore::open_or_replace_damaged(&db_path)?;
     let _ = store.record_audit_event(&AuditEvent::success(
         op_id,
         "daemon.start",
@@ -2689,6 +2748,10 @@ pub async fn run_daemon_server_with_ready(
 
     let bind_addr = cfg.bind_addr.clone();
     let state = Arc::new(AppState::new_with_token(cfg, store, cfg_path, admin_token));
+    state
+        .coordinator
+        .lanes()
+        .exclude_run_once(&cleanup_data_dir);
 
     // Bind Web UI listener BEFORE spawning any scheduler or cleanup tasks so port collisions
     // fail cleanly with zero side effects (#124).
@@ -2700,6 +2763,11 @@ pub async fn run_daemon_server_with_ready(
     })?;
     if let Some(ready_cb) = on_ready {
         ready_cb();
+    }
+    if let Some(damaged) = damaged_catalog {
+        // Queued before the scheduler starts, so that it runs before the first FULL or DIFF.
+        let rebuild_op_id = web::spawn_catalog_reconstruction(&state);
+        report_damaged_catalog(&state, op_id, &damaged, rebuild_op_id);
     }
 
     // Run stale restore-test/standby_work & orphaned FULL/DIFF staging cleanup & old catalog pruning
@@ -2716,6 +2784,18 @@ pub async fn run_daemon_server_with_ready(
         let prune_state_blocking = Arc::clone(&prune_state);
         let _ = tokio::task::spawn_blocking(move || {
             let cleaned = cleanup_stale_staging_dirs(&cleanup_data_dir, &custom_staging_roots);
+            let leftovers = pipeline::report_leftovers(&cleanup_data_dir, &custom_staging_roots);
+            for detail in leftovers {
+                warn!(operation_id = %op_id, "{detail}");
+                if let Ok(cat) = prune_state_blocking.catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "staging.leftover_found",
+                        "W_STAGING_LEFTOVER",
+                        detail,
+                    ));
+                }
+            }
             if cleaned > 0
                 && let Ok(cat) = prune_state_blocking.catalog.lock()
             {
@@ -2941,6 +3021,11 @@ pub async fn run_daemon_server_with_ready(
         }
     });
 
+    tokio::spawn(coverage::watch_server_databases(
+        Arc::clone(&state),
+        shutdown_rx.clone(),
+    ));
+
     info!(operation_id = %op_id, addr = %bind_addr, "DB2WORM local Web UI listening");
     println!("DB2WORM Web UI listening at http://{bind_addr}");
 
@@ -2988,7 +3073,7 @@ pub async fn run_daemon_server_with_ready(
             running = state.coordinator.running_jobs_count(),
             "Waiting for in-flight backup jobs to finish before exit"
         );
-        state.coordinator.drain(Duration::from_secs(30)).await;
+        state.coordinator.drain(SHUTDOWN_DRAIN).await;
     }
     persist_scheduled_runs(&state, &scheduled_runs).await;
     if let Ok(cat) = state.catalog.lock() {

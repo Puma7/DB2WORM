@@ -106,11 +106,27 @@ pub enum PipelineError {
     #[error("Core error: {0}")]
     Core(#[from] db2worm_core::CoreError),
 
+    #[error(
+        "Upload failed, the backup exists only as a second copy at '{}': {source}", path.display()
+    )]
+    OnlyLocalCopy {
+        path: PathBuf,
+        source: Box<PipelineError>,
+    },
+
     #[error("Backup operation cancelled by operator")]
     Cancelled,
 
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+impl PipelineError {
+    /// The storage itself failed. The circuit breaker is excluded: it waits for a decision of the
+    /// operator and has its own handling.
+    pub(crate) fn is_storage_failure(&self) -> bool {
+        matches!(self, Self::Storage(cause) if !matches!(cause, StorageError::CircuitBreakerTripped { .. }))
+    }
 }
 
 /// Marker filename written inside each per-operation staging directory so startup orphan cleanup
@@ -126,6 +142,20 @@ struct StagingMarker {
     created_at_utc: chrono::DateTime<Utc>,
     #[serde(default)]
     engine: Option<DatabaseEngine>,
+    /// Which database the files belong to. Older markers do not say.
+    #[serde(default)]
+    owner: Option<StagingOwner>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct StagingOwner {
+    database_name: String,
+    source_id: String,
+}
+
+fn read_staging_marker(dir: &Path) -> Option<StagingMarker> {
+    let raw = std::fs::read_to_string(dir.join(STAGING_MARKER_FILE)).ok()?;
+    serde_json::from_str(&raw).ok()
 }
 
 /// Updates (or writes) `.db2worm_staging.json` inside `dir` when a producer dynamically upgrades
@@ -133,16 +163,14 @@ struct StagingMarker {
 /// DIFF/LOG into a regular MS SQL FULL before dispatching `BACKUP DATABASE`).
 pub(crate) fn update_staging_marker(dir: &Path, backup_kind: BackupKind, copy_only: bool) {
     let path = dir.join(STAGING_MARKER_FILE);
-    let mut marker = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<StagingMarker>(&raw).ok())
-        .unwrap_or_else(|| StagingMarker {
-            backup_kind,
-            copy_only,
-            operation_id: OperationId::new(),
-            created_at_utc: Utc::now(),
-            engine: None,
-        });
+    let mut marker = read_staging_marker(dir).unwrap_or_else(|| StagingMarker {
+        backup_kind,
+        copy_only,
+        operation_id: OperationId::new(),
+        created_at_utc: Utc::now(),
+        engine: None,
+        owner: None,
+    });
     marker.backup_kind = backup_kind;
     marker.copy_only = copy_only;
     if let Ok(json) = serde_json::to_string(&marker) {
@@ -430,17 +458,8 @@ pub fn cleanup_stale_staging_dirs(data_dir: &Path, extra_staging_roots: &[PathBu
     // Fail-closed: only inspect regular per-operation backup staging dirs if `pending_uploads`
     // parses cleanly without corrupt/unreadable journals.
     let pending_protected: Option<std::collections::HashSet<PathBuf>> =
-        match list_pending_uploads_checked(data_dir, None, None) {
-            Ok(records) => {
-                let mut set = std::collections::HashSet::new();
-                for rec in records {
-                    set.insert(rec.staging_dir.clone());
-                    if let Ok(canon) = std::fs::canonicalize(&rec.staging_dir) {
-                        set.insert(canon);
-                    }
-                }
-                Some(set)
-            }
+        match leftovers::journaled_staging_dirs(data_dir) {
+            Ok(dirs) => Some(dirs),
             Err(err) => {
                 warn!(
                     error = %err,
@@ -489,11 +508,7 @@ pub fn cleanup_stale_staging_dirs(data_dir: &Path, extra_staging_roots: &[PathBu
             if !is_db2worm_op_staging_dir_name(&name_str) {
                 continue;
             }
-            if protected.contains(&p)
-                || std::fs::canonicalize(&p)
-                    .ok()
-                    .is_some_and(|canon| protected.contains(&canon))
-            {
+            if leftovers::is_journaled(&p, protected) {
                 continue;
             }
             if is_safe_orphaned_non_log_staging_dir(&p) && std::fs::remove_dir_all(&p).is_ok() {
@@ -609,7 +624,9 @@ fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
             let is_pg = m.engine == Some(DatabaseEngine::PostgreSql);
             return !has_bak && (other_files.is_empty() || has_pg_dump || is_pg);
         }
-        return false;
+        // A LOG run that ended before SQL Server wrote anything. SQL Server also removes the file
+        // itself when the daemon stops during `BACKUP LOG`.
+        return other_files.is_empty();
     }
     other_files
         .iter()
@@ -647,6 +664,24 @@ pub trait BackupProducer: Send + Sync {
     async fn run_after_backup_hook(&self, _database_name: &str) -> Result<(), PipelineError> {
         Ok(())
     }
+
+    /// Engine and `source_id` of a database, so that a later run recognizes files left in staging.
+    fn source_identity(&self, _database_name: &str) -> Option<(DatabaseEngine, String)> {
+        None
+    }
+
+    /// Reads back a native file that an earlier run left in staging after the database server had
+    /// finished it. Fails unless the file is a complete backup of `database_name`.
+    async fn read_finished_backup(
+        &self,
+        _database_name: &str,
+        native_file: &Path,
+    ) -> Result<ProducedBackup, PipelineError> {
+        Err(PipelineError::Producer(format!(
+            "'{}' cannot be read back",
+            native_file.display()
+        )))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -660,10 +695,14 @@ pub struct BackupJobOutcome {
     pub retention_aborted_no_fresh_full: bool,
     /// Error of the after-backup SQL. The backup itself is stored and cataloged at that point.
     pub after_backup_sql_error: Option<String>,
+    /// Why the second copy is missing. The upload succeeded in that case.
+    pub local_copy_error: Option<String>,
 }
 
 mod backup;
 mod benchmark;
+mod leftovers;
+mod local_copy;
 mod replay;
 mod restore_test;
 mod storage;
@@ -687,6 +726,9 @@ pub use self::benchmark::{
     run_storage_ab_upload_benchmark_with_options, upload_target_key, upload_worm_test_file,
     upload_worm_test_file_to_backend,
 };
+pub(crate) use self::local_copy::OfflineStorage;
+use self::local_copy::write_local_copy;
+pub use self::local_copy::{LocalCopyTarget, cloud_sync_service, local_copy_folder_conflict};
 pub use self::replay::{
     PendingReplayKindFilter, PendingUploadRecord, list_pending_uploads,
     list_pending_uploads_checked, list_pending_uploads_for_source, replay_pending_uploads,
@@ -711,6 +753,8 @@ pub use self::storage::{
 
 #[cfg(test)]
 use self::backup::{ConditionalStagingGuard, resolve_pg_wal_job_context};
+pub(crate) use self::leftovers::report_leftovers;
+use self::leftovers::{adopt_leftovers, remove_superseded_fulls};
 #[cfg(test)]
 use self::replay::pending_uploads_dir;
 use self::replay::{make_transfer_progress_callback, pending_record_path, save_pending_record};

@@ -10,7 +10,7 @@ use db2worm_catalog::{
 use db2worm_core::{
     ArchiveCodec, BackupKind, DatabaseEngine, GIB, LZLAB_DEFAULT_PARITY_K,
     LZLAB_DEFAULT_ZSTD_LEVEL, Locale, LzLabCodec, LzLabProfile, db_name_key,
-    estimate_lzlab_lzf_bytes, lzlab_parity_overhead_bps, sanitize_identifier,
+    estimate_lzlab_lzf_bytes, is_system_database, lzlab_parity_overhead_bps, sanitize_identifier,
     validate_lzlab_job_settings_with_codec,
 };
 use serde::{Deserialize, Serialize};
@@ -349,6 +349,9 @@ pub struct JobScheduleConfig {
     /// Explicit opt-in allowing restore tests to run directly on the source/production server when
     /// no dedicated standby target exists (default `false`).
     pub allow_restore_test_on_source_server: bool,
+    /// The operator tests these backups on another server, so nothing reminds of missing tests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_tested_elsewhere: bool,
     pub restore_test_weekday: u32,
     pub restore_test_hour_utc: u32,
     pub restore_test_minute_utc: u32,
@@ -374,6 +377,7 @@ impl Default for JobScheduleConfig {
             run_missed_backups: true,
             restore_test_enabled: false,
             allow_restore_test_on_source_server: false,
+            restore_tested_elsewhere: false,
             restore_test_weekday: 7,
             restore_test_hour_utc: 6,
             restore_test_minute_utc: 5,
@@ -398,9 +402,28 @@ pub struct JobOptionsConfig {
     pub broken_chain_behavior: BrokenChainBehavior,
     /// Optional secondary local backup folder destination alongside primary WORM storage.
     pub local_backup_copy_dir: Option<PathBuf>,
+    /// Days to keep the copies in `local_backup_copy_dir`. `None` never deletes any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_copy_retention_days: Option<u32>,
     /// PostgreSQL backup engine mode (`logical_dump` default vs opt-in `physical_base_and_wal` for WAL-PITR).
     #[serde(default)]
     pub pg_backup_mode: crate::config::PostgreSqlBackupMode,
+}
+
+impl JobOptionsConfig {
+    /// The second copy this job writes, if it has a folder for it.
+    #[must_use]
+    pub fn local_copy_target(&self) -> Option<crate::pipeline::LocalCopyTarget> {
+        let root = self
+            .local_backup_copy_dir
+            .clone()
+            .filter(|dir| !dir.as_os_str().is_empty())?;
+        Some(crate::pipeline::LocalCopyTarget {
+            root,
+            subfolder_per_database: self.subfolder_per_database,
+            retention_days: self.local_copy_retention_days,
+        })
+    }
 }
 
 impl Default for JobOptionsConfig {
@@ -419,6 +442,7 @@ impl Default for JobOptionsConfig {
             sql_compression: SqlServerCompressionMode::DoNotCompress,
             broken_chain_behavior: BrokenChainBehavior::GenerateError,
             local_backup_copy_dir: None,
+            local_copy_retention_days: None,
             pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
         }
     }
@@ -466,6 +490,26 @@ pub struct BackupJobConfig {
     pub scripts: CustomScriptsConfig,
     pub options: JobOptionsConfig,
     pub notifications: JobNotificationConfig,
+}
+
+impl BackupJobConfig {
+    /// Whether DIFF and LOG runs have anything to do: only SQL Server has them, and its system
+    /// databases get FULL backups only.
+    #[must_use]
+    pub fn takes_diff_and_log(&self, cfg: &DaemonConfig) -> bool {
+        let is_postgres = cfg.connections.iter().any(|c| {
+            c.engine == DatabaseEngine::PostgreSql && c.id.eq_ignore_ascii_case(&self.connection_id)
+        });
+        let mut selected = self
+            .selected_databases
+            .iter()
+            .filter(|name| !name.trim().is_empty())
+            .peekable();
+        let has_only_system_databases = self.selection_mode == DatabaseSelectionMode::Selected
+            && selected.peek().is_some()
+            && selected.all(|name| is_system_database(DatabaseEngine::MsSql, name));
+        !is_postgres && !has_only_system_databases
+    }
 }
 
 impl Default for BackupJobConfig {

@@ -97,9 +97,15 @@ struct Cli {
     /// Hours before cached SHA-256 scrub digests are re-hashed from NAS disk (0 = re-hash every run).
     #[arg(long, env = "DB2WORM_SCRUB_TTL_HOURS", default_value_t = 168)]
     scrub_ttl_hours: i64,
+    /// Longest time one audit spends on re-hashing archives, in minutes (0 = no limit). The rest follows in the next audit. Default: 15 with an interval, 120 for a single run.
+    #[arg(long, env = "DB2WORM_SCRUB_MAX_MINUTES")]
+    scrub_max_minutes: Option<u64>,
     /// Grace window (minutes) after backup upload before requiring WORM immutability (`--require-worm-locked`).
     #[arg(long, env = "DB2WORM_WORM_LOCK_GRACE_MINUTES", default_value_t = 60)]
     worm_lock_grace_minutes: i64,
+    /// Shortest acceptable WORM lock in days (0 = no minimum). Set it here, independent of the backup server: a server that was taken over cannot lower it. Implies `--require-worm-locked`.
+    #[arg(long, env = "DB2WORM_MIN_WORM_LOCK_DAYS", default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=36_500))]
+    min_worm_lock_days: u32,
     /// UTC hour (0..=23) when the daytime DIFF freshness window starts.
     #[arg(long, env = "DB2WORM_DIFF_DAYTIME_START_HOUR", default_value_t = 6)]
     diff_daytime_start_hour: u32,
@@ -147,6 +153,13 @@ struct Cli {
     interval_secs: u64,
     #[arg(long, env = "DB2WORM_LANG", default_value = "en")]
     lang: String,
+}
+
+/// Alerts and the ping wait for the audit, so a watcher with an interval hashes in small portions.
+/// A single run may be the only one of the day and gets more time.
+fn scrub_time_limit(cli_minutes: Option<u64>, interval_secs: u64) -> Option<Duration> {
+    let minutes = cli_minutes.unwrap_or(if interval_secs == 0 { 120 } else { 15 });
+    (minutes > 0).then(|| Duration::from_secs(minutes.saturating_mul(60)))
 }
 
 fn parse_smtp_tls_mode(raw: &str) -> SmtpTlsMode {
@@ -425,6 +438,7 @@ async fn handle_fatal_audit_error(
         worm_immutable_archives: 0,
         orphaned_archives: 0,
         degraded_sidecars: 0,
+        scrub_pending: 0,
         total_used_bytes: 0,
         active_checks: vec!["fatal_error".to_string()],
         problems: problems.clone(),
@@ -522,7 +536,9 @@ async fn main() -> ExitCode {
         orphan_archive_grace_minutes: cli.orphan_grace_minutes,
         require_worm_locked: cli.require_worm_locked,
         worm_lock_grace_minutes: cli.worm_lock_grace_minutes.max(0),
+        min_worm_lock_days: cli.min_worm_lock_days,
         verify_scrub_ttl_hours: cli.scrub_ttl_hours.max(0),
+        scrub_time_limit: scrub_time_limit(cli.scrub_max_minutes, interval_secs),
         diff_daytime_start_hour_utc: cli.diff_daytime_start_hour.min(23),
         diff_daytime_end_hour_utc: cli.diff_daytime_end_hour.min(23),
         allow_empty_inventory: cli.allow_empty,
@@ -1726,6 +1742,171 @@ mod tests {
     }
 
     #[test]
+    fn scrub_limit_leaves_the_rest_for_the_next_audit_and_never_hides_known_damage() {
+        assert_eq!(scrub_time_limit(None, 300), Some(Duration::from_secs(900)));
+        assert_eq!(scrub_time_limit(None, 0), Some(Duration::from_secs(7200)));
+        assert_eq!(scrub_time_limit(Some(0), 300), None);
+
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        write_backup(&nas, "a", BackupKind::Full, "a.7z", b"aaaa", None);
+        let b = write_backup(&nas, "b", BackupKind::Full, "b.7z", b"bbbb", None);
+        let unlimited = WatchConfig {
+            backup_root: nas,
+            state_dir: tmp.path().join("state"),
+            max_full_age_hours: 10_000,
+            ..Default::default()
+        };
+        let none = WatchConfig {
+            scrub_time_limit: Some(Duration::ZERO),
+            ..unlimited.clone()
+        };
+        // One file per audit: the first one uses up the limit.
+        let one = WatchConfig {
+            scrub_time_limit: Some(Duration::from_nanos(1)),
+            ..unlimited.clone()
+        };
+        let now = Utc::now();
+
+        let first = run_nas_audit(&none, now).unwrap();
+        assert!(first.healthy, "{:?}", first.problems);
+        assert_eq!((first.manifests_verified_now, first.scrub_pending), (0, 2));
+        let second = run_nas_audit(&one, now).unwrap();
+        assert_eq!(
+            (second.manifests_verified_now, second.scrub_pending),
+            (1, 1)
+        );
+        let third = run_nas_audit(&one, now + chrono::Duration::hours(1)).unwrap();
+        assert_eq!((third.manifests_verified_now, third.scrub_pending), (1, 0));
+
+        // Both are due again: the oldest check (a) goes first, b keeps its last result.
+        let due = now + chrono::Duration::hours(200);
+        let fourth = run_nas_audit(&one, due).unwrap();
+        assert!(fourth.healthy, "{:?}", fourth.problems);
+        assert_eq!(
+            (fourth.manifests_verified_now, fourth.scrub_pending),
+            (1, 1)
+        );
+        let cache = std::fs::read_to_string(one.state_dir.join("verified_cache.json")).unwrap();
+        let cache: serde_json::Value = serde_json::from_str(&cache).unwrap();
+        let checked = |key: &str| cache["entries"][key]["verified_at_epoch"].as_i64();
+        assert_eq!(checked("a/FULL/a.7z.manifest.json"), Some(due.timestamp()));
+
+        // Damage that is already known stays reported while its new check waits. A changed file
+        // waits as well, but goes first in the next audit.
+        std::fs::write(&b, b"XXXX").unwrap();
+        let found = run_nas_audit(&one, due).unwrap();
+        assert!(!found.healthy);
+        let later = due + chrono::Duration::hours(200);
+        let waiting = run_nas_audit(&none, later).unwrap();
+        assert_eq!(waiting.problems, found.problems);
+        assert_eq!(waiting.scrub_pending, 2);
+    }
+
+    #[test]
+    fn future_dates_are_reported_and_do_not_count_as_fresh() {
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let now = Utc::now();
+        let lsn = |last: u32| MsSqlLsnMetadata {
+            first_lsn: format!("{last}0"),
+            last_lsn: format!("{last}5"),
+            checkpoint_lsn: format!("{last}0"),
+            database_backup_lsn: "0".to_string(),
+            backup_set_guid: format!("g{last}"),
+            differential_base_guid: None,
+            recovery_fork_id: "fork".to_string(),
+            backup_start_utc: None,
+            backup_finish_utc: None,
+            server_utc_offset_minutes: None,
+            logical_files: Vec::new(),
+            has_backup_checksums: Some(true),
+            is_damaged: false,
+        };
+        let write = |name: &str, engine, db: &str, created, lsn| {
+            write_backup_engine(&nas, db, engine, BackupKind::Full, name, b"x", created, lsn)
+        };
+        let ms = DatabaseEngine::MsSql;
+        let pg = DatabaseEngine::PostgreSql;
+        let year = chrono::Duration::days(365);
+        let old = now - chrono::Duration::days(3);
+        write("ms_old.7z", ms, "erp", old, Some(lsn(1)));
+        write("ms_future.7z", ms, "erp", now + year, Some(lsn(2)));
+        write("pg_future.7z", pg, "shop", now + year, None);
+        // Small differences between clocks are normal.
+        write("ok.7z", pg, "ok", now + chrono::Duration::minutes(50), None);
+        let cfg = WatchConfig {
+            backup_root: nas.clone(),
+            state_dir: tmp.path().join("state"),
+            ..Default::default()
+        };
+        let report = run_nas_audit(&cfg, now).unwrap();
+        for db in ["erp", "shop"] {
+            let found: Vec<_> = report
+                .problems
+                .iter()
+                .filter(|p| p.contains(&format!("'{db}'")) && p.contains("in the future"))
+                .collect();
+            assert_eq!(found.len(), 1, "{:?}", report.problems);
+        }
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.contains("'erp'") && p.contains("FULL backup is too old")),
+            "{:?}",
+            report.problems
+        );
+        assert!(!report.problems.iter().any(|p| p.contains("'ok'")));
+
+        // The clock is right again: the locked future-dated backups must not alarm for a year.
+        write("ms_new.7z", ms, "erp", now, Some(lsn(3)));
+        write("pg_new.7z", pg, "shop", now, None);
+        let fixed = run_nas_audit(&cfg, now).unwrap();
+        assert!(fixed.healthy, "{:?}", fixed.problems);
+    }
+
+    #[test]
+    fn retired_databases_do_not_report_the_free_space_of_their_last_backup() {
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        write_backup(&nas, "old_shop", BackupKind::Full, "o.7z", b"x", None);
+        write_backup_engine(
+            &nas,
+            "live",
+            DatabaseEngine::MsSql,
+            BackupKind::Full,
+            "l.7z",
+            b"x",
+            Utc::now() - chrono::Duration::hours(1),
+            None,
+        );
+        let manifest_path = nas.join("old_shop/FULL/o.7z.manifest.json");
+        let mut manifest: BackupManifest =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        manifest.server_free_bytes = GIB;
+        std::fs::write(&manifest_path, manifest.to_pretty_json().unwrap()).unwrap();
+
+        let mut cfg = WatchConfig {
+            backup_root: nas,
+            state_dir: tmp.path().join("state"),
+            ..Default::default()
+        };
+        let low = |cfg: &WatchConfig| {
+            let report = run_nas_audit(cfg, Utc::now()).unwrap();
+            report.problems.iter().any(|p| p.contains("free space"))
+        };
+        assert!(low(&cfg));
+        cfg.retired_databases = vec!["old_shop".to_string()];
+        assert!(!low(&cfg));
+        cfg.required_databases = vec!["live".to_string()];
+        assert!(!low(&cfg));
+        // An explicit requirement wins over the retired list.
+        cfg.required_databases = vec!["old_shop".to_string()];
+        assert!(low(&cfg));
+    }
+
+    #[test]
     fn watcher_audits_v2_lzlab_recovery_sidecars_and_flags_degraded_protection() {
         use db2worm_core::{
             ArchiveCodec, MANIFEST_SCHEMA_VERSION_V2, RecoveryProtectionStatus,
@@ -1910,6 +2091,19 @@ mod tests {
             "expected sidecar WORM-lock violation: {:?}",
             locked_check.problems
         );
+        // The watcher's own minimum enables the check by itself and ends with the minimum.
+        let mut min_cfg = cfg.clone();
+        min_cfg.min_worm_lock_days = 30;
+        min_cfg.worm_lock_grace_minutes = 5;
+        for (days, must_be_locked) in [(29, true), (31, false)] {
+            let rep = run_nas_audit(&min_cfg, now + chrono::Duration::days(days)).unwrap();
+            assert_eq!(
+                rep.problems.iter().any(|p| p.contains("NOT WORM-locked")),
+                must_be_locked,
+                "day {days}: {:?}",
+                rep.problems
+            );
+        }
         // Second run within scrub TTL hits cached `immutable_checked` branch cleanly.
         let locked_cached = run_nas_audit(&worm_cfg, now + chrono::Duration::minutes(31)).unwrap();
         assert!(!locked_cached.healthy);

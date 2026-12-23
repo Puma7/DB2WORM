@@ -375,6 +375,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                     let files_restored = 1 + kit.wal_files_staged + kit.history_files_staged;
                     let duration_secs = started.elapsed().as_secs();
                     Ok(RestoreTestRecord {
+                        source_id: timeline.source_id.clone(),
                         operation_id: op_id,
                         database_name: timeline.database_name.clone(),
                         tested_at_utc: Utc::now(),
@@ -492,6 +493,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
                     };
                     let duration_secs = started.elapsed().as_secs();
                     Ok(RestoreTestRecord {
+                        source_id: timeline.source_id.clone(),
                         operation_id: op_id,
                         database_name: manifest.database_name.clone(),
                         tested_at_utc: Utc::now(),
@@ -607,6 +609,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             };
             let duration_secs = started.elapsed().as_secs();
             Ok(RestoreTestRecord {
+                source_id: timeline.source_id.clone(),
                 operation_id: op_id,
                 database_name: plan.database_name.clone(),
                 tested_at_utc: Utc::now(),
@@ -651,6 +654,7 @@ pub async fn execute_automated_restore_test_with_timelines_and_progress(
             // Always persist failed restore test attempts so older passing records cannot mask failures (#4)!
             if let Ok(cat) = catalog.lock() {
                 let failed_rec = RestoreTestRecord {
+                    source_id: source_id.map(str::to_string),
                     operation_id: op_id,
                     database_name: database_name.to_string(),
                     tested_at_utc: Utc::now(),

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, SevenZipConfig};
-use db2worm_catalog::CatalogStore;
+use db2worm_catalog::{CatalogStore, ChainBreak};
 use db2worm_core::{
     AuditEvent, BackupKind, DatabaseEngine, DiskGuardConfig, GIB, LZLAB_DEFAULT_ZSTD_LEVEL,
     LzLabCodec, LzLabProfile, OperationId, SecretString, WormProtectionLevel,
@@ -23,10 +23,12 @@ use crate::jobs::{
     JobOptionsConfig, SqlServerCompressionMode,
 };
 use crate::pipeline::{
-    LiveRestoreVerifier, PendingReplayKindFilter, PipelineError, PipelineExecutionOptions,
-    check_network_gate, execute_automated_restore_test_with_timelines_and_progress,
-    execute_backup_pipeline_with_options, open_configured_storage_with_s3_override,
-    replay_pending_uploads_filtered, replay_pending_uploads_with_options,
+    LiveRestoreVerifier, OfflineStorage, PendingReplayKindFilter, PipelineError,
+    PipelineExecutionOptions, check_network_gate,
+    execute_automated_restore_test_with_timelines_and_progress,
+    execute_backup_pipeline_with_options, list_pending_uploads_for_source,
+    open_configured_storage_with_s3_override, replay_pending_uploads_filtered,
+    replay_pending_uploads_with_options,
 };
 use crate::producers::{
     LiveDbRestoreVerifier, LiveStandbyExecutor, ProducerExecutionOptions,
@@ -55,7 +57,7 @@ pub struct JobExecutionOptions {
     pub host_label: Option<String>,
     pub archive_password_env: String,
     pub staging_root_override: Option<PathBuf>,
-    pub local_backup_copy_dir: Option<PathBuf>,
+    pub local_copy: Option<crate::pipeline::LocalCopyTarget>,
     pub subfolder_per_database: bool,
     pub encrypt_connection: bool,
     pub mssql_checksum: bool,
@@ -105,7 +107,7 @@ impl Default for JobExecutionOptions {
             host_label: None,
             archive_password_env: "DB2WORM_7Z_PASSWORD".to_string(),
             staging_root_override: None,
-            local_backup_copy_dir: None,
+            local_copy: None,
             subfolder_per_database: true,
             encrypt_connection: true,
             mssql_checksum: true,
@@ -157,6 +159,7 @@ fn pipeline_error_code(err: &PipelineError) -> &'static str {
         PipelineError::Catalog(_) => "E_CATALOG",
         PipelineError::Restore(_) => "E_RESTORE",
         PipelineError::Core(_) => "E_CORE",
+        PipelineError::OnlyLocalCopy { source, .. } => pipeline_error_code(source),
         PipelineError::Cancelled => "CANCELLED",
         PipelineError::Io(_) => "E_IO",
     }
@@ -428,13 +431,14 @@ pub async fn execute_scheduled_action_with_job_options(
         .await;
     }
 
-    // If this action applies to zero configured databases (e.g. LOG/DIFF on PostgreSQL-only),
-    // skip cleanly without touching alert state or pinging the heartbeat (#17)!
+    // PostgreSQL and the system databases of SQL Server get FULL backups only. If this action applies
+    // to none of the databases, skip cleanly without touching alert state or pinging the heartbeat (#17)!
     let applicable_dbs: Vec<_> = enabled_dbs
         .iter()
         .filter(|db| {
-            !(db.engine == DatabaseEngine::PostgreSql
-                && matches!(action, ScheduledAction::Diff | ScheduledAction::Log))
+            !matches!(action, ScheduledAction::Diff | ScheduledAction::Log)
+                || (db.engine == DatabaseEngine::MsSql
+                    && !db2worm_core::is_system_database(db.engine, &db.name))
         })
         .cloned()
         .collect();
@@ -594,7 +598,24 @@ pub async fn execute_scheduled_action_with_job_options(
     // Ride out transient ISP/Tailscale outages within `storage.upload_outage_tolerance_secs`
     // while failing fast on permanent misconfiguration, expired keys, DERP-guard blocks, or missing Tailscale.
     let mut network_path_label: Option<String> = None;
-    match check_network_gate_with_outage_retry(cfg, job_opts.progress.as_ref(), op_id).await {
+    // With a second copy the backup still runs when the storage is unreachable. Transaction logs
+    // then do not wait for the full outage tolerance, because their schedule is tight.
+    let has_offline_fallback =
+        job_opts.local_copy.is_some() && action != ScheduledAction::RestoreTest;
+    let startup_policy = if has_offline_fallback && action == ScheduledAction::Log {
+        capped_outage_policy(cfg, OFFLINE_LOG_WAIT_SECS)
+    } else {
+        executor_outage_policy(cfg)
+    };
+    let mut is_storage_offline = false;
+    match check_network_gate_with_outage_retry(
+        cfg,
+        startup_policy,
+        job_opts.progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
         Ok(report) => {
             if let Some(ref mode) = report.target_link_mode {
                 let label = mode.summary_label();
@@ -660,23 +681,35 @@ pub async fn execute_scheduled_action_with_job_options(
                     msg.clone(),
                 ));
             }
-            return finalize_with_notify_opts(
-                cfg,
-                op_id,
-                action,
-                &action_scope,
-                succeeded_dbs,
-                vec![("network_gate".to_string(), msg)],
-                vec![ProblemKey::new(
-                    "network_gate",
+            if !has_offline_fallback {
+                return finalize_with_notify_opts(
+                    cfg,
+                    op_id,
+                    action,
                     &action_scope,
-                    "E_NETWORK_GATE",
-                )],
-                preflight_warnings,
-                job_opts.notify_on_failure,
-                false,
-            )
-            .await;
+                    succeeded_dbs,
+                    vec![("network_gate".to_string(), msg)],
+                    vec![ProblemKey::new(
+                        "network_gate",
+                        &action_scope,
+                        "E_NETWORK_GATE",
+                    )],
+                    preflight_warnings,
+                    job_opts.notify_on_failure,
+                    false,
+                )
+                .await;
+            }
+            failed_dbs.push((
+                "network_gate".to_string(),
+                format!("{msg}. {ONLY_LOCAL_COPY}"),
+            ));
+            problem_keys.push(ProblemKey::new(
+                "network_gate",
+                &action_scope,
+                "E_NETWORK_GATE",
+            ));
+            is_storage_offline = true;
         }
     }
 
@@ -805,66 +838,70 @@ pub async fn execute_scheduled_action_with_job_options(
         None
     };
 
-    let backend = match open_configured_storage_with_outage_retry(
-        cfg,
-        smb_pw.as_ref(),
-        None,
-        job_opts.progress.as_ref(),
-        op_id,
-    )
-    .await
-    {
-        Ok(b) => b,
-        Err(PipelineError::Cancelled) => {
-            preflight_warnings.push("Cancelled by operator".to_string());
-            return ActionRunSummary {
-                operation_id: op_id,
-                action,
-                succeeded_dbs,
-                failed_dbs,
-                preflight_warnings,
-                alert_decision: "cancelled".to_string(),
-                dead_man_pinged: false,
-            };
-        }
-        Err(err) => {
-            let msg = format!("Storage connection failed: {err}");
-            if let Ok(cat) = catalog.lock() {
-                let _ = cat.record_audit_event(&AuditEvent::failure(
-                    op_id,
-                    "executor.storage",
-                    "E_STORAGE",
-                    msg.clone(),
-                ));
+    let mut backend: Box<dyn StorageBackend> = if is_storage_offline {
+        Box::new(OfflineStorage::new(UNREACHABLE_AT_START))
+    } else {
+        match open_configured_storage_with_outage_retry(
+            cfg,
+            startup_policy,
+            smb_pw.as_ref(),
+            None,
+            job_opts.progress.as_ref(),
+            op_id,
+        )
+        .await
+        {
+            Ok(b) => b,
+            Err(PipelineError::Cancelled) => {
+                preflight_warnings.push("Cancelled by operator".to_string());
+                return ActionRunSummary {
+                    operation_id: op_id,
+                    action,
+                    succeeded_dbs,
+                    failed_dbs,
+                    preflight_warnings,
+                    alert_decision: "cancelled".to_string(),
+                    dead_man_pinged: false,
+                };
             }
-            return finalize_with_notify_opts(
-                cfg,
-                op_id,
-                action,
-                &action_scope,
-                succeeded_dbs,
-                vec![("storage".to_string(), msg)],
-                vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
-                preflight_warnings,
-                job_opts.notify_on_failure,
-                false,
-            )
-            .await;
+            Err(err) => {
+                let msg = format!("Storage connection failed: {err}");
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "executor.storage",
+                        "E_STORAGE",
+                        msg.clone(),
+                    ));
+                }
+                if !has_offline_fallback {
+                    return finalize_with_notify_opts(
+                        cfg,
+                        op_id,
+                        action,
+                        &action_scope,
+                        succeeded_dbs,
+                        vec![("storage".to_string(), msg)],
+                        vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
+                        preflight_warnings,
+                        job_opts.notify_on_failure,
+                        false,
+                    )
+                    .await;
+                }
+                failed_dbs.push(("storage".to_string(), format!("{msg}. {ONLY_LOCAL_COPY}")));
+                problem_keys.push(ProblemKey::new("storage", &action_scope, "E_STORAGE"));
+                is_storage_offline = true;
+                Box::new(OfflineStorage::new(UNREACHABLE_AT_START))
+            }
         }
     };
 
-    let staging_multiplier = match job_opts.archive_format {
-        ArchiveFormat::None => 100,
-        ArchiveFormat::LzLab => 170,
-        ArchiveFormat::SevenZip | ArchiveFormat::Zip if job_opts.compression_level == 0 => 200,
-        ArchiveFormat::SevenZip | ArchiveFormat::Zip => 150,
-    } + if job_opts.recovery_parity_k.is_some()
-        && job_opts.archive_format != ArchiveFormat::LzLab
-    {
-        15
-    } else {
-        0
-    };
+    let staging_multiplier = crate::disk_need::staging_multiplier_percent(
+        job_opts.archive_format,
+        job_opts.compression_level,
+        job_opts.recovery_parity_k.is_some(),
+    );
     let disk_guard =
         DiskGuardConfig::with_min_free_gb(cfg.server.min_free_disk_gb, staging_multiplier);
     let mut msdb_cleaned_instances: std::collections::HashSet<(
@@ -965,6 +1002,7 @@ pub async fn execute_scheduled_action_with_job_options(
         None
     };
 
+    let mut missed_copies = Vec::new();
     for (db_idx, db) in applicable_dbs.iter().enumerate() {
         if job_opts
             .progress
@@ -1115,7 +1153,9 @@ pub async fn execute_scheduled_action_with_job_options(
                 // pending regular FULL hits `CircuitBreakerTripped`, record an alert/audit error for
                 // the pending FULL while STILL proceeding with the scheduled LOG backup so SQL Server's
                 // `.ldf` transaction log can truncate and never fills the production disk!
-                if kind == BackupKind::Log {
+                if is_storage_offline {
+                    // Pending backups stay queued until the storage is back.
+                } else if kind == BackupKind::Log {
                     if let Err(err) = replay_pending_uploads_filtered(
                         cfg,
                         archiver.as_ref(),
@@ -1129,33 +1169,42 @@ pub async fn execute_scheduled_action_with_job_options(
                         job_opts.progress.as_ref(),
                         job_opts.override_stuck_part_breaker,
                         PendingReplayKindFilter::LogOnly,
+                        &mut missed_copies,
                     )
                     .await
                     {
                         let code = pipeline_error_code(&err);
                         error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending LOG upload segment");
-                        failed_dbs.push((
-                            db.name.clone(),
-                            describe_pending_replay_failure(&cfg.data_dir, &err),
-                        ));
-                        problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
-                        continue;
+                        if has_offline_fallback && err.is_storage_failure() {
+                            backend.close().await.ok();
+                            backend = Box::new(OfflineStorage::new(err.to_string()));
+                            is_storage_offline = true;
+                        } else {
+                            failed_dbs.push((
+                                db.name.clone(),
+                                describe_pending_replay_failure(&cfg.data_dir, &err),
+                            ));
+                            problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
+                            continue;
+                        }
                     }
-                    if let Err(err) = replay_pending_uploads_filtered(
-                        cfg,
-                        archiver.as_ref(),
-                        backend.as_ref(),
-                        catalog,
-                        Some(&db.name),
-                        Some(source_id.as_str()),
-                        archive_pw.as_ref(),
-                        observed_worm,
-                        Some(&disk_guard),
-                        job_opts.progress.as_ref(),
-                        job_opts.override_stuck_part_breaker,
-                        PendingReplayKindFilter::NonLogOnly,
-                    )
-                    .await
+                    if !is_storage_offline
+                        && let Err(err) = replay_pending_uploads_filtered(
+                            cfg,
+                            archiver.as_ref(),
+                            backend.as_ref(),
+                            catalog,
+                            Some(&db.name),
+                            Some(source_id.as_str()),
+                            archive_pw.as_ref(),
+                            observed_worm,
+                            Some(&disk_guard),
+                            job_opts.progress.as_ref(),
+                            job_opts.override_stuck_part_breaker,
+                            PendingReplayKindFilter::NonLogOnly,
+                            &mut missed_copies,
+                        )
+                        .await
                     {
                         let code = pipeline_error_code(&err);
                         if matches!(
@@ -1185,6 +1234,11 @@ pub async fn execute_scheduled_action_with_job_options(
                                 "pending_full_replay",
                                 code,
                             ));
+                        } else if has_offline_fallback && err.is_storage_failure() {
+                            warn!(operation_id = %op_id, db = %db.name, error = %err, "Storage failed during the replay; this run writes only the second copy");
+                            backend.close().await.ok();
+                            backend = Box::new(OfflineStorage::new(err.to_string()));
+                            is_storage_offline = true;
                         } else {
                             error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending non-LOG upload segment");
                             failed_dbs.push((
@@ -1207,13 +1261,19 @@ pub async fn execute_scheduled_action_with_job_options(
                     Some(&disk_guard),
                     job_opts.progress.as_ref(),
                     job_opts.override_stuck_part_breaker,
+                    &mut missed_copies,
                 )
                 .await
                 {
                     let code = pipeline_error_code(&err);
                     error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending upload segment");
                     let detail = describe_pending_replay_failure(&cfg.data_dir, &err);
-                    if kind == BackupKind::Full && !pending_failure_affects_new_uploads(&err) {
+                    if has_offline_fallback && err.is_storage_failure() {
+                        backend.close().await.ok();
+                        backend = Box::new(OfflineStorage::new(err.to_string()));
+                        is_storage_offline = true;
+                    } else if kind == BackupKind::Full && !pending_failure_affects_new_uploads(&err)
+                    {
                         // A new FULL does not depend on the broken segment and is what restarts
                         // the chain, so it still runs. The broken segment keeps its own alert.
                         failed_dbs.push((
@@ -1227,6 +1287,13 @@ pub async fn execute_scheduled_action_with_job_options(
                         continue;
                     }
                 }
+
+                // One regular FULL waiting for its upload is enough: further ones during the same
+                // outage would fill the working folder and move the differential base each time.
+                let copy_only = copy_only
+                    || (is_storage_offline
+                        && kind == BackupKind::Full
+                        && has_pending_full(&cfg.data_dir, &db.name, db.engine, &source_id));
 
                 if matches!(kind, BackupKind::Diff | BackupKind::Log)
                     && let Some(detail) =
@@ -1297,7 +1364,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         .clone()
                         .or_else(|| Some(db.host.clone())),
                     subfolder_per_database: job_opts.subfolder_per_database,
-                    local_backup_copy_dir: job_opts.local_backup_copy_dir.clone(),
+                    local_copy: job_opts.local_copy.clone(),
                     preflight_already_verified: true,
                     progress: job_opts.progress.clone(),
                     lzlab_profile: job_opts.lzlab_profile,
@@ -1358,6 +1425,29 @@ pub async fn execute_scheduled_action_with_job_options(
                                 &db.name,
                                 "after_backup_sql",
                                 "E_AFTER_BACKUP_SQL",
+                            ));
+                        }
+                        if let Some(detail) = outcome.local_copy_error {
+                            failed_dbs.push((
+                                format!("{}:local_copy", db.name),
+                                format!("Backup is stored and usable, but the second copy failed: {detail}. {COPY_GAP}"),
+                            ));
+                            problem_keys.push(ProblemKey::new(
+                                &db.name,
+                                "local_copy",
+                                "E_LOCAL_COPY",
+                            ));
+                        }
+                        if db.engine == DatabaseEngine::MsSql
+                            && let Some(detail) =
+                                broken_chain_detail(cfg, catalog, &db.name, &source_id, kind)
+                        {
+                            error!(operation_id = %op_id, db = %db.name, "{detail}");
+                            failed_dbs.push((format!("{}:chain", db.name), detail));
+                            problem_keys.push(ProblemKey::new(
+                                &db.name,
+                                "chain",
+                                "E_BACKUP_CHAIN_BROKEN",
                             ));
                         }
                         // Instance-wide msdb cleanup is decoupled from NAS retention and requires explicit opt-in (#36).
@@ -1431,6 +1521,18 @@ pub async fn execute_scheduled_action_with_job_options(
     if let Some(ref p) = job_opts.progress {
         p.set_protected_phase(None);
         p.set_current_db(None, succeeded_dbs.len(), total_dbs);
+    }
+    // Reported even if the new backups got their copies: those would hide the gap.
+    for (name, detail) in missed_copies {
+        let scope = format!("{name}:local_copy");
+        if failed_dbs.iter().any(|(who, _)| *who == scope) {
+            continue;
+        }
+        failed_dbs.push((
+            scope,
+            format!("A backup that waited for its upload is stored now, but its second copy failed: {detail}. {COPY_GAP}"),
+        ));
+        problem_keys.push(ProblemKey::new(&name, "local_copy", "E_LOCAL_COPY"));
     }
     if cancelled_by_operator {
         preflight_warnings.push("Cancelled by operator".to_string());
@@ -1543,7 +1645,7 @@ async fn dispatch_preflight_warning_alert(
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let cur = AlertState::load(&state_path).unwrap_or_default();
     let keys = vec![ProblemKey::new("tailscale", "preflight", "W_KEY_EXPIRING")];
-    let (decision, next_state) = plan_scoped_alert_transition(
+    let (decision, mut next_state) = plan_scoped_alert_transition(
         &cur,
         "tailscale.preflight",
         &keys,
@@ -1563,9 +1665,12 @@ async fn dispatch_preflight_warning_alert(
                 body: warnings.join("\n"),
             })
             .await;
-        if notifier.confirms_delivery(&disp) {
-            let _ = next_state.save(&state_path);
+        if !notifier.confirms_delivery(&disp) {
+            next_state.mark_undelivered(&cur, "tailscale.preflight");
         }
+    }
+    if next_state != cur {
+        let _ = next_state.save(&state_path);
     }
 }
 
@@ -1614,7 +1719,7 @@ async fn dispatch_derp_relay_warning_alert(
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let cur = AlertState::load(&state_path).unwrap_or_default();
     let keys = vec![ProblemKey::new("tailscale", "derp", "W_DERP_RELAY")];
-    let (decision, next_state) = plan_scoped_alert_transition(
+    let (decision, mut next_state) = plan_scoped_alert_transition(
         &cur,
         "tailscale.derp",
         &keys,
@@ -1637,9 +1742,12 @@ async fn dispatch_derp_relay_warning_alert(
                 ),
             })
             .await;
-        if notifier.confirms_delivery(&disp) {
-            let _ = next_state.save(&state_path);
+        if !notifier.confirms_delivery(&disp) {
+            next_state.mark_undelivered(&cur, "tailscale.derp");
         }
+    }
+    if next_state != cur {
+        let _ = next_state.save(&state_path);
     }
 }
 
@@ -1727,8 +1835,8 @@ async fn finalize_with_notify_opts(
     let _alert_guard = crate::lanes::ALERT_STATE_LOCK.lock().await;
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let current_state = AlertState::load(&state_path).unwrap_or_default();
-    // Scope incidents per action using structured `ProblemKey`s (#17, #69) and commit ONLY after delivery (#34)!
-    let (decision, next_state) = plan_scoped_alert_transition(
+    // Scope incidents per action using structured `ProblemKey`s (#17, #69).
+    let (decision, mut next_state) = plan_scoped_alert_transition(
         &current_state,
         action_scope,
         &problem_keys,
@@ -1746,13 +1854,24 @@ async fn finalize_with_notify_opts(
     .to_string();
 
     let mut dead_man_pinged = false;
-    let mut state_committed = true;
 
+    // After the cutover no COPY_ONLY FULL runs any more that could settle its own failure.
+    if action == ScheduledAction::FullRegular
+        && problems.is_empty()
+        && !succeeded_dbs.is_empty()
+        && let Some(prefix) = action_scope.strip_suffix("FullRegular")
+    {
+        next_state.scoped.remove(&format!("{prefix}FullCopyOnly"));
+    }
+    if !problems.is_empty() && !notify_on_failure {
+        // The light shows the failure, but the operator wants no messages about it (#37).
+        next_state.mark_silent(action_scope);
+    }
     if let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg)) {
         if problems.is_empty() {
             // Only ping Dead-Man's-Switch when at least one DB succeeded, caller did not defer
             // until after `after_backup_script` (#37), AND no other scope has an unresolved incident (#17)!
-            if !defer_dms_ping && !succeeded_dbs.is_empty() && next_state.scoped.is_empty() {
+            if !defer_dms_ping && !succeeded_dbs.is_empty() && !next_state.blocks_heartbeat() {
                 match notifier.ping_dead_man_switch(op_id).await {
                     Ok(pinged) => dead_man_pinged = pinged,
                     Err(err) => {
@@ -1774,18 +1893,16 @@ async fn finalize_with_notify_opts(
                     })
                     .await;
                 if !notifier.confirms_delivery(&disp) {
-                    warn!(operation_id = %op_id, errors = ?disp.errors, "Recovery delivery failed; deferring AlertState commit (#34)");
-                    state_committed = false;
+                    warn!(operation_id = %op_id, errors = ?disp.errors, "Recovery delivery failed; the next run tries again (#34)");
+                    next_state.mark_undelivered(&current_state, action_scope);
                 }
             }
-        } else if !notify_on_failure {
-            // Do not record silent/suppressed job failures into global incident state (avoids blocking
-            // DMS globally or sending unprompted ALL CLEAR recovery later, #37).
-            state_committed = false;
-        } else if matches!(
-            decision,
-            AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
-        ) {
+        } else if notify_on_failure
+            && matches!(
+                decision,
+                AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. }
+            )
+        {
             let disp = notifier
                 .dispatch_report(&NotificationMessage {
                     operation_id: op_id,
@@ -1795,13 +1912,15 @@ async fn finalize_with_notify_opts(
                 })
                 .await;
             if !notifier.confirms_delivery(&disp) {
-                warn!(operation_id = %op_id, errors = ?disp.errors, "Alert delivery failed; deferring AlertState commit so next run retries (#34)");
-                state_committed = false;
+                warn!(operation_id = %op_id, errors = ?disp.errors, "Alert delivery failed; the next run tries again (#34)");
+                next_state.mark_undelivered(&current_state, action_scope);
             }
         }
+    } else if !problems.is_empty() {
+        next_state.mark_undelivered(&current_state, action_scope);
     }
 
-    if state_committed && (next_state != current_state || !state_path.is_file()) {
+    if next_state != current_state || !state_path.is_file() {
         let _ = next_state.save(&state_path);
     }
 
@@ -2073,75 +2192,22 @@ pub async fn execute_named_backup_job_with_override(
     }
     let mut discovered_all_offline = false;
     let db_names = if job.selection_mode == crate::jobs::DatabaseSelectionMode::AllNonSystem {
-        let probe_target = conn.to_database_target("master", &job.options);
-        let prod_opts = ProducerExecutionOptions {
-            encrypt_connection: conn.encrypt_connection,
-            secrets_data_dir: Some(cfg.data_dir.clone()),
-            ..ProducerExecutionOptions::from_legacy_target(&probe_target)
-        };
-        let discovered: Result<(Vec<String>, bool), String> = match conn.engine {
-            DatabaseEngine::MsSql => {
-                async {
-                    let ms_cfg = crate::producers::MsSqlBackupProducer::with_options(
-                        probe_target,
-                        prod_opts,
-                    )
-                    .build_client_config()
-                    .map_err(|e| e.to_string())?;
-                    let mut client = db2worm_db_mssql::MsSqlClient::connect(&ms_cfg)
-                        .await
-                        .map_err(|e| format!("MS SQL connect failed during discovery: {e}"))?;
-                    let found = client
-                        .discover_databases()
-                        .await
-                        .map_err(|e| format!("MS SQL database discovery failed: {e}"))?;
+        let discovered: Result<(Vec<String>, bool), String> =
+            crate::coverage::list_server_databases(&conn, &cfg.data_dir)
+                .await
+                .map(|found| {
                     let user_dbs: Vec<_> = found
                         .into_iter()
-                        .filter(|d| {
-                            !matches!(
-                                d.name.to_ascii_lowercase().as_str(),
-                                "master" | "model" | "msdb" | "tempdb"
-                            )
-                        })
+                        .filter(|d| !db2worm_core::is_system_database(conn.engine, &d.name))
                         .collect();
                     let online: Vec<String> = user_dbs
                         .iter()
-                        .filter(|d| {
-                            !job.options.ignore_offline_databases
-                                || d.state.eq_ignore_ascii_case("ONLINE")
-                        })
+                        .filter(|d| !job.options.ignore_offline_databases || d.is_online)
                         .map(|d| d.name.clone())
                         .collect();
-                    let all_off = !user_dbs.is_empty()
-                        && online.is_empty()
-                        && job.options.ignore_offline_databases;
-                    Ok((online, all_off))
-                }
-                .await
-            }
-            DatabaseEngine::PostgreSql => {
-                async {
-                    let pg_cfg = crate::producers::PostgresBackupProducer::with_options(
-                        probe_target,
-                        prod_opts,
-                    )
-                    .build_pg_config()
-                    .map_err(|e| e.to_string())?;
-                    let found = db2worm_db_postgres::discover_postgres_databases(&pg_cfg)
-                        .await
-                        .map_err(|e| format!("PostgreSQL database discovery failed: {e}"))?;
-                    Ok((
-                        found
-                            .into_iter()
-                            .filter(|d| d.name != "postgres")
-                            .map(|d| d.name)
-                            .collect(),
-                        false,
-                    ))
-                }
-                .await
-            }
-        };
+                    let all_offline = !user_dbs.is_empty() && online.is_empty();
+                    (online, all_offline)
+                });
         match discovered {
             Ok((list, all_off)) => {
                 discovered_all_offline = all_off;
@@ -2237,7 +2303,7 @@ pub async fn execute_named_backup_job_with_override(
         host_label: Some(conn.host.clone()),
         archive_password_env: job.compression.password_env.clone(),
         staging_root_override: job.options.temp_staging_dir.clone(),
-        local_backup_copy_dir: job.options.local_backup_copy_dir.clone(),
+        local_copy: job.options.local_copy_target(),
         subfolder_per_database: job.options.subfolder_per_database,
         encrypt_connection: conn.encrypt_connection,
         mssql_checksum: job.options.checksum,
@@ -2373,7 +2439,7 @@ pub async fn execute_named_backup_job_with_override(
         if summary.failed_dbs.is_empty() && !summary.succeeded_dbs.is_empty() {
             let state_path = effective_cfg.data_dir.join("daemon_alert_state.json");
             let no_open_incidents = AlertState::load(&state_path).is_err()
-                || AlertState::load(&state_path).is_ok_and(|st| st.scoped.is_empty());
+                || AlertState::load(&state_path).is_ok_and(|st| !st.blocks_heartbeat());
             if no_open_incidents
                 && let Ok(notifier) = Notifier::new(hydrated_notify_config(&effective_cfg))
                 && let Ok(pinged) = notifier.ping_dead_man_switch(summary.operation_id).await
@@ -2803,6 +2869,10 @@ fn resolve_live_restore_verifier(
     job_id_slug: Option<&str>,
     allow_on_source_server: bool,
 ) -> Option<LiveDbRestoreVerifier> {
+    // DBCC CHECKDB always reports errors in a copy of `master` that is not the server's own one.
+    if db.engine == DatabaseEngine::MsSql && db.name.trim().eq_ignore_ascii_case("master") {
+        return None;
+    }
     let reserve_bytes = cfg
         .server
         .min_free_disk_gb
@@ -2885,6 +2955,14 @@ async fn finalize_standby_alerts(
 ) -> StandbyTaskRunSummary {
     let base_scope = format!("standby:{}", summary.task_id.trim().to_ascii_lowercase());
     let sync_scope = format!("{base_scope}:sync");
+    let standby_state = crate::standby::StandbyStateStore::load_checked(&cfg.data_dir).ok();
+    let promoted: Vec<String> = standby_state
+        .iter()
+        .flat_map(|store| store.entries_for_task(&summary.task_id))
+        .filter(|e| e.promoted_at_utc.is_some())
+        .map(|e| e.target_database.trim().to_string())
+        .collect();
+    skip_promoted_mirrors(&mut summary, &promoted);
 
     // Split sync vs per-database CHECKDB scopes so skipped cooldown polls — including mixed
     // wildcard runs where DB B runs CHECKDB while DB A is in cooldown — never emit a false
@@ -2962,7 +3040,7 @@ async fn finalize_standby_alerts(
             .restore_tasks
             .iter()
             .find(|t| t.id.eq_ignore_ascii_case(summary.task_id.trim()))
-        && let Ok(store) = crate::standby::StandbyStateStore::load_checked(&cfg.data_dir)
+        && let Some(store) = standby_state.as_ref()
     {
         let clock = cfg.display_clock(db2worm_core::Locale::En);
         let silent = store.silent_sources(task);
@@ -2988,7 +3066,7 @@ async fn finalize_standby_alerts(
             .collect::<Vec<_>>()
             .join("\n");
         if silent.is_empty() {
-            silent_body = silence_ended_body(&store, task);
+            silent_body = silence_ended_body(store, task);
         }
         (silent_decision, next_state) = plan_scoped_alert_transition(
             &next_state,
@@ -2998,8 +3076,15 @@ async fn finalize_standby_alerts(
             now,
         );
     }
+    // A database that took over is no mirror any more, so no later check could close its incident.
+    for target in &promoted {
+        next_state
+            .scoped
+            .remove(&format!("{base_scope}:checkdb:{target}"));
+    }
     let mut checkdb_decision = AlertDecision::HealthyNoOp;
-    let mut checkdb_send_alert = false;
+    let mut checkdb_alert_scopes: Vec<String> = Vec::new();
+    let mut checkdb_recovered_scopes: Vec<String> = Vec::new();
     let mut checkdb_recovered_dbs: Vec<String> = Vec::new();
     for r in summary.results.iter().filter(|r| r.checkdb_ran) {
         let db_scope = format!("{base_scope}:checkdb:{}", r.target_database.trim());
@@ -3022,10 +3107,11 @@ async fn finalize_standby_alerts(
         next_state = updated_state;
         match db_dec {
             AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
-                checkdb_send_alert = true;
+                checkdb_alert_scopes.push(db_scope);
             }
             AlertDecision::SendRecovery => {
                 checkdb_recovered_dbs.push(r.source_database.clone());
+                checkdb_recovered_scopes.push(db_scope);
             }
             AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
         }
@@ -3081,7 +3167,6 @@ async fn finalize_standby_alerts(
         let _ = cat.record_audit_event(&ev);
     }
 
-    let mut state_committed = true;
     if let Ok(notifier) = Notifier::new(hydrated_notify_config(cfg)) {
         let sync_body = summary
             .results
@@ -3105,10 +3190,10 @@ async fn finalize_standby_alerts(
         } else {
             sync_body.join("\n")
         };
-        let mut messages: Vec<(&str, NotificationMessage)> = Vec::new();
+        let mut messages: Vec<(Vec<String>, NotificationMessage)> = Vec::new();
         match &sync_decision {
             AlertDecision::SendRecovery => messages.push((
-                "Sync",
+                vec![sync_scope.clone()],
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "RECOVERY".to_string(),
@@ -3125,7 +3210,7 @@ async fn finalize_standby_alerts(
             )),
             AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
                 messages.push((
-                    "Sync",
+                    vec![sync_scope.clone()],
                     NotificationMessage {
                         operation_id: summary.operation_id,
                         severity: "CRITICAL".to_string(),
@@ -3142,7 +3227,7 @@ async fn finalize_standby_alerts(
         }
         match silent_decision {
             AlertDecision::SendRecovery => messages.push((
-                "Silent source",
+                vec![silent_scope.clone()],
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "RECOVERY".to_string(),
@@ -3155,7 +3240,7 @@ async fn finalize_standby_alerts(
             )),
             AlertDecision::SendNewAlert { .. } | AlertDecision::SendReminder { .. } => {
                 messages.push((
-                    "Silent source",
+                    vec![silent_scope.clone()],
                     NotificationMessage {
                         operation_id: summary.operation_id,
                         severity: "CRITICAL".to_string(),
@@ -3171,9 +3256,9 @@ async fn finalize_standby_alerts(
             }
             AlertDecision::SuppressDuplicate | AlertDecision::HealthyNoOp => {}
         }
-        if checkdb_send_alert {
+        if !checkdb_alert_scopes.is_empty() {
             messages.push((
-                "CHECKDB",
+                checkdb_alert_scopes,
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "CRITICAL".to_string(),
@@ -3187,7 +3272,7 @@ async fn finalize_standby_alerts(
         }
         if !checkdb_recovered_dbs.is_empty() {
             messages.push((
-                "CHECKDB",
+                checkdb_recovered_scopes,
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "RECOVERY".to_string(),
@@ -3204,24 +3289,48 @@ async fn finalize_standby_alerts(
             ));
         }
 
-        for (label, m) in messages {
+        for (scopes, m) in messages {
             let disp = notifier.dispatch_report(&m).await;
             if !notifier.confirms_delivery(&disp) {
                 warn!(
                     operation_id = %summary.operation_id,
-                    scope = label,
+                    scope = %scopes.join(", "),
                     errors = ?disp.errors,
-                    "Standby alert delivery failed; deferring AlertState commit so next run retries"
+                    "Standby alert delivery failed; the next run tries again"
                 );
-                state_committed = false;
+                for scope in &scopes {
+                    next_state.mark_undelivered(&current_state, scope);
+                }
             }
         }
     }
 
-    if state_committed && (next_state != loaded_state || !state_path.is_file()) {
+    if next_state != loaded_state || !state_path.is_file() {
         let _ = next_state.save(&state_path);
     }
     summary
+}
+
+/// A database that took over after a failover is refused on purpose, so it is no failed sync. The
+/// other databases of a `*` task keep their mirrors and their alerts.
+fn skip_promoted_mirrors(summary: &mut StandbyTaskRunSummary, promoted: &[String]) {
+    for r in &mut summary.results {
+        if r.sync_action != "refused_promoted"
+            || !promoted
+                .iter()
+                .any(|target| target.eq_ignore_ascii_case(r.target_database.trim()))
+        {
+            continue;
+        }
+        if let Some(refusal) = r.error.take()
+            && let Some(at) = summary
+                .failed_dbs
+                .iter()
+                .position(|(db, err)| *db == r.source_database && *err == refusal)
+        {
+            summary.failed_dbs.remove(at);
+        }
+    }
 }
 
 /// Says why no mirror misses backups any more. A promotion also ends the alert, without new backups.
@@ -3363,7 +3472,20 @@ pub async fn execute_standby_mirror_task_with_progress(
         .await;
     }
 
-    match check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id).await {
+    // A failover does not wait until an outage is over.
+    let gate = crate::standby::unless_failover_waits(
+        &cfg.data_dir,
+        crate::standby::OUTAGE_GRACE,
+        check_network_gate_with_outage_retry(
+            cfg,
+            executor_outage_policy(cfg),
+            progress.as_ref(),
+            op_id,
+        ),
+    )
+    .await
+    .unwrap_or(Err(PipelineError::Cancelled));
+    match gate {
         Ok(_) => {}
         Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
@@ -3406,15 +3528,21 @@ pub async fn execute_standby_mirror_task_with_progress(
     let archive_pw = crate::secrets::resolve_secret(&cfg.data_dir, pw_env_key)
         .or_else(|| crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD"));
 
-    let backend = match open_configured_storage_with_outage_retry(
-        cfg,
-        smb_pw.as_ref(),
-        None,
-        progress.as_ref(),
-        op_id,
+    let opened = crate::standby::unless_failover_waits(
+        &cfg.data_dir,
+        crate::standby::OUTAGE_GRACE,
+        open_configured_storage_with_outage_retry(
+            cfg,
+            executor_outage_policy(cfg),
+            smb_pw.as_ref(),
+            None,
+            progress.as_ref(),
+            op_id,
+        ),
     )
     .await
-    {
+    .unwrap_or(Err(PipelineError::Cancelled));
+    let backend = match opened {
         Ok(b) => b,
         Err(PipelineError::Cancelled) => return make_cancelled(task.name),
         Err(err) => {
@@ -3519,6 +3647,13 @@ pub async fn promote_standby_mirror_task(
         };
     };
 
+    // A sync that runs now stops its check and all work on other databases.
+    let _request = crate::standby::PromotionRequest::announce(
+        op_id,
+        &cfg.data_dir,
+        &task.id,
+        target_db_override,
+    );
     let _standby_guard = crate::standby::STANDBY_LOCK.lock().await;
     let executor = LiveStandbyExecutor::new(target_conn.clone(), cfg.data_dir.clone());
     let summary = promote_standby_task_with_executor(
@@ -3720,7 +3855,14 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         guards = async { (crate::lanes::RETENTION_GATE.read().await, target_lock.lock_owned().await) } => guards,
     };
 
-    match check_network_gate_with_outage_retry(cfg, progress.as_ref(), op_id).await {
+    match check_network_gate_with_outage_retry(
+        cfg,
+        executor_outage_policy(cfg),
+        progress.as_ref(),
+        op_id,
+    )
+    .await
+    {
         Ok(_) => {}
         Err(PipelineError::Cancelled) => return make_cancelled(),
         Err(err) => {
@@ -3767,6 +3909,7 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
 
     let backend = match open_configured_storage_with_outage_retry(
         cfg,
+        executor_outage_policy(cfg),
         smb_pw.as_ref(),
         s3_keys_override,
         progress.as_ref(),
@@ -3826,13 +3969,29 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
     outcome
 }
 
+/// How long a LOG backup with a second copy waits for an unreachable storage.
+const OFFLINE_LOG_WAIT_SECS: u64 = 60;
+
+/// Cause in the alert of each database; the alert of the storage itself has the details.
+const UNREACHABLE_AT_START: &str = "the storage was unreachable when the run started";
+
+/// Added to the alert about a missing second copy.
+const COPY_GAP: &str = "The copy folder alone is incomplete until the next FULL backup. Next step: check the copy folder in the job settings and its drive";
+/// Added to the alert when the storage is unreachable and the job has a copy folder.
+const ONLY_LOCAL_COPY: &str = "The backup still runs, but only into the copy folder of this server. Next step: make the storage reachable again; backups that wait for their upload follow automatically";
+
 fn executor_outage_policy(cfg: &DaemonConfig) -> OutageRetryPolicy {
-    if cfg.storage.upload_outage_tolerance_secs == 0 {
+    capped_outage_policy(cfg, u64::MAX)
+}
+
+fn capped_outage_policy(cfg: &DaemonConfig, max_secs: u64) -> OutageRetryPolicy {
+    let tolerance_secs = cfg.storage.upload_outage_tolerance_secs.min(max_secs);
+    if tolerance_secs == 0 {
         return OutageRetryPolicy::disabled();
     }
     #[cfg(not(test))]
     {
-        OutageRetryPolicy::from_tolerance_secs(cfg.storage.upload_outage_tolerance_secs)
+        OutageRetryPolicy::from_tolerance_secs(tolerance_secs)
     }
     #[cfg(test)]
     {
@@ -3970,6 +4129,18 @@ fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
     )
 }
 
+/// Whether a regular FULL of exactly this database, not of a namesake, waits for its upload.
+fn has_pending_full(
+    data_dir: &std::path::Path,
+    database_name: &str,
+    engine: DatabaseEngine,
+    source_id: &str,
+) -> bool {
+    list_pending_uploads_for_source(data_dir, Some(database_name), Some(source_id))
+        .iter()
+        .any(|rec| rec.engine == engine && rec.backup_kind == BackupKind::Full)
+}
+
 pub(crate) async fn wait_for_operator_cancel(progress: Option<&crate::JobProgressHandle>) {
     match progress {
         Some(p) => p.wait_cancelled().await,
@@ -4007,6 +4178,33 @@ async fn missing_base_full(
     match backend.file_size(&rel_path).await {
         Ok(None) => Some(format!(
             "The last FULL backup of '{database_name}' is not on the storage target (expected '{rel_path}'), so new DIFF and LOG backups cannot be restored there. Next step: run a FULL backup now. If the storage settings were changed, check that they point to the right target"
+        )),
+        _ => None,
+    }
+}
+
+/// Says so when the backup that was just stored cannot be restored, because something before it is
+/// missing. Every later run finds the gap again, so the incident stays open until a DIFF or FULL
+/// closes it.
+pub(crate) fn broken_chain_detail(
+    cfg: &DaemonConfig,
+    catalog: &Mutex<CatalogStore>,
+    database_name: &str,
+    source_id: &str,
+    kind: BackupKind,
+) -> Option<String> {
+    let chain_break = catalog
+        .lock()
+        .ok()?
+        .mssql_chain_break(database_name, source_id, &cfg.storage.target_id)
+        .map_err(|err| warn!(db = database_name, error = %err, "Could not check the backup chain"))
+        .ok()??;
+    match (chain_break, kind) {
+        (ChainBreak::LogGap, BackupKind::Log) => Some(format!(
+            "The LOG backup of '{database_name}' is stored, but the one before it is missing, so everything since that gap cannot be restored. Next step: run a DIFF or FULL backup now; it closes the gap for all later backups. If another program backs up the log of this database, switch that off"
+        )),
+        (ChainBreak::DiffWithoutBase, BackupKind::Diff) => Some(format!(
+            "The DIFF backup of '{database_name}' is stored, but DB2WORM does not have the FULL backup it builds on, so it cannot be restored. Next step: run a FULL backup now. If another program makes FULL backups of this database, set it to copy-only"
         )),
         _ => None,
     }
@@ -4109,11 +4307,12 @@ where
 
 async fn check_network_gate_with_outage_retry(
     cfg: &DaemonConfig,
+    policy: OutageRetryPolicy,
     progress: Option<&crate::JobProgressHandle>,
     op_id: OperationId,
 ) -> Result<PreflightReport, PipelineError> {
     retry_startup_with_outage_budget(
-        executor_outage_policy(cfg),
+        policy,
         progress,
         "network_gate",
         op_id,
@@ -4125,13 +4324,14 @@ async fn check_network_gate_with_outage_retry(
 
 async fn open_configured_storage_with_outage_retry(
     cfg: &DaemonConfig,
+    policy: OutageRetryPolicy,
     smb_pw: Option<&SecretString>,
     s3_keys_override: Option<(&SecretString, &SecretString)>,
     progress: Option<&crate::JobProgressHandle>,
     op_id: OperationId,
 ) -> Result<Box<dyn StorageBackend>, PipelineError> {
     retry_startup_with_outage_budget(
-        executor_outage_policy(cfg),
+        policy,
         progress,
         "storage_connect",
         op_id,
@@ -4169,6 +4369,127 @@ mod tests {
         }
     }
 
+    /// The storage folder is blocked by a file and the database is unreachable, so the run shows
+    /// how far a job gets without its storage.
+    #[allow(clippy::expect_used)]
+    async fn run_without_storage(
+        action: super::ScheduledAction,
+        has_copy_folder: bool,
+    ) -> Vec<String> {
+        use super::{DaemonConfig, JobExecutionOptions, Mutex};
+        use crate::config::OperatingMode;
+        let dir = tempfile::tempdir().expect("temp dir");
+        let blocked = dir.path().join("nas");
+        std::fs::write(&blocked, b"file").expect("blocking file");
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            mode: OperatingMode::Production,
+            network_profile: db2worm_core::NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..DaemonConfig::default()
+        };
+        std::fs::create_dir_all(&cfg.data_dir).expect("data dir");
+        cfg.server.min_free_disk_gb = 0;
+        cfg.storage.local_path = Some(blocked.join("sub"));
+        cfg.databases = vec![crate::config::DatabaseTargetConfig {
+            name: "shop".to_string(),
+            engine: db2worm_core::DatabaseEngine::MsSql,
+            host: "127.0.0.1".to_string(),
+            port: Some(1),
+            instance_name: None,
+            username: Some("backup".to_string()),
+            password_env: None,
+            windows_auth: false,
+            trust_server_certificate: true,
+            ca_cert_path: None,
+            sql_server_staging_dir: None,
+            msdb_cleanup_retention_days: None,
+            require_pg_globals: false,
+            pg_backup_mode: crate::config::PostgreSqlBackupMode::LogicalDump,
+            sql_compress: false,
+            enabled: true,
+        }];
+        let catalog = Mutex::new(db2worm_catalog::CatalogStore::open_in_memory().expect("catalog"));
+        let options = JobExecutionOptions {
+            archive_format: crate::jobs::ArchiveFormat::None,
+            local_copy: has_copy_folder.then(|| crate::pipeline::LocalCopyTarget {
+                root: dir.path().join("copies"),
+                subfolder_per_database: true,
+                retention_days: None,
+            }),
+            ..JobExecutionOptions::default()
+        };
+        let summary = super::execute_scheduled_action_with_job_options(
+            &cfg, &catalog, action, true, &options,
+        )
+        .await;
+        assert!(summary.succeeded_dbs.is_empty());
+        let storage = &summary.failed_dbs[0].1;
+        assert_eq!(
+            storage.contains("copy folder"),
+            has_copy_folder && action != super::ScheduledAction::RestoreTest,
+            "{storage}"
+        );
+        summary.failed_dbs.into_iter().map(|(who, _)| who).collect()
+    }
+
+    #[tokio::test]
+    async fn jobs_with_a_copy_folder_go_on_without_their_storage() {
+        use super::ScheduledAction::{FullRegular, Log, RestoreTest};
+        assert_eq!(run_without_storage(FullRegular, false).await, ["storage"]);
+        assert_eq!(run_without_storage(RestoreTest, true).await, ["storage"]);
+        for action in [FullRegular, Log] {
+            assert_eq!(run_without_storage(action, true).await, ["storage", "shop"]);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn a_waiting_full_of_a_namesake_does_not_count() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pending = dir.path().join("pending_uploads");
+        std::fs::create_dir_all(&pending).expect("journal dir");
+        let record = serde_json::json!({
+            "backup_id": db2worm_core::BackupId::new(),
+            "database_name": "shop",
+            "engine": db2worm_core::DatabaseEngine::MsSql,
+            "backup_kind": db2worm_core::BackupKind::Full,
+            "is_copy_only": false,
+            "staging_dir": "s",
+            "local_native_path": "s/shop.bak",
+            "original_file_name": "shop.bak",
+            "original_size_bytes": 1,
+            "mssql_lsn": null,
+            "source_id": "server-a",
+            "server_free_bytes": 1,
+            "created_at_utc": chrono::Utc::now(),
+        });
+        std::fs::write(pending.join("a.json"), record.to_string()).expect("journal");
+        let has = |engine, source| super::has_pending_full(dir.path(), "shop", engine, source);
+        assert!(has(db2worm_core::DatabaseEngine::MsSql, "server-a"));
+        assert!(!has(db2worm_core::DatabaseEngine::MsSql, "server-b"));
+        assert!(!has(db2worm_core::DatabaseEngine::PostgreSql, "server-a"));
+    }
+
+    #[test]
+    fn storage_failures_and_local_copies_keep_their_cause() {
+        use super::{PipelineError, StorageError};
+        let storage = || PipelineError::Storage(StorageError::Smb("gone".to_string()));
+        assert!(storage().is_storage_failure());
+        let breaker = PipelineError::Storage(StorageError::CircuitBreakerTripped {
+            dir: "d".to_string(),
+            stuck_count: 3,
+            stuck_bytes: 1,
+            max_allowed: 2,
+        });
+        assert!(!breaker.is_storage_failure());
+        let only_copy = PipelineError::OnlyLocalCopy {
+            path: "copy.7z".into(),
+            source: Box::new(storage()),
+        };
+        assert_eq!(super::pipeline_error_code(&only_copy), "E_STORAGE_IO");
+    }
+
     #[test]
     fn email_only_success_confirmation_excludes_webhooks_and_telegram() {
         let mut email_only = sample_notify_config();
@@ -4187,6 +4508,142 @@ mod tests {
         filter_notify_config_for_success_confirmation(&mut push_only, true, false);
         assert_eq!(push_only.webhook_urls.len(), 1);
         assert!(push_only.telegram.is_some());
+    }
+
+    /// Runs a job result through the alert path and returns the saved state.
+    #[allow(clippy::unwrap_used)]
+    async fn finish_run(
+        cfg: &super::DaemonConfig,
+        action: super::ScheduledAction,
+        is_ok: bool,
+        notify_on_failure: bool,
+    ) -> (super::ActionRunSummary, db2worm_notify::AlertState) {
+        let scope = format!("job:shop:{action:?}");
+        let (failed, keys) = if is_ok {
+            (Vec::new(), Vec::new())
+        } else {
+            (
+                vec![("erp".to_string(), "disk".to_string())],
+                vec![super::ProblemKey::new("erp", &scope, "E_X")],
+            )
+        };
+        let summary = super::finalize_with_notify_opts(
+            cfg,
+            super::OperationId::new(),
+            action,
+            &scope,
+            vec!["crm".to_string()],
+            failed,
+            keys,
+            Vec::new(),
+            notify_on_failure,
+            false,
+        )
+        .await;
+        let path = cfg.data_dir.join("daemon_alert_state.json");
+        (summary, db2worm_notify::AlertState::load(&path).unwrap())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_failure_that_reached_nobody_stays_open() {
+        use super::ScheduledAction::{FullCopyOnly, FullRegular, Log};
+        let dir = tempfile::tempdir().unwrap();
+        // Nothing listens on this port.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut cfg = super::DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        cfg.notify.webhook_urls = vec![format!("http://127.0.0.1:{port}/")];
+        let (first, state) = finish_run(&cfg, Log, false, true).await;
+        assert_eq!(first.alert_decision, "send_new_alert");
+        assert_eq!(state.scoped["job:shop:Log"].last_notified_utc, None);
+        assert!(state.blocks_heartbeat());
+        let (again, _) = finish_run(&cfg, Log, false, true).await;
+        assert_eq!(again.alert_decision, "send_reminder");
+        // Nobody was told, so a broken channel cannot keep the incident open.
+        assert!(finish_run(&cfg, Log, true, true).await.1.scoped.is_empty());
+
+        // Alerts switched off for the job: the light knows, the heartbeat goes on.
+        let (_, state) = finish_run(&cfg, Log, false, false).await;
+        assert!(state.scoped.contains_key("job:shop:Log") && !state.blocks_heartbeat());
+
+        // The FULL of the cutover settles the last failure of the test mode.
+        cfg.notify.webhook_urls.clear();
+        let (_, state) = finish_run(&cfg, FullCopyOnly, false, true).await;
+        assert!(state.scoped.contains_key("job:shop:FullCopyOnly"));
+        let (_, state) = finish_run(&cfg, FullRegular, true, true).await;
+        assert!(!state.scoped.contains_key("job:shop:FullCopyOnly"));
+        assert!(state.scoped.contains_key("job:shop:Log"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn a_promoted_mirror_is_no_failed_sync() {
+        use crate::standby::{StandbyDbRunResult, StandbyDbState, StandbyStateStore};
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = super::DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let cat =
+            super::Mutex::new(super::CatalogStore::open(&dir.path().join("catalog.db")).unwrap());
+        let refused = |db: &str| StandbyDbRunResult {
+            source_database: db.to_string(),
+            target_database: db.to_string(),
+            sync_action: "refused_promoted".to_string(),
+            applied_steps: 0,
+            covered_until_utc: None,
+            checkdb_ran: false,
+            checkdb_passed: None,
+            checkdb_summary: None,
+            error: Some(format!("{db} refused")),
+        };
+        let summary = |dbs: &[&str]| super::StandbyTaskRunSummary {
+            operation_id: super::OperationId::new(),
+            task_id: "mirror".to_string(),
+            task_name: "Mirror".to_string(),
+            results: dbs.iter().map(|db| refused(db)).collect(),
+            succeeded_dbs: Vec::new(),
+            failed_dbs: dbs
+                .iter()
+                .map(|db| ((*db).to_string(), format!("{db} refused")))
+                .collect(),
+            alert_decision: String::new(),
+            cancelled: false,
+        };
+        let engine = db2worm_core::DatabaseEngine::MsSql;
+        let mut store = StandbyStateStore::default();
+        let mut promoted = StandbyDbState::empty("mirror", "erp", "erp", "erp", engine);
+        promoted.promoted_at_utc = Some(chrono::Utc::now());
+        store.upsert(promoted);
+        store.save(&cfg.data_dir).unwrap();
+        let path = dir.path().join("daemon_alert_state.json");
+        let mut alerts = db2worm_notify::AlertState::default();
+        alerts.scoped.insert(
+            "standby:mirror:checkdb:erp".to_string(),
+            db2worm_notify::ScopedIncident::default(),
+        );
+        alerts.save(&path).unwrap();
+
+        let done = super::finalize_standby_alerts(&cfg, &cat, summary(&["erp"])).await;
+        assert_eq!(done.alert_decision, "healthy_noop");
+        assert!(done.failed_dbs.is_empty() && done.results[0].error.is_none());
+        let state = db2worm_notify::AlertState::load(&path).unwrap();
+        assert!(state.scoped.is_empty(), "{:?}", state.scoped);
+
+        // A database that is online without a failover stays an error.
+        let failed = super::finalize_standby_alerts(&cfg, &cat, summary(&["erp", "crm"])).await;
+        assert_eq!(failed.alert_decision, "send_new_alert");
+        assert_eq!(
+            failed.failed_dbs,
+            [("crm".to_string(), "crm refused".to_string())]
+        );
     }
 
     #[tokio::test]
@@ -4346,6 +4803,7 @@ mod tests {
             db2worm_notify::ScopedIncident {
                 active_fingerprint: Some("legacy-fp".to_string()),
                 last_notified_utc: Some(chrono::Utc::now()),
+                ..Default::default()
             },
         );
         legacy.save(&state_path).unwrap();
@@ -4368,6 +4826,7 @@ mod tests {
             db2worm_notify::ScopedIncident {
                 active_fingerprint: Some("legacy-fp".to_string()),
                 last_notified_utc: Some(chrono::Utc::now()),
+                ..Default::default()
             },
         );
         both.save(&state_path).unwrap();
@@ -4605,6 +5064,7 @@ mod tests {
             db2worm_notify::ScopedIncident {
                 active_fingerprint: Some("stale".to_string()),
                 last_notified_utc: Some(now),
+                ..Default::default()
             },
         );
         stale.save(&alert_state_path).unwrap();
@@ -4712,6 +5172,12 @@ mod tests {
 
         // 3) Explicit opt-in (`allow_on_source_server = true`) -> returns Some(...)
         assert!(resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), true).is_some());
+
+        let system = |name| {
+            let db = prod_conn.to_database_target(name, &crate::jobs::JobOptionsConfig::default());
+            resolve_live_restore_verifier(&cfg, &db, true, Some("job-erp"), true).is_some()
+        };
+        assert!(!system("master") && system("msdb"));
 
         // 4) Dedicated off-host standby server -> returns Some(...) even with `allow_on_source_server = false`!
         let mut hotspare = prod_conn.clone();

@@ -476,6 +476,14 @@ pub fn previous_archive_passwords(data_dir: &Path) -> Vec<SecretString> {
             return Vec::new();
         }
     };
+    previous_archive_password_keys(&vault)
+        .iter()
+        .filter_map(|key| vault.get(key))
+        .collect()
+}
+
+/// Vault keys of all replaced archive passwords, the most recent ones first.
+pub(crate) fn previous_archive_password_keys(vault: &SecretVault) -> Vec<String> {
     let mut numbered: Vec<(u32, String)> = vault
         .keys()
         .into_iter()
@@ -485,10 +493,7 @@ pub fn previous_archive_passwords(data_dir: &Path) -> Vec<SecretString> {
         })
         .collect();
     numbered.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    numbered
-        .into_iter()
-        .filter_map(|(_, key)| vault.get(&key))
-        .collect()
+    numbered.into_iter().map(|(_, key)| key).collect()
 }
 
 /// Removes a stored secret from `<data_dir>/secrets.enc.json`. Returns `true` if a value existed.

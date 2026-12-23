@@ -119,6 +119,28 @@ class PageChecks:
 class HealthyBackupTests(PageChecks, LabTestCase):
     scenario = "healthy-backup"
 
+    def test_a_shorter_worm_lock_asks_for_confirmation(self):
+        for lang, text in [("en", "Confirm the weaker lock"), ("de", "Schwächere Sperre bestätigen")]:
+            for viewport in [DESKTOP, PHONE]:
+                with self.subTest(lang=lang, width=viewport["width"]):
+                    page = self.open("/settings#section-retention", lang, viewport)
+                    days = page.locator("#worm_lock_days")
+                    row = page.locator("#worm-lock-weakened-row")
+                    current = int(days.input_value())
+                    expect(row).to_be_hidden()
+                    days.fill(str(current - 1))
+                    expect(row).to_be_visible()
+                    expect(row).to_contain_text(text)
+                    # Saving from another area leads back to the open question instead of doing nothing.
+                    page.locator('[data-area-tab="alerts"]').click()
+                    expect(row).to_be_hidden()
+                    page.locator("#settings-form").evaluate("form => form.requestSubmit()")
+                    expect(row).to_be_visible()
+                    days.fill(str(current))
+                    expect(row).to_be_hidden()
+                    expect(page.locator("#confirm_worm_lock_weakened")).to_have_js_property("required", False)
+                    self.assert_clean(page)
+
     def test_status_light_is_green(self):
         for lang, headline in {"en": "Everything is backed up until", "de": "Alles gesichert bis"}.items():
             page = self.open("/", lang)
@@ -164,6 +186,21 @@ class HealthyBackupTests(PageChecks, LabTestCase):
         page.locator("#job-editor-form button[type=submit]").first.click()
         page.wait_for_load_state()
         expect(page.get_by_text("Nachtsicherung").first).to_be_visible()
+        self.assert_clean(page)
+
+    def test_job_form_shows_the_space_on_this_server(self):
+        page = self.open("/backup-jobs", "de")
+        page.locator("a[href*='edit=']").first.click()
+        notes = page.locator("#job-server-space .alert")
+        expect(notes.first).to_contain_text("Eine Vollsicherung braucht vorübergehend")
+        page.locator("#local_backup_copy_dir").fill("/srv/OneDrive/Backup")
+        page.locator("#local_copy_retention_days").fill("14")
+        expect(notes.filter(has_text="Die zusätzliche Kopie belegt für 14 Tage")).to_be_visible()
+        cloud = notes.filter(has_text="gehört zu OneDrive, aber dieser Job verschlüsselt nicht")
+        expect(cloud).to_have_count(0)
+        page.locator("details:has(#job_encrypt)").evaluate("d => { d.open = true; }")
+        page.locator("#job_encrypt").uncheck()
+        expect(cloud).to_be_visible()
         self.assert_clean(page)
 
     def test_checkboxes_beside_inputs_sit_on_the_line_of_the_inputs(self):

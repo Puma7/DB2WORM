@@ -16,9 +16,9 @@ pub use retention::{
 };
 pub use store::{
     AuditEventQuery, AuditSortField, BackupWindowAggregate, CatalogBackupRow, CatalogStore,
-    CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED, LIFECYCLE_PENDING_DELETE,
-    MAX_MANIFEST_BYTES, RestoreTestRecord, SortDirection, audit_outcome_as_str,
-    parse_audit_outcome_filter,
+    ChainBreak, CsvBackupRow, DatabaseSummary, LIFECYCLE_ACTIVE, LIFECYCLE_DELETED,
+    LIFECYCLE_PENDING_DELETE, MAX_MANIFEST_BYTES, PassedRestoreTest, RestoreTestRecord,
+    SortDirection, audit_outcome_as_str, parse_audit_outcome_filter,
 };
 
 #[cfg(test)]
@@ -1559,10 +1559,10 @@ mod tests {
         std::fs::create_dir_all(nas_dir.join("DB2WORM").join("_probe")).unwrap();
         let db_path = tmp.path().join("catalog.db");
         let store = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 5);
+        assert_eq!(store.schema_version().unwrap(), 6);
         // Reopening an already-v5 catalog hits the fast read-only schema check.
         let store_reopen = CatalogStore::open(&db_path).unwrap();
-        assert_eq!(store_reopen.schema_version().unwrap(), 5);
+        assert_eq!(store_reopen.schema_version().unwrap(), 6);
         drop(store_reopen);
 
         let imported = store
@@ -1655,6 +1655,7 @@ mod tests {
                 checkdb_passed: true,
                 passed: true,
                 summary: "CHECKDB OK, Top-20 row counts matched".to_string(),
+                source_id: None,
             })
             .unwrap();
         assert_eq!(store.list_restore_tests(10).unwrap().len(), 1);
@@ -1832,7 +1833,7 @@ mod tests {
                 let p = db_path.clone();
                 handles.push(scope.spawn(move || {
                     let store = CatalogStore::open(&p).unwrap();
-                    assert_eq!(store.schema_version().unwrap(), 5);
+                    assert_eq!(store.schema_version().unwrap(), 6);
                 }));
             }
             for h in handles {
@@ -1960,6 +1961,14 @@ mod tests {
         store
             .mark_backup_lifecycle(old_m.backup_id, "nas", LIFECYCLE_DELETED)
             .unwrap();
+        // Retention must not make a server look new.
+        assert_eq!(
+            store
+                .first_known_backup_utc()
+                .unwrap()
+                .map(|t| t.timestamp()),
+            Some(old_m.created_at_utc.timestamp())
+        );
         let mut old_ev = AuditEvent::success(OperationId::new(), "old.action", "stale");
         old_ev.timestamp_utc = now - Duration::days(120);
         store.record_audit_event(&old_ev).unwrap();
@@ -2045,6 +2054,7 @@ mod tests {
             checkdb_passed: true,
             passed: true,
             summary: "old test".to_string(),
+            source_id: None,
         };
         store.record_restore_test(&old_rt).unwrap();
         assert_eq!(store.list_restore_tests(10).unwrap().len(), 1);
@@ -3228,7 +3238,20 @@ mod tests {
                      PRIMARY KEY (backup_id, target_id)
                  );
                  CREATE INDEX idx_backups_lifecycle_time_size
-                     ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes);",
+                     ON backups (lifecycle_state, created_at_epoch DESC, archive_size_bytes);
+                 CREATE TABLE restore_tests (
+                     operation_id TEXT PRIMARY KEY,
+                     database_name TEXT NOT NULL,
+                     tested_at_utc TEXT NOT NULL,
+                     target_point_in_time_utc TEXT NOT NULL,
+                     duration_secs INTEGER NOT NULL,
+                     files_restored INTEGER NOT NULL,
+                     checkdb_passed INTEGER NOT NULL,
+                     passed INTEGER NOT NULL,
+                     summary TEXT NOT NULL
+                 );
+                 INSERT INTO restore_tests VALUES
+                     ('op-1', 'ShopDB', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 5, 1, 1, 1, 'ok');",
             )
             .unwrap();
             conn.execute(
@@ -3247,8 +3270,11 @@ mod tests {
             .unwrap();
         }
         let upgraded = CatalogStore::open(&v4_path).unwrap();
-        assert_eq!(upgraded.schema_version().unwrap(), 5);
+        assert_eq!(upgraded.schema_version().unwrap(), 6);
         assert_eq!(upgraded.active_storage_totals().unwrap(), (1, 1250));
+        let old_tests = upgraded.latest_passed_restore_tests().unwrap();
+        assert_eq!(old_tests.len(), 1);
+        assert_eq!(old_tests[0].source_id, None);
     }
 
     #[test]
@@ -3942,6 +3968,23 @@ mod tests {
             .record_backup("s3-1", "pg_pitr_ok/LOG/wal05", &wal_05_detached)
             .unwrap();
 
+        // The same gap an hour later is reported.
+        for (rel_path, age_mins, src) in [
+            ("pg_gap/base", 300, &base_ok),
+            ("pg_gap/wal02", 299, &wal_02),
+            ("pg_gap/wal05", 65, &wal_05_detached),
+        ] {
+            let mut m = src.clone();
+            m.backup_id = BackupId::new();
+            m.database_name = "pg_gap".to_string();
+            m.created_at_utc = now - Duration::minutes(age_mins);
+            m.created_at_epoch = m.created_at_utc.timestamp();
+            if let Some(commit) = m.pg_pitr.as_mut().and_then(|p| p.last_commit_utc.as_mut()) {
+                *commit = m.created_at_utc;
+            }
+            store.record_backup("s3-1", rel_path, &m).unwrap();
+        }
+
         // 2. Broken physical base (missing mandatory `start_wal = 02`) must fail closed (`None`)!
         let base_broken = mk_pg(
             "pg_pitr_broken",
@@ -3974,8 +4017,13 @@ mod tests {
         assert_eq!(ok_sum.recoverable_until_utc, Some(commit_03));
         assert_eq!(ok_sum.worm_level, WormProtectionLevel::Standard);
         assert!(ok_sum.pg_physical_pitr);
+        // Segment `04` may still arrive, so a young gap is not reported yet.
+        assert_eq!(ok_sum.chain_break, None);
         // Standard-level chain must never advertise an exact WORM lock expiry.
         assert_eq!(ok_sum.worm_lock_until_utc, None);
+
+        let gap_sum = sums.iter().find(|s| s.database_name == "pg_gap").unwrap();
+        assert_eq!(gap_sum.chain_break, Some(ChainBreak::LogGap));
 
         let broken_sum = sums
             .iter()

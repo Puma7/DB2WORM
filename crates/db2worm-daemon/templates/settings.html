@@ -756,6 +756,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </div>
     </div>
 
+    <div class="alert alert-warn hidden" id="worm-lock-weakened-row" style="margin-top:12px;">
+      <label class="check-row">
+        <input id="confirm_worm_lock_weakened" type="checkbox" name="confirm_worm_lock_weakened" value="true" />
+        <span>{% if is_de %}<strong>Schwächere Sperre bestätigen:</strong> Neue Backups sind schlechter geschützt. Schon gesperrte behalten ihre Sperre. DB2WORM schickt dazu eine Warnung.{% else %}<strong>Confirm the weaker lock:</strong> New backups are less protected. Backups that are already locked keep their lock. DB2WORM sends an alert about this.{% endif %}</span>
+      </label>
+    </div>
+
     <div class="alert {% if worm_lock_warn_current %}alert-warn{% else %}alert-ok{% endif %}" id="settings-worm-lock-estimate" style="margin-top:12px; display:block;">
       <strong>{% if is_de %}WORM-Sperrspeicher-Prognose ({{ cfg_mode }}){% else %}WORM Locked-Space Estimate ({{ cfg_mode }}){% endif %}:</strong>
       <div class="small" style="margin-top:4px;">{{ worm_lock_summary_current }}</div>
@@ -870,6 +877,11 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           <option value="test"{% if cfg_mode == "test" %} selected{% endif %}>{% if is_de %}Testbetrieb (nur Vollsicherung){% else %}Test (full backups only){% endif %}</option>
           <option value="production"{% if cfg_mode == "production" %} selected{% endif %}>{% if is_de %}Produktivbetrieb (FULL + DIFF + LOG){% else %}Production (FULL + DIFF + LOG){% endif %}</option>
         </select>
+        <input type="hidden" id="mode_shown" name="mode_shown" value="{{ cfg_mode }}" autocomplete="off" />
+        <label class="check-row hidden" id="leave-production-wrap" style="margin-top:8px;">
+          <input type="checkbox" id="confirm_leave_production" name="confirm_leave_production" value="true" autocomplete="off" />
+          <span>{% if is_de %}Ja, den Produktivbetrieb beenden. DB2WORM sichert dann nur noch einmal täglich, ohne Zwischenstände und Protokolle.{% else %}Yes, leave production. DB2WORM then only backs up once a day, without DIFF and LOG backups.{% endif %}</span>
+        </label>
       </div>
     </div>
 
@@ -1346,6 +1358,34 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 </div>
 
 <!-- DATABASES — LIVE CONNECTION TEST & SERVER DISCOVERY -->
+{% if !unsaved_databases.is_empty() %}
+<div class="card" id="section-unsaved-databases" data-area="databases">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Datenbanken ohne Sicherung{% else %}Databases without backup{% endif %}</h2>
+      <div class="card-subtitle">
+        {% if is_de %}Diese Datenbanken gibt es auf deinen Servern, aber kein aktiver Job sichert sie. Nimm sie in einen Backup-Job auf, oder hake an, was bewusst ohne Sicherung bleibt.{% else %}These databases exist on your servers, but no enabled job backs them up. Add them to a backup job, or tick those that stay without a backup on purpose.{% endif %}
+      </div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Zu den Backup-Jobs{% else %}Open the backup jobs{% endif %}</a>
+  </div>
+  <form method="post" action="/actions/ignored-databases?lang={{ lang }}&theme={{ theme }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    {% for db in unsaved_databases %}
+    <input type="hidden" name="shown" value="{{ db.key }}" />
+    <label class="check-row" style="margin-top:8px;">
+      <input type="checkbox" name="ignored" value="{{ db.key }}"{% if db.is_ignored %} checked{% endif %} autocomplete="off" />
+      <span><strong>{{ db.name }}</strong> ({{ db.server_name }}){% if db.is_system %} {% if is_de %}– Anmeldungen und Agent-Jobs des SQL Servers{% else %}– logins and Agent jobs of the SQL Server{% endif %}{% endif %}</span>
+    </label>
+    {% endfor %}
+    <div class="field-hint" style="margin-top:8px;">{% if is_de %}Angehakt heißt: bewusst nicht gesichert. Die Liste wird einmal am Tag aktualisiert.{% else %}Ticked means: not backed up on purpose. The list is updated once a day.{% endif %}</div>
+    <div style="margin-top:12px;">
+      <button type="submit" class="btn-secondary">{% if is_de %}Auswahl speichern{% else %}Save selection{% endif %}</button>
+    </div>
+  </form>
+</div>
+{% endif %}
+
 <div class="card" id="section-databases" data-area="databases">
   <div class="card-header">
     <div>
@@ -3193,6 +3233,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   function pad2(n) { return String(Math.max(0, Math.floor(n))).padStart(2, '0'); }
   function updateLiveSchedulePreview() {
     const mode = document.getElementById('mode')?.value || 'test';
+    const leavesProduction = mode === 'test' && document.getElementById('mode_shown')?.value === 'production';
+    document.getElementById('leave-production-wrap')?.classList.toggle('hidden', !leavesProduction);
     const fh = Number(document.getElementById('full_hour_utc')?.value || 1);
     const fm = Number(document.getElementById('full_minute_utc')?.value || 5);
     const li = Math.max(1, Number(document.getElementById('log_interval_minutes')?.value || 10));
@@ -3345,6 +3387,28 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   updateLiveSchedulePreview();
+
+  // Asks for a confirmation as soon as the form would weaken the WORM lock. The server checks again.
+  (function () {
+    const days = document.getElementById('worm_lock_days');
+    const lockMode = document.getElementById('s3_object_lock_mode');
+    const row = document.getElementById('worm-lock-weakened-row');
+    const box = document.getElementById('confirm_worm_lock_weakened');
+    if (!days || !row || !box) return;
+    const wasGovernance = !!lockMode?.querySelector('option[value="governance"]')?.defaultSelected;
+    function update() {
+      const isS3 = document.getElementById('storage_type_input')?.value === 's3';
+      const weaker = (days.value !== '' && Number(days.value) < Number(days.defaultValue))
+        || (isS3 && !wasGovernance && lockMode?.value === 'governance');
+      row.classList.toggle('hidden', !weaker);
+      box.required = weaker;
+      if (!weaker) box.checked = false;
+    }
+    for (const el of [days, lockMode]) {
+      el?.addEventListener('input', update);
+    }
+    update();
+  })();
   toggleEncryptControls();
 
   function refreshVaultKeysTable(keys) {

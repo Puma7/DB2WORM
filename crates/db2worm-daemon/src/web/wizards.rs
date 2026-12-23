@@ -1417,10 +1417,14 @@ pub(super) struct WizardBackupApplyRequest {
     pub(super) webhook_urls: Option<String>,
     pub(super) mode: Option<String>,
     pub(super) confirm_no_competing_backup_tool: Option<bool>,
+    /// Mode that the page showed when it was loaded.
+    pub(super) mode_shown: Option<String>,
+    pub(super) confirm_leave_production: Option<bool>,
     pub(super) worm_lock_days: Option<u32>,
     pub(super) quota_gb: Option<u64>,
     pub(super) estimated_db_size_gb: Option<u64>,
     pub(super) confirm_worm_locked_space: Option<bool>,
+    pub(super) confirm_worm_lock_weakened: Option<bool>,
     pub(super) start_first_backup: Option<bool>,
 }
 
@@ -1881,12 +1885,24 @@ pub(super) async fn wizard_apply_backup_handler(
     }
     let mut direct_fresh_cutover_approved = false;
     if let Some(mode_raw) = clean_opt(req.mode) {
-        let requested_mode = if mode_raw.eq_ignore_ascii_case("production") {
-            OperatingMode::Production
-        } else {
-            OperatingMode::Test
-        };
-        if current.mode == OperatingMode::Test && requested_mode == OperatingMode::Production {
+        let choice = choose_mode(
+            current.mode,
+            req.mode_shown.as_deref(),
+            &mode_raw,
+            req.confirm_leave_production.unwrap_or(false),
+        );
+        if choice == ModeChoice::UnconfirmedLeave {
+            return Json(WizardApplyResponse {
+                ok: false,
+                summary: leave_production_message(ui_locale, op_id),
+                operation_id: op_id.to_string(),
+                job_ids: Vec::new(),
+                server_role: candidate.server.role.as_str().to_string(),
+                mode: "production".to_string(),
+            })
+            .into_response();
+        }
+        if choice == ModeChoice::EnterProduction {
             let existing_targets = !current.databases.is_empty() || !current.jobs.is_empty();
             if existing_targets {
                 return Json(WizardApplyResponse {
@@ -1912,7 +1928,11 @@ pub(super) async fn wizard_apply_backup_handler(
             }
             direct_fresh_cutover_approved = true;
         }
-        candidate.mode = requested_mode;
+        candidate.mode = match choice {
+            ModeChoice::Keep => current.mode,
+            ModeChoice::EnterProduction => OperatingMode::Production,
+            ModeChoice::LeaveProduction | ModeChoice::UnconfirmedLeave => OperatingMode::Test,
+        };
     }
 
     let preset = clean_opt(req.schedule_preset).unwrap_or_else(|| "standard".to_string());
@@ -2021,6 +2041,21 @@ pub(super) async fn wizard_apply_backup_handler(
         }
     }
 
+    if let Some(weakening) = WormLockWeakening::detect(&state, &current, &candidate)
+        && !req.confirm_worm_lock_weakened.unwrap_or(false)
+    {
+        return Json(serde_json::json!({
+            "ok": false,
+            "summary": weakening.confirm_required_error(ui_locale, op_id),
+            "operation_id": op_id.to_string(),
+            "job_ids": [],
+            "server_role": candidate.server.role.as_str(),
+            "mode": format!("{:?}", candidate.mode),
+            "worm_lock_confirm_required": true,
+        }))
+        .into_response();
+    }
+
     if !req.confirm_worm_locked_space.unwrap_or(false) {
         let proj = {
             let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -2058,6 +2093,7 @@ pub(super) async fn wizard_apply_backup_handler(
     }
 
     state.replace_config(candidate.clone());
+    announce_worm_lock_weakening(&state, &current, &candidate, op_id);
     let mut dispatched_jobs = Vec::new();
     if req.start_first_backup.unwrap_or(false) {
         let act = match candidate.mode {

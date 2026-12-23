@@ -55,6 +55,9 @@ pub struct PendingUploadRecord {
     pub recovery_parity_k: Option<u8>,
     #[serde(default)]
     pub manifest: Option<BackupManifest>,
+    /// Second copy that is still missing; `None` once it exists or when the job has none.
+    #[serde(default)]
+    pub local_copy: Option<LocalCopyTarget>,
     pub server_free_bytes: u64,
     pub created_at_utc: chrono::DateTime<Utc>,
 }
@@ -523,6 +526,7 @@ pub async fn replay_pending_uploads_with_disk_guard_and_progress(
         disk_guard,
         progress,
         false,
+        &mut Vec::new(),
     )
     .await
 }
@@ -554,6 +558,7 @@ pub async fn replay_pending_uploads_with_options(
     disk_guard: Option<&DiskGuardConfig>,
     progress: Option<&crate::JobProgressHandle>,
     override_stuck_part_breaker: bool,
+    local_copy_errors: &mut Vec<(String, String)>,
 ) -> Result<usize, PipelineError> {
     replay_pending_uploads_filtered(
         cfg,
@@ -568,6 +573,7 @@ pub async fn replay_pending_uploads_with_options(
         progress,
         override_stuck_part_breaker,
         PendingReplayKindFilter::All,
+        local_copy_errors,
     )
     .await
 }
@@ -575,6 +581,10 @@ pub async fn replay_pending_uploads_with_options(
 /// Replays persisted pending uploads filtered by `kind_filter` so scheduled `LOG` runs can
 /// drain committed `LOG` segments fail-closed even when an unrelated pending `FULL` hits the
 /// stuck-`.part` circuit breaker (preventing SQL Server `.ldf` transaction-log starvation).
+///
+/// `local_copy_errors` receives the database and the reason when an uploaded backup got no second
+/// copy, also when a later upload fails. Those backups are not kept for another try: the storage
+/// has them, and waiting for a missing drive would fill the working folder of the server.
 #[allow(clippy::too_many_arguments)]
 pub async fn replay_pending_uploads_filtered(
     cfg: &DaemonConfig,
@@ -589,6 +599,7 @@ pub async fn replay_pending_uploads_filtered(
     progress: Option<&crate::JobProgressHandle>,
     override_stuck_part_breaker: bool,
     kind_filter: PendingReplayKindFilter,
+    local_copy_errors: &mut Vec<(String, String)>,
 ) -> Result<usize, PipelineError> {
     let pending: Vec<PendingUploadRecord> =
         list_pending_uploads_checked(&cfg.data_dir, database_name, source_id)?
@@ -860,6 +871,7 @@ pub async fn replay_pending_uploads_filtered(
                         rec.local_native_path.display()
                     )));
                 }
+                db2worm_archiver::remove_pack_temp_files(&rec.staging_dir);
                 let base_stem = format!(
                     "{}_{}_{}_{}",
                     sanitize_identifier(&rec.database_name),
@@ -1551,6 +1563,29 @@ pub async fn replay_pending_uploads_filtered(
                     speed_note
                 ),
             ));
+        }
+
+        if let Some(target) = rec.local_copy.take()
+            && let Err(detail) = write_local_copy(
+                cfg,
+                rec.staging_dir.parent(),
+                &target,
+                &local_archive_path,
+                local_sidecar_path.as_deref(),
+                &manifest,
+                op_id,
+            )
+            .await
+        {
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "backup.local_copy_failed",
+                    "E_LOCAL_COPY",
+                    format!("{}: {detail}", manifest.database_name),
+                ));
+            }
+            local_copy_errors.push((manifest.database_name.clone(), detail));
         }
 
         // Remove pending journal BEFORE staging directory so a crash between calls leaves only

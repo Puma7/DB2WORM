@@ -266,6 +266,16 @@ async fn health_snapshot_custom_scripts_and_standby_plans_work() {
         build_standby_restore_plan(&linux_multi, &mssql_conn, std::slice::from_ref(&manifest))
             .unwrap();
     assert_eq!(single_wild.target_database, "Mirror_eazybusiness");
+    // `*` leaves the standby server its own `master` and `msdb`.
+    let mut system_manifest = manifest.clone();
+    system_manifest.database_name = "msdb".to_string();
+    let without_system = build_standby_restore_plan(
+        &linux_multi,
+        &mssql_conn,
+        &[manifest.clone(), system_manifest],
+    )
+    .unwrap();
+    assert_eq!(without_system.target_database, "Mirror_eazybusiness");
     let multi_plan = build_standby_restore_plan(
         &linux_multi,
         &mssql_conn,
@@ -380,6 +390,10 @@ struct MockStandbyExecutor {
     keep_restoring_on_stopat_files: Mutex<Vec<String>>,
     volume_stats_override: Mutex<Option<Result<Vec<MsSqlVolumeInfo>, String>>>,
     db_file_allocations: Mutex<BTreeMap<String, Vec<MsSqlDbFileAllocation>>>,
+    /// A RESTORE that contains this text is cut off and leaves the database in RESTORING.
+    interrupt_restore: Mutex<Option<String>>,
+    /// Checks run forever, like CHECKDB on a huge database.
+    hang_checks: Mutex<bool>,
 }
 
 impl MockStandbyExecutor {
@@ -399,6 +413,8 @@ impl MockStandbyExecutor {
             keep_restoring_on_stopat_files: Mutex::new(Vec::new()),
             volume_stats_override: Mutex::new(None),
             db_file_allocations: Mutex::new(BTreeMap::new()),
+            interrupt_restore: Mutex::new(None),
+            hang_checks: Mutex::new(false),
         }
     }
 }
@@ -504,6 +520,14 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
             && let Some(end) = restore_slice[start + 1..].find(']')
         {
             let db = restore_slice[start + 1..start + 1 + end].to_ascii_lowercase();
+            let interrupt = self.interrupt_restore.lock().unwrap().clone();
+            if interrupt.is_some_and(|needle| sql.contains(&needle)) {
+                self.db_states
+                    .lock()
+                    .unwrap()
+                    .insert(db, TargetDbState::Restoring);
+                return Err("simulated connection loss during RESTORE".to_string());
+            }
             let keep_restoring = sql.contains("RESTORE LOG")
                 && sql.contains("STOPAT =")
                 && self
@@ -527,6 +551,9 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
     }
 
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
+        if *self.hang_checks.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
         if *self.inject_checkdb_exec_err.lock().unwrap() {
             return Err("simulated CHECKDB transport failure".to_string());
         }
@@ -589,6 +616,11 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
         Ok(())
     }
 
+    async fn drop_postgres_check_database(&self, db_name: &str) -> Result<(), String> {
+        self.dropped.lock().unwrap().push(db_name.to_string());
+        Ok(())
+    }
+
     async fn restore_and_verify_postgres(
         &self,
         target_db: &str,
@@ -600,6 +632,9 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
             .lock()
             .unwrap()
             .push((target_db.to_string(), overwrite_existing, purpose));
+        if purpose == PgRestorePurpose::Test && *self.hang_checks.lock().unwrap() {
+            std::future::pending::<()>().await;
+        }
         if *self.inject_pg_err.lock().unwrap() {
             return Err("simulated pg_restore failure".to_string());
         }
@@ -4224,7 +4259,10 @@ async fn legacy_incremental_move_fallback_and_checkdb_recovery_clear_last_error(
         "pgrec",
         "pgrec",
         "pgrec_new",
-        Some(after_rename_fail),
+        Some(StandbyDbState {
+            seed_failure: None,
+            ..after_rename_fail
+        }),
         &mut pg_store,
         &data_dir,
         &work_dir,
@@ -5658,6 +5696,7 @@ async fn standby_postgres_progress_and_wildcard_between_dbs_cancel() {
 
     // Up-to-date + force_verify cancelled during dump download before isolated check DB commit
     let mock2 = MockStandbyExecutor::new();
+    *mock2.pg_hotspare.lock().unwrap() = Ok(PgHotspareStatus::Managed { written: false });
     let op2 = OperationId::new();
     let cancel2 = crate::JobCancelHandle::new();
     let prog2 = coord.make_progress_handle(op2, cancel2.clone());
@@ -7072,6 +7111,7 @@ async fn postgres_standby_and_promote_edge_branches() {
         disconnect: Mutex<Result<(), String>>,
         promote: Mutex<Result<(), String>>,
         pg_restore: Mutex<Result<String, String>>,
+        hotspare: Mutex<PgHotspareStatus>,
     }
 
     impl PgPromoteExec {
@@ -7081,6 +7121,7 @@ async fn postgres_standby_and_promote_edge_branches() {
                 disconnect: Mutex::new(Ok(())),
                 promote: Mutex::new(Ok(())),
                 pg_restore: Mutex::new(Ok("pg verified".to_string())),
+                hotspare: Mutex::new(PgHotspareStatus::NotFound),
             }
         }
 
@@ -7134,7 +7175,7 @@ async fn postgres_standby_and_promote_edge_branches() {
             Ok(PgTargetDbOwnership::NotFound)
         }
         async fn query_postgres_hotspare(&self, _db: &str) -> Result<PgHotspareStatus, String> {
-            Ok(PgHotspareStatus::NotFound)
+            Ok(*self.hotspare.lock().unwrap())
         }
         async fn restore_and_verify_postgres(
             &self,
@@ -7271,6 +7312,7 @@ async fn postgres_standby_and_promote_edge_branches() {
     );
     newer_prev.applied_backup_id = Some(BackupId::new().to_string());
     newer_prev.covered_until_utc = Some(now + chrono::Duration::hours(2));
+    *exec.hotspare.lock().unwrap() = PgHotspareStatus::Managed { written: false };
     let r_older = execute_single_postgres_standby_db(
         &pg_task,
         std::slice::from_ref(&pg_manifest),
@@ -7339,6 +7381,45 @@ async fn postgres_standby_and_promote_edge_branches() {
             .as_deref()
             .unwrap_or_default()
             .contains("Failed staging PostgreSQL dump")
+    );
+    assert!(!r_stage_err.checkdb_ran);
+
+    // The same failure during the check of a current mirror is a failed check.
+    let mut current_mirror = StandbyDbState::empty(
+        &pg_task.id,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        DatabaseEngine::PostgreSql,
+    );
+    current_mirror.applied_backup_id = Some(pg_manifest.backup_id.to_string());
+    current_mirror.pg_write_protected = true;
+    *exec.hotspare.lock().unwrap() = PgHotspareStatus::Managed { written: false };
+    let r_check_err = execute_single_postgres_standby_db(
+        &pg_task,
+        std::slice::from_ref(&pg_manifest),
+        &missing_dirs,
+        "pgapp",
+        "pgapp",
+        "pgapp_standby",
+        Some(current_mirror),
+        &mut store,
+        &data_dir,
+        &work_dir,
+        &backend,
+        None,
+        &catalog,
+        None,
+        &exec,
+        true,
+        now,
+        OperationId::new(),
+    )
+    .await;
+    assert_eq!(
+        (r_check_err.checkdb_ran, r_check_err.checkdb_passed),
+        (true, Some(false)),
+        "{r_check_err:?}"
     );
 
     // 5. `pg_restore` failure with `need_verify = true` records failed checkdb + restore test.
@@ -7956,8 +8037,11 @@ fn silent_main_server_is_judged_by_the_rhythm_of_its_backups() {
     assert_eq!(expected_after_hours(&[]), None);
     assert_eq!(expected_after_hours(&[0]), Some(36 * 60));
     assert_eq!(expected_after_hours(&[24, 0, 48]), Some(36 * 60));
+    // A few backups made by hand on the first days are no rhythm yet.
+    assert_eq!(expected_after_hours(&[0, 1, 2, 3]), Some(36 * 60));
     // Frequent LOGs still leave time for a long FULL.
-    assert_eq!(expected_after_hours(&[0, 1, 2, 3]), Some(6 * 60));
+    let hourly: Vec<i64> = (0..=168).collect();
+    assert_eq!(expected_after_hours(&hourly), Some(6 * 60));
     // A weekend without backups and a weekly schedule are normal.
     assert_eq!(expected_after_hours(&[0, 72, 96, 120]), Some(108 * 60));
     assert_eq!(expected_after_hours(&[0, 168]), Some(252 * 60));
@@ -8242,4 +8326,435 @@ async fn failing_rebuild_neither_downloads_in_a_loop_nor_blocks_a_manual_retry()
             .newer_backup_expected_by_utc
             .is_some()
     );
+}
+
+/// Standby server with a local storage, one task and the mock database server.
+struct StandbyBench {
+    dir: tempfile::TempDir,
+    archiver: SevenZipArchiver,
+    backend: db2worm_storage::LocalStorageBackend,
+    catalog: Mutex<CatalogStore>,
+    pw: SecretString,
+    executor: MockStandbyExecutor,
+    conn: DbmsConnectionConfig,
+    task: RestoreMirrorTaskConfig,
+    t0: DateTime<Utc>,
+}
+
+impl StandbyBench {
+    /// `None` without 7-Zip, which only happens outside CI.
+    fn new(engine: DatabaseEngine, source: &str, mode: RestoreMirrorMode) -> Option<Self> {
+        let Ok(sz_cfg) = db2worm_archiver::SevenZipConfig::discover() else {
+            assert!(std::env::var_os("CI").is_none(), "7-Zip must exist in CI");
+            return None;
+        };
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        Some(Self {
+            archiver: SevenZipArchiver::new(sz_cfg).unwrap(),
+            backend: db2worm_storage::LocalStorageBackend::new(dir.path().join("worm")).unwrap(),
+            catalog: Mutex::new(CatalogStore::open(&dir.path().join("catalog.db")).unwrap()),
+            pw: SecretString::new("StandbyTestPass#2026!".to_string()),
+            executor: MockStandbyExecutor::new(),
+            conn: hotspare_conn("b", engine),
+            task: RestoreMirrorTaskConfig {
+                id: "mirror".to_string(),
+                source_database: source.to_string(),
+                source_worm_subdir: "DB2WORM".to_string(),
+                target_connection_id: "b".to_string(),
+                restore_mode: mode,
+                overwrite_existing: true,
+                verify_checkdb: false,
+                ..Default::default()
+            },
+            t0: Utc::now() - chrono::Duration::minutes(60),
+            dir,
+        })
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.dir.path().join("data")
+    }
+
+    async fn publish(&self, db: &str, kind: BackupKind, minute: i64, first: u32, last: u32) {
+        let (name, payload): (_, &[u8]) = match self.conn.engine {
+            DatabaseEngine::MsSql => ("db.bak", b"MSSQL-PAYLOAD"),
+            DatabaseEngine::PostgreSql => ("db.dump", b"PGDMP\x01\x0e\x00test-pg-custom-dump"),
+        };
+        let lsn = (self.conn.engine == DatabaseEngine::MsSql).then(|| MsSqlLsnMetadata {
+            first_lsn: first.to_string(),
+            last_lsn: last.to_string(),
+            checkpoint_lsn: first.to_string(),
+            database_backup_lsn: "100".to_string(),
+            backup_set_guid: format!("guid-{minute}"),
+            recovery_fork_id: "fork-1".to_string(),
+            ..Default::default()
+        });
+        publish_test_archive(
+            &self.backend,
+            &self.archiver,
+            "DB2WORM",
+            db,
+            self.conn.engine,
+            kind,
+            name,
+            payload,
+            &self.pw,
+            self.t0 + chrono::Duration::minutes(minute),
+            lsn,
+        )
+        .await;
+    }
+
+    async fn run(&self, verify: bool, pw: &SecretString) -> StandbyTaskRunSummary {
+        execute_standby_task_with_executor(
+            &self.task,
+            &self.conn,
+            &self.backend,
+            &self.archiver,
+            &self.catalog,
+            &self.data_dir(),
+            Some(pw),
+            &self.executor,
+            verify,
+            OperationId::new(),
+        )
+        .await
+    }
+
+    async fn sync(&self) -> StandbyDbRunResult {
+        self.run(false, &self.pw).await.results.remove(0)
+    }
+
+    fn state(&self, db: &str) -> StandbyDbState {
+        StandbyStateStore::load_checked(&self.data_dir())
+            .unwrap()
+            .get_for_engine(self.conn.engine, "mirror", db)
+            .unwrap()
+            .clone()
+    }
+
+    fn set_db(&self, db: &str, state: TargetDbState) {
+        let mut states = self.executor.db_states.lock().unwrap();
+        states.insert(db.to_string(), state);
+    }
+
+    async fn promote(&self) {
+        let promo = promote_standby_task_with_executor(
+            &self.task,
+            &self.conn,
+            &self.data_dir(),
+            None,
+            &self.executor,
+            OperationId::new(),
+        )
+        .await;
+        assert!(promo.failed_dbs.is_empty(), "{:?}", promo.failed_dbs);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_mssql_rebuild_starts_over_instead_of_counting_as_up_to_date() {
+    let Some(bench) =
+        StandbyBench::new(DatabaseEngine::MsSql, "erp", RestoreMirrorMode::NoRecovery)
+    else {
+        return;
+    };
+    bench.publish("erp", BackupKind::Full, 0, 100, 200).await;
+    assert_eq!(bench.sync().await.sync_action, "full_reseed");
+    assert_eq!(bench.state("erp").applied_last_lsn.as_deref(), Some("200"));
+
+    // The mirror is rebuilt from the same FULL (someone dropped it), and the server goes away.
+    bench.executor.db_states.lock().unwrap().clear();
+    *bench.executor.interrupt_restore.lock().unwrap() = Some("RESTORE DATABASE".to_string());
+    assert!(bench.sync().await.error.is_some());
+    *bench.executor.interrupt_restore.lock().unwrap() = None;
+    let state = bench.state("erp");
+    assert_eq!(state.applied_full_guid, None);
+    assert_eq!(state.applied_last_lsn, None);
+    assert_eq!(state.covered_until_utc, None);
+    assert_eq!(
+        bench.executor.db_states.lock().unwrap().get("erp"),
+        Some(&TargetDbState::Restoring)
+    );
+
+    StandbyStateStore::request_seed_retry(&bench.data_dir(), "mirror");
+    StandbyStateStore::apply_seed_retry_request(&bench.data_dir(), "mirror").unwrap();
+    let rebuilt = bench.sync().await;
+    assert_eq!(rebuilt.sync_action, "full_reseed", "{:?}", rebuilt.error);
+    assert_eq!(bench.sync().await.sync_action, "up_to_date");
+}
+
+#[tokio::test]
+async fn mssql_cursor_does_not_move_to_a_renamed_target() {
+    let Some(mut bench) =
+        StandbyBench::new(DatabaseEngine::MsSql, "erp", RestoreMirrorMode::NoRecovery)
+    else {
+        return;
+    };
+    bench.publish("erp", BackupKind::Full, 0, 100, 200).await;
+    assert_eq!(bench.sync().await.sync_action, "full_reseed");
+    bench.task.target_database_name = Some("erp_copy".to_string());
+    bench.set_db("erp_copy", TargetDbState::Restoring);
+    assert_eq!(bench.sync().await.sync_action, "full_reseed");
+    // SQL Server names differ only in case, so this is still the same database.
+    bench.task.target_database_name = Some("ERP_COPY".to_string());
+    assert_eq!(bench.sync().await.sync_action, "up_to_date");
+}
+
+#[tokio::test]
+async fn rebuild_stops_when_the_target_changed_or_the_state_cannot_be_saved() {
+    let dir = tempdir().unwrap();
+    let executor = MockStandbyExecutor::new();
+    let mut store = StandbyStateStore::default();
+    let mut state = StandbyDbState::empty("m", "erp", "erp", "erp", DatabaseEngine::MsSql);
+    state.applied_full_guid = Some("guid-0".to_string());
+    executor
+        .db_states
+        .lock()
+        .unwrap()
+        .insert("erp".to_string(), TargetDbState::Online);
+    let err = begin_mssql_reseed(
+        &executor,
+        "erp",
+        &TargetDbState::Restoring,
+        &mut state,
+        &mut store,
+        dir.path(),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("Emergency Failover"), "{err}");
+
+    let file = dir.path().join("file");
+    std::fs::write(&file, b"").unwrap();
+    let err = begin_mssql_reseed(
+        &executor,
+        "erp",
+        &TargetDbState::Online,
+        &mut state,
+        &mut store,
+        &file,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("was not touched"), "{err}");
+    assert_eq!(state.applied_full_guid.as_deref(), Some("guid-0"));
+}
+
+#[tokio::test]
+async fn postgres_mirror_is_looked_up_on_every_run() {
+    let Some(bench) = StandbyBench::new(
+        DatabaseEngine::PostgreSql,
+        "shop",
+        RestoreMirrorMode::Recovery,
+    ) else {
+        return;
+    };
+    let set = |status| *bench.executor.pg_hotspare.lock().unwrap() = status;
+    bench.publish("shop", BackupKind::Full, 0, 0, 0).await;
+    assert_eq!(bench.sync().await.sync_action, "pg_restore");
+    assert_eq!(bench.sync().await.sync_action, "up_to_date");
+
+    set(Err("connection refused".to_string()));
+    let offline = bench.sync().await;
+    assert_eq!(offline.sync_action, "error");
+    assert!(offline.error.unwrap().contains("connection refused"));
+
+    // Nothing new to restore, so writes to the mirror are not a problem yet.
+    set(Ok(PgHotspareStatus::Managed { written: true }));
+    assert_eq!(bench.sync().await.sync_action, "up_to_date");
+    // Another database took the place of the mirror.
+    set(Ok(PgHotspareStatus::Foreign));
+    assert_eq!(bench.sync().await.sync_action, "refused_foreign");
+
+    set(Ok(PgHotspareStatus::NotFound));
+    assert_eq!(bench.sync().await.sync_action, "pg_restore");
+    assert_eq!(bench.sync().await.sync_action, "up_to_date");
+}
+
+#[tokio::test]
+async fn failing_postgres_restores_do_not_download_the_dump_on_every_poll() {
+    let Some(mut bench) = StandbyBench::new(
+        DatabaseEngine::PostgreSql,
+        "shop",
+        RestoreMirrorMode::Recovery,
+    ) else {
+        return;
+    };
+    let wrong = SecretString::new("WrongTestPass#2026!".to_string());
+    bench.publish("shop", BackupKind::Full, 0, 0, 0).await;
+    let failed = bench.run(false, &wrong).await.results.remove(0);
+    let err = failed.error.unwrap();
+    assert!(
+        err.contains("next automatic attempt in 10 minutes"),
+        "{err}"
+    );
+    let waiting = bench.sync().await;
+    assert_eq!(waiting.sync_action, "waiting_to_retry");
+    assert_eq!(waiting.error.as_deref(), Some(err.as_str()));
+
+    // pg_restore fails: the wait doubles, a new dump is tried at once.
+    *bench.executor.inject_pg_err.lock().unwrap() = true;
+    let forced = bench.run(true, &bench.pw).await.results.remove(0);
+    assert!(forced.error.unwrap().contains("in 20 minutes"));
+    assert_eq!(bench.state("shop").seed_failure.unwrap().count, 2);
+    *bench.executor.inject_pg_err.lock().unwrap() = false;
+    bench.publish("shop", BackupKind::Full, 10, 0, 0).await;
+    assert_eq!(bench.sync().await.sync_action, "pg_restore");
+    assert_eq!(bench.state("shop").seed_failure, None);
+
+    // The mirror is up to date, only the check needs the dump and cannot open it.
+    bench.task.verify_checkdb = true;
+    bench.task.checkdb_hour_utc = None;
+    let check = bench.run(false, &wrong).await.results.remove(0);
+    assert!(check.error.is_some());
+    assert_eq!(bench.state("shop").last_checkdb_passed, Some(false));
+    assert_eq!(bench.sync().await.sync_action, "up_to_date");
+    assert!(bench.state("shop").last_error.is_some());
+}
+
+#[tokio::test]
+async fn failover_cuts_off_the_check_and_other_databases_but_not_its_own() {
+    let Some(mut bench) =
+        StandbyBench::new(DatabaseEngine::MsSql, "*", RestoreMirrorMode::NoRecovery)
+    else {
+        return;
+    };
+    let data_dir = bench.data_dir();
+    bench.publish("erp", BackupKind::Full, 0, 100, 200).await;
+    bench.publish("shop", BackupKind::Full, 0, 100, 200).await;
+    let request = |task: &str, db: Option<&str>| {
+        PromotionRequest::announce(OperationId::new(), &data_dir, task, db)
+    };
+
+    // A failover of another task: nothing starts here.
+    let other = request("other", None);
+    let run = bench.run(false, &bench.pw).await;
+    assert!(run.cancelled && run.results.is_empty());
+    drop(other);
+
+    // A failover of one database: only that one is brought up to date before.
+    let one = request("MIRROR", Some("SHOP"));
+    let run = bench.run(false, &bench.pw).await;
+    assert!(run.cancelled);
+    assert_eq!(run.succeeded_dbs, ["shop"]);
+    drop(one);
+    let run = bench.run(false, &bench.pw).await;
+    assert!(!run.cancelled);
+    assert_eq!(run.succeeded_dbs, ["erp", "shop"]);
+
+    // A CHECKDB that takes hours ends at once, both databases still get their new LOG.
+    bench.publish("erp", BackupKind::Log, 10, 200, 300).await;
+    bench.publish("shop", BackupKind::Log, 11, 200, 300).await;
+    *bench.executor.hang_checks.lock().unwrap() = true;
+    let (run, all) = tokio::join!(bench.run(true, &bench.pw), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        request("mirror", None)
+    });
+    drop(all);
+    for db in ["erp", "shop"] {
+        assert_eq!(bench.state(db).applied_last_lsn.as_deref(), Some("300"));
+        assert_eq!(bench.state(db).last_attempted_checkdb_utc, None);
+    }
+    assert_eq!(run.failed_dbs, []);
+    let states = bench.executor.db_states.lock().unwrap().clone();
+    assert_eq!(states.len(), 2, "the check database is gone: {states:?}");
+    assert!(
+        bench.executor.dropped.lock().unwrap()[0].contains("_DB2WORM_Check"),
+        "only check databases are dropped"
+    );
+
+    // Same for PostgreSQL.
+    bench.conn = hotspare_conn("b", DatabaseEngine::PostgreSql);
+    bench.publish("web", BackupKind::Full, 0, 0, 0).await;
+    assert_eq!(bench.sync().await.sync_action, "pg_restore");
+    let (run, _all) = tokio::join!(bench.run(true, &bench.pw), async {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        request("mirror", None)
+    });
+    assert!(run.cancelled && run.failed_dbs.is_empty());
+    assert!(
+        bench
+            .executor
+            .dropped
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("_db2worm_check")
+    );
+}
+
+#[tokio::test]
+async fn waiting_for_an_outage_ends_when_a_failover_waits() {
+    let dir = tempdir().unwrap();
+    let forever = std::future::pending::<()>;
+    let soon = Duration::from_millis(10);
+    assert_eq!(
+        unless_failover_waits(dir.path(), soon, async { 7 }).await,
+        Some(7)
+    );
+    let _request = PromotionRequest::announce(OperationId::new(), dir.path(), "m", Some(" "));
+    assert_eq!(
+        unless_failover_waits(dir.path(), soon, forever()).await,
+        None
+    );
+    assert!(!is_waiting_elsewhere(dir.path(), "m", Some("any")));
+    assert!(is_waiting_elsewhere(dir.path(), "n", None));
+    assert!(!is_waiting_elsewhere(Path::new("/elsewhere"), "n", None));
+}
+
+#[tokio::test]
+async fn mirror_again_never_overwrites_the_promoted_database() {
+    for (engine, mode) in [
+        (DatabaseEngine::MsSql, RestoreMirrorMode::NoRecovery),
+        (DatabaseEngine::MsSql, RestoreMirrorMode::Recovery),
+        (DatabaseEngine::PostgreSql, RestoreMirrorMode::Recovery),
+    ] {
+        let Some(bench) = StandbyBench::new(engine, "erp", mode) else {
+            return;
+        };
+        let data_dir = bench.data_dir();
+        let again = |db: Option<&str>| StandbyStateStore::mirror_again(&data_dir, "Mirror", db);
+        bench.publish("erp", BackupKind::Full, 0, 100, 200).await;
+        // Promoted without an earlier sync, so the fence is stored under the target name.
+        bench.set_db("erp", TargetDbState::Online);
+        *bench.executor.pg_hotspare.lock().unwrap() = Ok(PgHotspareStatus::Foreign);
+        assert!(again(None).unwrap().is_empty());
+        bench.promote().await;
+        let fenced = bench.sync().await;
+        assert_eq!(fenced.sync_action, "refused_promoted");
+        assert!(fenced.error.unwrap().contains("Mirror Again"));
+
+        assert!(again(Some("other")).unwrap().is_empty());
+        assert_eq!(
+            again(Some("ERP")).unwrap().len(),
+            usize::from(engine == DatabaseEngine::MsSql)
+        );
+        if engine == DatabaseEngine::PostgreSql {
+            assert_eq!(again(Some("erp")).unwrap(), ["erp"]);
+        }
+        for _ in 0..2 {
+            let refused = bench.sync().await;
+            assert_eq!(refused.sync_action, "refused_promoted");
+            assert!(refused.error.unwrap().contains("drop it there"));
+        }
+        assert!(bench.executor.executed_sql.lock().unwrap().is_empty());
+        assert!(bench.executor.pg_calls.lock().unwrap().is_empty());
+
+        // The operator dropped it.
+        bench.executor.db_states.lock().unwrap().clear();
+        *bench.executor.pg_hotspare.lock().unwrap() = Ok(PgHotspareStatus::NotFound);
+        let rebuilt = bench.sync().await;
+        assert_eq!(rebuilt.error, None);
+        assert!(!bench.state("erp").requires_absent_target);
+        for sql in bench.executor.executed_sql.lock().unwrap().iter() {
+            assert!(!sql.contains("REPLACE"), "{sql}");
+        }
+        for (_, may_overwrite, _) in bench.executor.pg_calls.lock().unwrap().iter() {
+            assert!(!may_overwrite);
+        }
+        assert_eq!(bench.sync().await.sync_action, "up_to_date");
+    }
 }

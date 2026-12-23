@@ -649,6 +649,53 @@ pub async fn query_postgres_system_identifier(cfg: &PgConfig) -> Result<u64, PgE
     })
 }
 
+/// What the server says about its WAL archiving (`archive_command`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PgArchiverState {
+    /// `archive_mode = off`: no WAL is archived.
+    Off,
+    /// The latest attempt succeeded, or nothing was archived yet.
+    Working,
+    /// The latest attempt failed. PostgreSQL retries and keeps all WAL in `pg_wal` until it works.
+    Failing { wal_file: String, failed_count: u64 },
+}
+
+const PG_ARCHIVER_SQL: &str = "SELECT current_setting('archive_mode'), COALESCE(last_failed_time > last_archived_time, last_failed_time IS NOT NULL), failed_count, last_failed_wal FROM pg_stat_archiver;";
+
+/// Parses `mode|failing|count|wal file`.
+#[must_use]
+pub fn parse_pg_archiver_state(stdout: &str) -> Option<PgArchiverState> {
+    let mut fields = stdout.lines().find(|l| !l.trim().is_empty())?.split('|');
+    let (mode, failing) = (fields.next()?.trim(), fields.next()?.trim());
+    let failed_count = fields.next()?.trim().parse().ok()?;
+    if mode == "off" {
+        return Some(PgArchiverState::Off);
+    }
+    Some(match failing {
+        "t" => PgArchiverState::Failing {
+            wal_file: fields.next()?.trim().to_string(),
+            failed_count,
+        },
+        "f" => PgArchiverState::Working,
+        _ => return None,
+    })
+}
+
+/// Reads `pg_stat_archiver`, which every login may see.
+pub async fn query_postgres_archiver_state(cfg: &PgConfig) -> Result<PgArchiverState, PgError> {
+    cfg.validate()?;
+    let mut args = build_psql_discover_args(cfg);
+    args.pop();
+    args.push(PG_ARCHIVER_SQL.to_string());
+    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    parse_pg_archiver_state(&stdout).ok_or_else(|| {
+        PgError::InvalidConfig(format!(
+            "unexpected pg_stat_archiver output '{}'",
+            stdout.trim()
+        ))
+    })
+}
+
 /// Checks that a PostgreSQL client binary (e.g. `pg_dump`, `pg_restore`) is installed and returns its version line (#64).
 pub async fn check_pg_tool_version(cfg: &PgConfig, tool: &str) -> Result<String, PgError> {
     let bin = cfg.resolve_tool(tool);
@@ -885,6 +932,18 @@ async fn drop_database_force(
     ))
     .await;
     run_admin(format!("DROP DATABASE IF EXISTS {quoted_ident};")).await
+}
+
+/// Drops the database of an interrupted restore check, if it carries DB2WORM's restore-test marker.
+pub async fn drop_postgres_check_database(cfg: &PgConfig, check_db: &str) -> Result<(), PgError> {
+    cfg.validate()?;
+    validate_pg_database_name(check_db)?;
+    if query_postgres_db_ownership(cfg, check_db).await? != PgTargetDbOwnership::ManagedRestoreTest
+    {
+        return Ok(());
+    }
+    let quoted = format!("\"{}\"", check_db.replace('"', "\"\""));
+    drop_database_force(cfg, check_db, &quoted).await
 }
 
 fn parse_pg_major_version(version_line: &str) -> Option<u32> {
@@ -2374,6 +2433,34 @@ mod client_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn archiver_state_tells_failing_from_working_and_off() {
+        let wal = "000000010000000000000007";
+        assert_eq!(
+            parse_pg_archiver_state(&format!("\non|t|12|{wal}\n")),
+            Some(PgArchiverState::Failing {
+                wal_file: wal.to_string(),
+                failed_count: 12
+            })
+        );
+        // Repaired: an older failure stays in the statistics.
+        assert_eq!(
+            parse_pg_archiver_state(&format!("always|f|12|{wal}\n")),
+            Some(PgArchiverState::Working)
+        );
+        assert_eq!(
+            parse_pg_archiver_state("on|f|0|\n"),
+            Some(PgArchiverState::Working)
+        );
+        assert_eq!(
+            parse_pg_archiver_state("off|f|0|\n"),
+            Some(PgArchiverState::Off)
+        );
+        for bad in ["", "on|t", "on||0|", "on|t|x|a"] {
+            assert_eq!(parse_pg_archiver_state(bad), None, "{bad}");
+        }
     }
 
     #[test]

@@ -796,6 +796,9 @@ async fn daemon_live_server_graceful_shutdown_and_health_check() {
         ..Default::default()
     };
     cfg.save(&cfg_path).unwrap();
+    // A damaged catalog must not keep the web interface down.
+    fs::create_dir_all(&cfg.data_dir).unwrap();
+    fs::write(cfg.data_dir.join("catalog.db"), "damaged".repeat(1000)).unwrap();
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let cfg_for_server = cfg_path.clone();
@@ -843,6 +846,13 @@ async fn daemon_live_server_graceful_shutdown_and_health_check() {
     assert_eq!(events.len(), 1);
     let stops = cat.list_audit_events(Some("daemon.stop"), 10).unwrap();
     assert_eq!(stops.len(), 1);
+    let damaged = cat.list_audit_events(Some("catalog.damaged"), 10).unwrap();
+    assert_eq!(damaged.len(), 1);
+    assert!(fs::read_dir(&cfg.data_dir).unwrap().flatten().any(|e| {
+        e.file_name()
+            .to_string_lossy()
+            .starts_with("catalog.db.damaged-")
+    }));
 
     // Missing config file MUST fail closed instead of starting an empty silent daemon (#63)
     let missing_cfg = dir.path().join("does-not-exist.toml");

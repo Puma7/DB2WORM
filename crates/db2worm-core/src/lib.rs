@@ -353,6 +353,19 @@ pub fn db_names_match(engine: DatabaseEngine, a: &str, b: &str) -> bool {
     }
 }
 
+/// Whether a database belongs to the server itself. SQL Server keeps logins in `master` and Agent
+/// jobs in `msdb`; both need FULL backups only.
+#[must_use]
+pub fn is_system_database(engine: DatabaseEngine, name: &str) -> bool {
+    let names: &[&str] = match engine {
+        DatabaseEngine::MsSql => &["master", "model", "msdb", "tempdb"],
+        DatabaseEngine::PostgreSql => &["postgres", "template0", "template1"],
+    };
+    names
+        .iter()
+        .any(|system| db_names_match(engine, system, name.trim()))
+}
+
 /// Returns a canonical lookup key for a database name respecting engine case sensitivity:
 /// ASCII-lowercased for MS SQL, case-preserved for PostgreSQL (#65).
 #[must_use]

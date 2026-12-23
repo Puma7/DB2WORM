@@ -1189,7 +1189,7 @@ fn launch_or_describe_install(
             Ok((
                 false,
                 format!(
-                    "Verified Linux archive saved at '{}'. Apply as root: d=$(mktemp -d) && sudo tar -xzf {quoted} -C \"$d\" && sudo \"$d/install.sh\"; sudo rm -rf \"$d\"",
+                    "Verified Linux archive saved at '{}'. Apply as root: d=$(mktemp -d) && sudo tar --no-same-owner -xzf {quoted} -C \"$d\" && sudo bash \"$d/install.sh\"; sudo rm -rf \"$d\"",
                     asset_path.display()
                 ),
             ))
@@ -2280,7 +2280,7 @@ mod tests {
             assert!(Path::new(&applied.downloaded_path).exists());
             if platform == TargetPlatform::LinuxTarGz {
                 assert!(applied.next_step.contains("mktemp -d"));
-                assert!(applied.next_step.contains("sudo tar -xzf"));
+                assert!(applied.next_step.contains("sudo tar --no-same-owner -xzf"));
                 assert!(applied.next_step.contains("sudo rm -rf \"$d\""));
                 assert!(!applied.next_step.contains("/tmp/db2worm-upd"));
             }

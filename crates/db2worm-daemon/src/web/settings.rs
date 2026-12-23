@@ -26,6 +26,112 @@ pub(super) async fn settings_handler(
     render_settings_page_async(cfg, Arc::clone(&state), locale, theme, flash_msg, flash_err).await
 }
 
+/// What the mode field of a submitted page means for the current mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ModeChoice {
+    Keep,
+    EnterProduction,
+    LeaveProduction,
+    /// The page left out the confirmation that the DIFF and LOG backups stop.
+    UnconfirmedLeave,
+}
+
+/// Compares the submitted mode with the one that the page showed when it was loaded. A page from
+/// before the cutover still says "test", which must not silently end production.
+pub(super) fn choose_mode(
+    current: OperatingMode,
+    shown: Option<&str>,
+    sent: &str,
+    is_confirmed: bool,
+) -> ModeChoice {
+    let parse = |raw: &str| {
+        if raw.trim().eq_ignore_ascii_case("production") {
+            OperatingMode::Production
+        } else {
+            OperatingMode::Test
+        }
+    };
+    let shown = shown.map(str::trim).filter(|s| !s.is_empty()).map(parse);
+    let sent = parse(sent);
+    if sent == current || shown == Some(sent) {
+        return ModeChoice::Keep;
+    }
+    match (current, shown) {
+        (OperatingMode::Test, _) => ModeChoice::EnterProduction,
+        // Without the mode of the page nobody knows whether this was a decision.
+        (OperatingMode::Production, None) => ModeChoice::Keep,
+        (OperatingMode::Production, Some(_)) if is_confirmed => ModeChoice::LeaveProduction,
+        (OperatingMode::Production, Some(_)) => ModeChoice::UnconfirmedLeave,
+    }
+}
+
+pub(super) fn leave_production_message(locale: Locale, op_id: OperationId) -> String {
+    say!(
+        locale,
+        "Nicht gespeichert: Im Testbetrieb macht DB2WORM keine Zwischenstände und Protokolle mehr. Bitte bestätige den Wechsel mit dem Häkchen unter dem Betriebsmodus (op={op_id}).",
+        "Not saved: In test mode DB2WORM no longer makes DIFF and LOG backups. Please confirm the switch with the checkbox below the operating mode (op={op_id})."
+    )
+}
+
+/// Saves which databases deliberately have no backup.
+pub(super) async fn save_ignored_databases_handler(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<UiParams>,
+    body: String,
+) -> Response {
+    let form_csrf = extract_urlencoded_field(&body, "csrf_token");
+    if let Err(err) = verify_mutating_request(&state, &headers, form_csrf.as_deref()) {
+        return err.into_response();
+    }
+    let _cfg_guard = state.config_write_lock.lock().await;
+    let op_id = OperationId::new();
+    let mut candidate = state.config_snapshot();
+    let (locale, theme) = resolve_ui_prefs(&candidate, &headers, Some(&params));
+    let shown = extract_all_urlencoded_fields(&body, "shown");
+    let ignored = extract_all_urlencoded_fields(&body, "ignored");
+    candidate.ignored_databases =
+        crate::coverage::updated_ignore_list(&candidate, &shown, &ignored);
+    let saved = save_config_async(candidate.clone(), state.config_path.clone()).await;
+    let (event, msg) = match &saved {
+        Ok(()) => {
+            let list = candidate.ignored_databases.join(", ");
+            state.replace_config(candidate);
+            (
+                AuditEvent::success(
+                    op_id,
+                    "settings.ignored_databases",
+                    format!("Databases without backup on purpose: [{list}]"),
+                ),
+                say!(
+                    locale,
+                    "Gespeichert. Angehakte Datenbanken meldet DB2WORM nicht mehr (op={op_id}).",
+                    "Saved. DB2WORM no longer points out the ticked databases (op={op_id})."
+                ),
+            )
+        }
+        Err(err) => (
+            AuditEvent::failure(
+                op_id,
+                "settings.ignored_databases",
+                "E_CONFIG_SAVE",
+                err.to_string(),
+            ),
+            say!(
+                locale,
+                "Nicht gespeichert: {err} (op={op_id})",
+                "Failed to save: {err} (op={op_id})"
+            ),
+        ),
+    };
+    {
+        let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+        let _ = cat.record_audit_event(&event);
+    }
+    let flash_id = state.push_flash(msg, saved.is_err());
+    build_prg_redirect("/settings", locale, theme, &flash_id, None)
+}
+
 pub(super) async fn save_settings_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -45,14 +151,26 @@ pub(super) async fn save_settings_handler(
     if let Some(ch) = form.update_channel.as_deref() {
         candidate.updates.channel = UpdateChannel::parse_or_default(ch);
     }
-    candidate.mode = if form.mode.eq_ignore_ascii_case("production") {
-        OperatingMode::Production
-    } else {
-        OperatingMode::Test
-    };
+    let mode_choice = choose_mode(
+        current.mode,
+        form.mode_shown.as_deref(),
+        &form.mode,
+        form.confirm_leave_production.is_some(),
+    );
+    if let ModeChoice::Keep = mode_choice {
+        candidate.mode = current.mode;
+    }
+    if let ModeChoice::LeaveProduction = mode_choice {
+        candidate.mode = OperatingMode::Test;
+    }
+    if let ModeChoice::UnconfirmedLeave = mode_choice {
+        let msg = leave_production_message(ui_locale, op_id);
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
+    }
 
     // Never allow bypassing the guided 3-step cutover from Test directly to Production (#7)!
-    if current.mode == OperatingMode::Test && candidate.mode == OperatingMode::Production {
+    if let ModeChoice::EnterProduction = mode_choice {
         let msg = say!(
             ui_locale,
             "Nicht gespeichert: Der Wechsel vom Test- in den Produktivbetrieb läuft über „Vom Testbetrieb zum Produktivbetrieb“ unter Datenbanken. Dort prüft DB2WORM zuerst eine Vollsicherung und das erste Protokoll (op={op_id}).",
@@ -358,6 +476,23 @@ pub(super) async fn save_settings_handler(
         candidate.notify.dead_man_switch_url = clean_opt(form.dead_man_switch_url);
     }
 
+    if let Some(weakening) = WormLockWeakening::detect(&state, &current, &candidate)
+        && form.confirm_worm_lock_weakened.as_deref() != Some("true")
+    {
+        let msg = weakening.confirm_required_error(ui_locale, op_id);
+        {
+            let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
+            let _ = cat.record_audit_event(&AuditEvent::failure(
+                op_id,
+                "settings.worm_lock_confirm_required",
+                "E_WORM_LOCK_CONFIRM",
+                weakening.describe(Locale::En),
+            ));
+        }
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
+    }
+
     let worm_tightened = candidate.storage.worm_lock_days > current.storage.worm_lock_days
         || candidate.storage.quota_gb < current.storage.quota_gb;
     let confirm_worm = form
@@ -388,6 +523,7 @@ pub(super) async fn save_settings_handler(
     match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
             state.replace_config(candidate.clone());
+            announce_worm_lock_weakening(&state, &current, &candidate, op_id);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -1088,6 +1224,7 @@ pub(super) async fn config_rollback_handler(
                     " The snapshot used a different operating mode; the current mode was kept."
                 }
             };
+            announce_worm_lock_weakening(&state, &current, &outcome.restored_config, op_id);
             state.replace_config(outcome.restored_config);
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -3484,7 +3621,9 @@ pub(super) async fn test_database_connection_handler(
                     .ok_or_else(|| {
                         say!(ui_locale, "Die Datenbank '{db_name}' gibt es auf dem SQL Server '{}' nicht.", "Database '{db_name}' not found on SQL Server '{}'.", conn.host)
                     })?;
-                let planned = if cfg.mode == OperatingMode::Production {
+                let planned = if cfg.mode == OperatingMode::Production
+                    && !db2worm_core::is_system_database(conn.engine, db_name)
+                {
                     BackupKind::Log
                 } else {
                     BackupKind::Full
@@ -4715,11 +4854,15 @@ pub(super) async fn cutover_action_handler(
 
             let has_legacy_mssql = bg_enabled_dbs
                 .iter()
-                .any(|d| d.engine == DatabaseEngine::MsSql);
+                .any(|d| {
+                    d.engine == DatabaseEngine::MsSql
+                        && !db2worm_core::is_system_database(d.engine, &d.name)
+                });
             let mssql_jobs: Vec<_> = bg_enabled_jobs
                 .iter()
                 .filter(|j| {
                     j.schedule.log_enabled
+                        && j.takes_diff_and_log(&snap)
                         && snap
                             .connections
                             .iter()
@@ -5422,7 +5565,14 @@ pub(super) fn render_settings_page(
         NasVendorProfile::SynologyWriteOnce | NasVendorProfile::UbiquitiUniFiEnas
     ) && observed_worm == WormProtectionLevel::Standard;
 
+    let unsaved_databases = crate::coverage::unsaved_databases(
+        cfg,
+        &crate::coverage::KnownDatabases::load(&cfg.data_dir),
+        &StandbyStateStore::load(&cfg.data_dir),
+    );
+
     render_template(SettingsTemplate {
+        unsaved_databases,
         is_de: locale == Locale::De,
         lang: chrome.lang,
         theme: chrome.theme,

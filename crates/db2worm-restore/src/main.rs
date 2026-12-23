@@ -106,8 +106,9 @@ enum Commands {
         #[arg(long)]
         output_dir: PathBuf,
         /// File containing the 7-Zip passphrase (or set env `DB2WORM_7Z_PASSWORD`; plaintext CLI flag removed, #48).
+        /// Repeat it with earlier passwords when the archive password was changed since the FULL backup.
         #[arg(long)]
-        archive_password_file: Option<PathBuf>,
+        archive_password_file: Vec<PathBuf>,
         /// Optional path to `lzlab` for auto-repairing `.lzf`/`.lzr` and unpacking `.lzl`.
         #[arg(long)]
         lzlab_bin: Option<PathBuf>,
@@ -450,7 +451,24 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 None => None,
             };
 
-            let pw = load_secret(archive_password_file.as_ref(), "DB2WORM_7Z_PASSWORD")?;
+            // Without an answer for every manifest, a newer backup may exist that nobody would miss.
+            if let Some(unread) = report.diagnostics.iter().find(|d| d.is_storage_error)
+                && !latest_reachable
+            {
+                return Err(format!(
+                    "The storage could not be read completely ('{}': {}), so newer backups may be missing from this restore. Next step: check the connection to the storage and run the command again, or add --latest-reachable to restore from the backups that could be read.",
+                    unread.rel_path, unread.reason
+                )
+                .into());
+            }
+            // SQL Server resolves a relative path in the script against its own directory.
+            let output_dir = std::path::absolute(&output_dir)?;
+            let pw = load_secret(archive_password_file.first(), "DB2WORM_7Z_PASSWORD")?;
+            let previous_passwords = archive_password_file
+                .iter()
+                .skip(1)
+                .filter_map(|path| load_secret(Some(path), "").transpose())
+                .collect::<Result<Vec<_>, _>>()?;
             let dest_db = target_db.unwrap_or_else(|| format!("{}_RestoreTest", tl.database_name));
             let is_system_dest = matches!(
                 dest_db.to_ascii_lowercase().as_str(),
@@ -470,6 +488,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             let stage_hooks = RestoreStageHooks {
                 lzlab: lzlab_archiver.as_ref(),
                 on_warning: Some(&on_warn),
+                previous_passwords: &previous_passwords,
                 ..Default::default()
             };
 
@@ -609,6 +628,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                             kit.recovery_signal_path,
                             written_scripts.join(", ")
                         );
+                        print_covered_until(plan.target_utc.unwrap_or(plan.covered_until_utc));
                     }
                     PgRestoreStrategy::LogicalDump(manifest) => {
                         let needs_7z = manifest.effective_codec() != ArchiveCodec::LzLabV1
@@ -657,6 +677,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                             sh_path.display(),
                             ps_path.display()
                         );
+                        print_covered_until(manifest.created_at_utc);
                     }
                 }
             } else {
@@ -758,6 +779,15 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                 std::fs::write(&script_path, &script)?;
                 info!(operation_id = %op_id, script = %script_path.display(), "Restore kit prepared");
                 println!("Restore script written to: {}", script_path.display());
+                print_covered_until(effective_stop.unwrap_or(plan.covered_until_utc));
+                if cfg!(unix) {
+                    println!("{}", mssql_access_hint(&output_dir));
+                    if script.contains(r"TO N'C:\SQLRestore\") {
+                        println!(
+                            "The script places the database files in C:\\SQLRestore. For SQL Server on Linux, run this command again with --relocate-data-dir /var/opt/mssql/data"
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -765,6 +795,24 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             unreachable!("handled before storage backend connection")
         }
     }
+}
+
+fn print_covered_until(until: DateTime<Utc>) {
+    println!(
+        "Covered until: {} UTC (changes after this time are not in this restore)",
+        until.format("%Y-%m-%d %H:%M:%S")
+    );
+}
+
+/// The staged files are private to the current user, but SQL Server opens them itself.
+fn mssql_access_hint(output_dir: &std::path::Path) -> String {
+    let dir = format!(
+        "'{}'",
+        output_dir.display().to_string().replace('\'', r"'\''")
+    );
+    format!(
+        "SQL Server opens the backup files itself, on Linux as the user 'mssql'. If restore.sql fails with \"Operating system error 2\" (file not found) or \"5\" (access is denied), run: sudo chown -R mssql {dir}/step_* && sudo chmod o+x {dir}"
+    )
 }
 
 fn build_optional_lzlab_archiver(
@@ -2246,5 +2294,223 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    fn mssql_full_manifest(name: &str, file: &str, created: DateTime<Utc>) -> BackupManifest {
+        BackupManifest {
+            schema_version: MANIFEST_SCHEMA_VERSION,
+            backup_id: BackupId::new(),
+            engine: DatabaseEngine::MsSql,
+            database_name: name.to_string(),
+            backup_kind: BackupKind::Full,
+            is_copy_only: false,
+            created_at_utc: created,
+            created_at_epoch: created.timestamp(),
+            archive_file_name: file.to_string(),
+            archive_size_bytes: 0,
+            archive_sha256: String::new(),
+            original_file_name: format!("{name}_FULL.bak"),
+            original_size_bytes: 0,
+            encrypted: false,
+            header_encrypted: false,
+            compression_level: 0,
+            server_free_bytes: 100 * GIB,
+            worm_level_at_upload: WormProtectionLevel::Standard,
+            mssql_lsn: Some(MsSqlLsnMetadata {
+                first_lsn: "100".to_string(),
+                last_lsn: "120".to_string(),
+                checkpoint_lsn: "100".to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: "g-full".to_string(),
+                differential_base_guid: None,
+                recovery_fork_id: "fork".to_string(),
+                is_damaged: false,
+                backup_start_utc: Some(created),
+                backup_finish_utc: Some(created),
+                server_utc_offset_minutes: Some(60),
+                logical_files: Vec::new(),
+                has_backup_checksums: Some(false),
+            }),
+            tool_version: "1.0.0-rc.7".to_string(),
+            source_id: None,
+            pg_globals_status: None,
+            archive_codec: None,
+            original_sha256: None,
+            recovery_sidecar: None,
+            lzlab_variant: None,
+            worm_lock_until_utc: None,
+            pg_pitr: None,
+        }
+    }
+
+    async fn prepare(nas: &std::path::Path, database: &str, extra: &[&str]) -> Result<(), String> {
+        let mut args = vec![
+            "db2worm-restore",
+            "--local-dir",
+            nas.to_str().unwrap(),
+            "prepare",
+            "--database",
+            database,
+        ];
+        args.extend(extra);
+        run(Cli::try_parse_from(args).unwrap(), OperationId::new())
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    #[tokio::test]
+    async fn prepare_stops_when_the_storage_could_not_be_read_completely() {
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let full_dir = nas.join("DB2WORM/shop/FULL");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        let archive = full_dir.join("shop_FULL_raw.bak");
+        std::fs::write(&archive, b"RAW_MSSQL_NATIVE_BACKUP_BYTES").unwrap();
+        let (sha, len) = db2worm_core::sha256_file(&archive).unwrap();
+        let mut manifest = mssql_full_manifest("shop", "shop_FULL_raw.bak", Utc::now());
+        manifest.archive_sha256 = sha;
+        manifest.archive_size_bytes = len;
+        manifest.original_size_bytes = len;
+        std::fs::write(
+            full_dir.join(manifest.manifest_file_name()),
+            manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        // A file in place of the LOG folder makes listing it fail with something else than NotFound.
+        let unreadable = nas.join("DB2WORM/shop/LOG");
+        std::fs::write(&unreadable, b"").unwrap();
+
+        let out = tmp.path().join("out");
+        let out_arg = ["--output-dir", out.to_str().unwrap()];
+        let err = prepare(&nas, "shop", &out_arg).await.unwrap_err();
+        assert!(err.contains("--latest-reachable"), "{err}");
+        assert!(!out.exists());
+
+        prepare(
+            &nas,
+            "shop",
+            &[&out_arg[..], &["--latest-reachable"]].concat(),
+        )
+        .await
+        .unwrap();
+        assert!(out.join("restore.sql").is_file());
+
+        // SQL Server resolves relative paths against its own directory, so the script has none.
+        std::fs::remove_file(&unreadable).unwrap();
+        let relative_dir = tempfile::Builder::new()
+            .prefix("restore-kit-")
+            .tempdir_in(".")
+            .unwrap();
+        let relative = std::path::Path::new(relative_dir.path().file_name().unwrap());
+        prepare(&nas, "shop", &["--output-dir", relative.to_str().unwrap()])
+            .await
+            .unwrap();
+        let script = std::fs::read_to_string(relative.join("restore.sql")).unwrap();
+        let absolute = std::path::absolute(relative).unwrap();
+        assert!(
+            script.contains(&format!("DISK = N'{}", absolute.display())),
+            "{script}"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_opens_older_archives_with_a_previous_password() {
+        let Ok(arch_cfg) = SevenZipConfig::discover() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("7-Zip binary must be installed in CI");
+            }
+            return;
+        };
+        let archiver = SevenZipArchiver::new(arch_cfg).unwrap();
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let raw = tmp.path().join("shop_FULL.bak");
+        std::fs::write(&raw, b"MSSQL_NATIVE_BACKUP_BYTES".repeat(64)).unwrap();
+        let packed_path = tmp.path().join("shop_full.7z");
+        let old_password = SecretString::new("OldArchiveKey!2025".to_string());
+        let packed = archiver
+            .compress_files(&raw, &[], &packed_path, Some(&old_password))
+            .await
+            .unwrap();
+        let mut manifest = mssql_full_manifest("shop", "shop_full.7z", Utc::now());
+        manifest.archive_sha256 = packed.archive_sha256;
+        manifest.archive_size_bytes = packed.archive_size_bytes;
+        manifest.original_size_bytes = std::fs::metadata(&raw).unwrap().len();
+        manifest.encrypted = true;
+        manifest.header_encrypted = true;
+        let backend = LocalStorageBackend::new_simulated_worm(&nas).unwrap();
+        upload_backup_atomic(&backend, "DB2WORM", &packed_path, &manifest)
+            .await
+            .unwrap();
+
+        let (new_file, old_file) = (tmp.path().join("new.txt"), tmp.path().join("old.txt"));
+        std::fs::write(&new_file, "NewArchiveKey!2026\n").unwrap();
+        std::fs::write(&old_file, "OldArchiveKey!2025\n").unwrap();
+        let out = tmp.path().join("out");
+        let current = [
+            "--output-dir",
+            out.to_str().unwrap(),
+            "--archive-password-file",
+            new_file.to_str().unwrap(),
+        ];
+        assert!(prepare(&nas, "shop", &current).await.is_err());
+        let both = [
+            &current[..],
+            &["--archive-password-file", old_file.to_str().unwrap()],
+        ]
+        .concat();
+        prepare(&nas, "shop", &both).await.unwrap();
+        assert!(out.join("restore.sql").is_file());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_existing_output_dir_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let full_dir = nas.join("DB2WORM/shop/FULL");
+        std::fs::create_dir_all(&full_dir).unwrap();
+        let archive = full_dir.join("shop_FULL_raw.bak");
+        std::fs::write(&archive, b"RAW").unwrap();
+        let (sha, len) = db2worm_core::sha256_file(&archive).unwrap();
+        let mut manifest = mssql_full_manifest("shop", "shop_FULL_raw.bak", Utc::now());
+        manifest.archive_sha256 = sha;
+        manifest.archive_size_bytes = len;
+        manifest.original_size_bytes = len;
+        std::fs::write(
+            full_dir.join(manifest.manifest_file_name()),
+            manifest.to_pretty_json().unwrap(),
+        )
+        .unwrap();
+        let mode =
+            |dir: &std::path::Path| std::fs::metadata(dir).unwrap().permissions().mode() & 0o7777;
+
+        let shared = tmp.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        prepare(&nas, "shop", &["--output-dir", shared.to_str().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(mode(&shared), 0o1777);
+        let step_dir = shared.join(format!("step_000_{}", manifest.backup_id));
+        assert_eq!(mode(&step_dir), 0o700);
+
+        let created = tmp.path().join("created");
+        prepare(&nas, "shop", &["--output-dir", created.to_str().unwrap()])
+            .await
+            .unwrap();
+        assert_eq!(mode(&created), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_access_hint_quotes_the_output_dir_for_the_shell() {
+        let hint = mssql_access_hint(std::path::Path::new("/srv/it's here"));
+        assert!(
+            hint.contains(r"chown -R mssql '/srv/it'\''s here'/step_*"),
+            "{hint}"
+        );
     }
 }

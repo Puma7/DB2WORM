@@ -377,6 +377,18 @@ where
             ));
         }
     }
+    for key in crate::secrets::previous_archive_password_keys(&vault) {
+        if seen_keys.insert(key.clone()) {
+            key_checks.push(resolve_entry(
+                &key,
+                if is_de {
+                    "Früherer Archiv-Schlüssel für ältere Backups: `db2worm-restore prepare` als weitere `--archive-password-file` übergeben"
+                } else {
+                    "Earlier archive key for older backups: pass it to `db2worm-restore prepare` as another `--archive-password-file`"
+                },
+            ));
+        }
+    }
     if storage_backend_kind == "SMB" && seen_keys.insert("DB2WORM_SMB_PASSWORD".to_string()) {
         key_checks.push(resolve_entry(
             "DB2WORM_SMB_PASSWORD",
@@ -1534,7 +1546,7 @@ mod tests {
     use super::*;
     use crate::config::DatabaseTargetConfig;
     use crate::jobs::{BackupJobConfig, DbmsConnectionConfig};
-    use crate::secrets::save_secret;
+    use crate::secrets::{replace_archive_password, save_secret};
 
     #[test]
     fn key_check_fingerprint_is_deterministic_12_hex_and_never_plaintext() {
@@ -1579,6 +1591,9 @@ mod tests {
         let data_dir = dir.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         save_secret(&data_dir, "DB2WORM_SMB_PASSWORD", "SmbVaultSecret999!").unwrap();
+        for password in ["ReplacedArchivePass#2025!", "CurrentArchivePass#2026!"] {
+            replace_archive_password(&data_dir, "DB2WORM_ROTATED_KEY", password).unwrap();
+        }
 
         let store = CatalogStore::open(&data_dir.join("catalog.db")).unwrap();
         let now = Utc.with_ymd_and_hms(2026, 12, 21, 9, 0, 0).unwrap();
@@ -1763,6 +1778,13 @@ mod tests {
             k.key_name == "DB2WORM_7Z_PASSWORD"
                 && k.source == SecretSource::Env
                 && k.verification_fingerprint.as_deref() == Some(expected_fp.as_str())
+        }));
+        let replaced_fp = compute_key_check_fingerprint(&SecretString::new(
+            "ReplacedArchivePass#2025!".to_string(),
+        ));
+        assert!(doc.key_checks.iter().any(|k| {
+            k.key_name == "DB2WORM_ROTATED_KEY_PREVIOUS_1"
+                && k.verification_fingerprint.as_deref() == Some(replaced_fp.as_str())
         }));
         assert!(doc.key_checks.iter().any(|k| {
             k.key_name == "db2worm_7z_password"

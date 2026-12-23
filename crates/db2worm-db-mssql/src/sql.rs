@@ -669,6 +669,36 @@ pub fn build_mssql_drop_db_sql(database_name: &str) -> Result<String, MsSqlError
 /// 24-hour DIFF outages or repeated FULL storms after a healing FULL.
 #[must_use]
 pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static str {
+    // Only backups after our own last anchor can break the chain, however old they are. Without an
+    // anchor in msdb the time limit keeps ancient history out.
+    macro_rules! chain_query {
+        ($breaking:literal, $anchors:literal) => {
+            concat!(
+                "DECLARE @anchor int = ( \
+                   SELECT MAX(b2.backup_set_id) \
+                   FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
+                   WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type IN (",
+                $anchors,
+                ") \
+                     AND @P4 <> N'' \
+                     AND b2.backup_set_uuid = TRY_CAST(@P4 AS uniqueidentifier)); \
+                 SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
+                 CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
+                 CAST(b.is_copy_only AS bit) AS is_copy_only \
+                 FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
+                 LEFT JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
+                 WHERE (b.backup_set_id > @anchor \
+                        OR (@anchor IS NULL AND b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()))) \
+                   AND b.is_copy_only = 0 \
+                   AND b.type = ",
+                $breaking,
+                " \
+                   AND b.database_name = @P3 \
+                   AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
+                 ORDER BY b.backup_finish_date DESC;"
+            )
+        };
+    }
     match chain_kind {
         None | Some(BackupKind::Full) => {
             "SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
@@ -682,44 +712,9 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
              ORDER BY b.backup_finish_date DESC;"
         }
-        Some(BackupKind::Diff) => {
-            "SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
-             CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
-             CAST(b.is_copy_only AS bit) AS is_copy_only \
-             FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
-             LEFT JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
-             WHERE b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()) \
-               AND b.is_copy_only = 0 \
-               AND b.type = 'D' \
-               AND b.database_name = @P3 \
-               AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
-               AND b.backup_set_id > ISNULL(( \
-                   SELECT MAX(b2.backup_set_id) \
-                   FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
-                   WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type = 'D' \
-                     AND @P4 <> N'' \
-                     AND b2.backup_set_uuid = TRY_CAST(@P4 AS uniqueidentifier)), 0) \
-             ORDER BY b.backup_finish_date DESC;"
-        }
-        Some(BackupKind::Log) => {
-            "SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
-             CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
-             CAST(b.is_copy_only AS bit) AS is_copy_only \
-             FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
-             LEFT JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
-             WHERE b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()) \
-               AND b.is_copy_only = 0 \
-               AND b.type = 'L' \
-               AND b.database_name = @P3 \
-               AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
-               AND b.backup_set_id > ISNULL(( \
-                   SELECT MAX(b2.backup_set_id) \
-                   FROM msdb.dbo.backupset AS b2 WITH (NOLOCK) \
-                   WHERE b2.database_name = @P3 AND b2.is_copy_only = 0 AND b2.type IN ('D', 'L') \
-                     AND @P4 <> N'' \
-                     AND b2.backup_set_uuid = TRY_CAST(@P4 AS uniqueidentifier)), 0) \
-             ORDER BY b.backup_finish_date DESC;"
-        }
+        Some(BackupKind::Diff) => chain_query!("'D'", "'D'"),
+        // A DIFF after the gap continues the chain as well.
+        Some(BackupKind::Log) => chain_query!("'L'", "'D', 'I', 'L'"),
     }
 }
 

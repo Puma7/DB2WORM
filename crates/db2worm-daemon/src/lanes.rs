@@ -10,10 +10,12 @@
 //! Two jobs never work on the same database: each one holds the database's lock meanwhile.
 
 use std::collections::HashMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard, RwLock};
+
+use crate::run_lock::{self, RunLock};
 
 /// Serializes every read-modify-write of `daemon_alert_state.json`.
 pub(crate) static ALERT_STATE_LOCK: AsyncMutex<()> = AsyncMutex::const_new(());
@@ -29,10 +31,17 @@ pub enum Lane {
     Emergency,
 }
 
+/// Holds one lane until dropped.
+#[derive(Debug)]
+pub struct LaneGuard {
+    _lane: OwnedMutexGuard<()>,
+    _run_lock: Option<RunLock>,
+}
+
 /// Holds all lanes until dropped.
 #[derive(Debug)]
 pub struct ExclusiveGuard {
-    _lanes: [OwnedMutexGuard<()>; 3],
+    _lanes: [LaneGuard; 3],
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,16 +49,33 @@ pub struct ExecutionLanes {
     heavy: Arc<AsyncMutex<()>>,
     emergency: Arc<AsyncMutex<()>>,
     log: Arc<AsyncMutex<()>>,
+    /// Data folder whose `run-once` runs must not overlap with ours.
+    data_dir: Arc<OnceLock<PathBuf>>,
 }
 
 impl ExecutionLanes {
-    pub async fn enter(&self, lane: Lane) -> OwnedMutexGuard<()> {
+    /// From now on, jobs and a `run-once` with the same data folder wait for each other.
+    pub(crate) fn exclude_run_once(&self, data_dir: &Path) {
+        let _ = self.data_dir.set(data_dir.to_path_buf());
+    }
+
+    pub async fn enter(&self, lane: Lane) -> LaneGuard {
         let mutex = match lane {
             Lane::Heavy => &self.heavy,
             Lane::Log => &self.log,
             Lane::Emergency => &self.emergency,
         };
-        Arc::clone(mutex).lock_owned().await
+        let guard = Arc::clone(mutex).lock_owned().await;
+        let run_lock = match self.data_dir.get() {
+            // An emergency restore waits for nobody.
+            Some(dir) if lane == Lane::Emergency => run_lock::try_shared(dir),
+            Some(dir) => Some(run_lock::shared(dir).await),
+            None => None,
+        };
+        LaneGuard {
+            _lane: guard,
+            _run_lock: run_lock,
+        }
     }
 
     /// Waits for all lanes. Always the same order, with the LOG lane last: LOG backups go on while
@@ -67,11 +93,20 @@ impl ExecutionLanes {
     /// Takes all lanes only when nothing runs right now.
     #[must_use]
     pub fn try_exclusive(&self) -> Option<ExclusiveGuard> {
+        let try_enter = |mutex: &Arc<AsyncMutex<()>>| {
+            Some(LaneGuard {
+                _lane: Arc::clone(mutex).try_lock_owned().ok()?,
+                _run_lock: match self.data_dir.get() {
+                    Some(dir) => Some(run_lock::try_shared(dir)?),
+                    None => None,
+                },
+            })
+        };
         Some(ExclusiveGuard {
             _lanes: [
-                Arc::clone(&self.heavy).try_lock_owned().ok()?,
-                Arc::clone(&self.emergency).try_lock_owned().ok()?,
-                Arc::clone(&self.log).try_lock_owned().ok()?,
+                try_enter(&self.heavy)?,
+                try_enter(&self.emergency)?,
+                try_enter(&self.log)?,
             ],
         })
     }
@@ -194,6 +229,28 @@ mod tests {
         assert!(!finishes(lanes.enter(Lane::Emergency)).await);
         drop(maintenance);
         assert!(lanes.try_exclusive().is_some());
+    }
+
+    #[tokio::test]
+    async fn jobs_wait_for_a_run_once_but_an_emergency_does_not() -> Result<(), String> {
+        let dir = std::env::temp_dir().join(format!("db2worm-lanes-{}", std::process::id()));
+        let lanes = ExecutionLanes::default();
+        lanes.exclude_run_once(&dir);
+        let once = run_lock::ExclusiveRunLock::acquire(&dir, Duration::ZERO).await?;
+        assert!(!finishes(lanes.enter(Lane::Log)).await);
+        assert!(finishes(lanes.enter(Lane::Emergency)).await);
+        assert!(lanes.try_exclusive().is_none());
+        drop(once);
+        let job = lanes.enter(Lane::Log).await;
+        assert!(
+            run_lock::ExclusiveRunLock::acquire(&dir, Duration::ZERO)
+                .await
+                .is_err()
+        );
+        drop(job);
+        assert!(lanes.try_exclusive().is_some());
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 
     #[tokio::test]
