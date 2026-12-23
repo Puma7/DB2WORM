@@ -3910,12 +3910,23 @@ async fn emergency_page_stops_and_resumes_a_mirror_and_guides_after_the_takeover
             .contains("section-standby")
     );
 
+    // A sync that has started or waits for its turn ends, too.
+    let busy = state.coordinator.lanes().exclusive().await;
+    post_form(&state, format!("{base}/restore/tasks/run"), "id=mirror").await;
+    assert_eq!(
+        state.coordinator.list_jobs_snapshot(5).running_count
+            + state.coordinator.list_jobs_snapshot(5).queued_count,
+        1
+    );
     let stopped = post_form(
         &state,
         format!("{base}/standby/takeover/stop?lang=en"),
         "id=MIRROR",
     )
     .await;
+    let job = wait_for_jobs(&state, 1).await.remove(0);
+    assert_eq!(job.state, "cancelled");
+    drop(busy);
     assert!(stopped.contains("No more backups are applied"));
     assert!(stopped.contains("Resume the mirror"));
     assert!(!is_running());

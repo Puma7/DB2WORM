@@ -1672,6 +1672,7 @@ html[data-theme="dark"] .run-chart {
 .run-table th { letter-spacing: 0; text-transform: none; font-size: 0.8rem; }
 
 /* Points in time on the emergency page */
+#section-takeover .sub-panel > p { margin-bottom: 12px; }
 .timeline { margin: 12px 0; max-height: 420px; overflow-y: auto; }
 .timeline-day {
   display: grid;

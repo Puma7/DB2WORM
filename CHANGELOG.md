@@ -5,6 +5,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Emergency Page on the Standby Server (`db2worm-daemon`):** A red button on `/standby` stops a mirror at once, including a running check, and opens a page with the next steps. The mirror can be resumed after a false alarm. This server can take over with the newest state, after the last backups were applied, or go back to an earlier point first. A timeline shows the stored backups per day and which states passed or failed their check. With log backups any second can be chosen, and the page checks before the start whether the backups reach it. Going back rebuilds the copy from the storage and runs `DBCC CHECKDB`; the server only takes over when there are no errors. Going back works for SQL Server; PostgreSQL uses the restore wizard. Afterwards a list names what is left to do: old server, address, missing SQL logins, allowing backups, storage user, job and production mode.
+- **Stop or Continue After a Failed Check (`db2worm-daemon`):** Each mirror has the option `pause_on_corruption`: when the check finds errors in the database, the mirror either keeps applying backups (default) or stops. A check that could not run, for example for lack of space, never stops it. The alert says what the mirror does and where to act.
+
+### Changed
+- **Takeover Never Rebuilds the Copy by Itself (`db2worm-daemon`):** While a takeover waits, a sync only applies what fits onto the copy. If a newer full backup would need a rebuild, the copy stays as it is and the page offers the choice.
+- **Overview After a Takeover (`db2worm-daemon`):** The overview is red until a server that took over makes backups of its own, and it names a stopped mirror instead of a missing backup job.
+
 ## [1.0.0-rc.30] - 2026-12-23
 
 ### Added

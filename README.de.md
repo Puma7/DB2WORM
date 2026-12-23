@@ -97,6 +97,8 @@ Klicke einen echten Sicherungspunkt an (`FULL`, `DIFF`, `LOG` oder sekundengenau
 
 ### 5. Ersatzserver mit automatischem `DBCC CHECKDB` (`/standby`)
 
+Im Notfall hält **Notfall: sofort anhalten** die Spiegelung an. Danach übernimmst du mit dem neuesten Stand oder wählst auf dem Zeitstrahl einen Zeitpunkt, zum Beispiel gestern Mittag um 12 Uhr. DB2WORM baut die Kopie bis dorthin neu auf, prüft sie und macht diesen Server erst dann zum Hauptserver. Je Spiegelung legst du fest, ob ein Prüffehler sie anhält oder ob sie weiter einspielt.
+
 Eingerichtet wird er auf dem zweiten Server (**Assistenten -> Ersatzserver einrichten**), nicht auf dem Hauptserver. Er sieht selbst im Speicher nach (standardmäßig alle 10 Minuten), holt neue Sicherungen mit einem reinen Lesezugang, spielt sie ein und prüft jede neue Vollsicherung. Die beiden Server verbinden sich nie direkt. Liefert der Hauptserver keine Sicherungen mehr, schlägt der Ersatzserver Alarm. Die Seite **Wiederherstellen** ist dafür da, einen Stand einmalig zurückzuholen.
 
 Zeigt für jede Spiegelung, wie aktuell sie ist und ob die letzte Prüfung bestanden wurde. Fällt der Hauptserver aus, liegt die Übernahme (**Notfall-Failover, `WITH RECOVERY`**) hinter einem bewussten zweiten Schritt mit Bestätigung.

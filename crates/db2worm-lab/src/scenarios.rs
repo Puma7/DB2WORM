@@ -455,6 +455,7 @@ impl LabSandbox {
                     run_after_backup: false,
                     poll_interval_minutes: 10,
                     verify_checkdb: true,
+                    pause_on_corruption: false,
                     checkdb_hour_utc: Some(3),
                 });
                 save_observed_worm_level(

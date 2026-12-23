@@ -334,6 +334,51 @@ class StandbyTests(PageChecks, LabTestCase):
         expect(page.locator("[name=confirm_promote]")).not_to_be_checked()
         expect(page.locator("#takeover-submit")).to_be_disabled()
 
+    def test_a_click_on_the_timeline_picks_a_time_and_checks_it(self):
+        full = {"value": "2026-06-09 01:05:00", "time": "01:05", "kind": "FULL", "check": "ok"}
+        listed = {
+            "ok": True,
+            "last_good": full["value"],
+            "last_good_label": "2026-06-09 01:05 UTC",
+            "days": [
+                {"day": "2026-06-09", "points": [full], "log_count": 90, "log_from": "00:05", "log_to": "23:55"}
+            ],
+        }
+        asked = []
+
+        def answer(route):
+            stop_at = route.request.post_data_json.get("stop_at")
+            if stop_at is None:
+                return route.fulfill(json=listed)
+            asked.append(stop_at)
+            if stop_at == full["value"]:
+                return route.fulfill(json={"ok": False, "error": "no chain"})
+            route.fulfill(json={"ok": True, "plan": {"reaches": stop_at, "files": 7, "size": "1 GiB"}})
+
+        for lang, viewport in [("en", DESKTOP), ("de", PHONE)]:
+            page = self.open("/standby", lang, viewport)
+            page.context.route("**/api/standby/takeover/points", answer)
+            page.goto(f"{self.base}/standby/takeover?lang={lang}")
+            track = page.locator(".timeline-track")
+            expect(track).to_be_visible()
+            track.click(position={"x": track.bounding_box()["width"] / 2, "y": 5})
+            expect(page.locator("#takeover-plan")).to_contain_text("7")
+            self.assertRegex(asked[-1], r"^2026-06-09 1[12]:\d\d$")
+            expect(page.locator("#takeover-submit")).to_be_enabled()
+            page.locator(".timeline-chip.is-ok").click()
+            expect(page.locator("#takeover-plan")).to_have_text("no chain")
+            expect(page.locator("#takeover-submit")).to_be_disabled()
+            self.assert_clean(page)
+
+    def test_mirror_form_keeps_the_choice_for_failed_checks(self):
+        page = self.open("/standby", "en")
+        choice = page.locator("#rt_pause_on_corruption")
+        page.get_by_role("button", name="Edit").first.click()
+        expect(choice).to_have_value("false")
+        page.locator("[data-task-pause-on-corruption]").first.evaluate("b => b.dataset.taskPauseOnCorruption = '1'")
+        page.get_by_role("button", name="Edit").first.click()
+        expect(choice).to_have_value("true")
+
     def test_wizard_checks_every_new_full_backup_unless_an_hour_is_given(self):
         page = self.open("/setup?wizard=hotspare", "en")
         sent = []
