@@ -394,6 +394,7 @@ struct MockStandbyExecutor {
     interrupt_restore: Mutex<Option<String>>,
     /// Checks run forever, like CHECKDB on a huge database.
     hang_checks: Mutex<bool>,
+    login_without_rights: Mutex<Option<String>>,
 }
 
 impl MockStandbyExecutor {
@@ -415,6 +416,7 @@ impl MockStandbyExecutor {
             db_file_allocations: Mutex::new(BTreeMap::new()),
             interrupt_restore: Mutex::new(None),
             hang_checks: Mutex::new(false),
+            login_without_rights: Mutex::new(None),
         }
     }
 }
@@ -459,6 +461,10 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
                 size_bytes: None,
             },
         ])
+    }
+
+    async fn mssql_login_without_restore_rights(&self) -> Result<Option<String>, String> {
+        Ok(self.login_without_rights.lock().unwrap().clone())
     }
 
     async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
@@ -8290,6 +8296,17 @@ async fn failing_rebuild_neither_downloads_in_a_loop_nor_blocks_a_manual_retry()
         assert_eq!(failures(), None);
     }
     *executor.volume_stats_override.lock().unwrap() = None;
+
+    // So is a login that may not restore, with the command that fixes it.
+    *executor.login_without_rights.lock().unwrap() = Some(r"NT AUTHORITY\SYSTEM".to_string());
+    let (action, err) = sync(&wrong).await;
+    assert_eq!(action, "full_reseed");
+    assert!(
+        err.contains(r"ALTER SERVER ROLE [dbcreator] ADD MEMBER [NT AUTHORITY\SYSTEM];"),
+        "{err}"
+    );
+    assert_eq!(failures(), None);
+    *executor.login_without_rights.lock().unwrap() = None;
 
     // The archive is downloaded but cannot be opened: the next poll waits and keeps the message.
     let (action, err) = sync(&wrong).await;

@@ -3614,6 +3614,19 @@ pub(super) async fn test_database_connection_handler(
                 ),
                 say!(ui_locale, "Sichtbare Datenbanken: {}", "Visible databases: {}", dbs.len()),
             ];
+            if req.for_restore == Some(true)
+                && let Some(login) = client
+                    .login_without_restore_rights()
+                    .await
+                    .map_err(|e| e.to_string())?
+            {
+                let sql = db2worm_db_mssql::grant_restore_role_sql(&login);
+                return Err(say!(
+                    ui_locale,
+                    "Die Verbindung klappt, aber der Benutzer '{login}' darf keine Datenbanken wiederherstellen: Ihm fehlt die Serverrolle dbcreator. Führe auf diesem SQL Server als Administrator aus: {sql}",
+                    "The connection works, but the login '{login}' may not restore databases: it lacks the server role dbcreator. Run as administrator on this SQL Server: {sql}"
+                ));
+            }
             if let Some(db_name) = &conn.database_name {
                 let info = dbs
                     .iter()

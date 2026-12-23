@@ -208,6 +208,22 @@ pub const VOLUME_FREE_SPACE_QUERY: &str = "SELECT DISTINCT \
     FROM sys.master_files AS mf \
     CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) AS vs;";
 
+/// Statement for an administrator that allows `login` to restore databases.
+#[must_use]
+pub fn grant_restore_role_sql(login: &str) -> String {
+    format!(
+        "ALTER SERVER ROLE [dbcreator] ADD MEMBER [{}];",
+        login.replace(']', "]]")
+    )
+}
+
+/// Free space of the local Windows drives, also of those without a database file, which
+/// [`VOLUME_FREE_SPACE_QUERY`] cannot see.
+pub const FIXED_DRIVES_QUERY: &str = "SELECT \
+    CAST(fixed_drive_path AS nvarchar(256)) AS volume_mount_point, \
+    CAST(free_space_in_bytes AS bigint) AS available_bytes \
+    FROM sys.dm_os_enumerate_fixed_drives;";
+
 /// Safe column alias for `server_utc_offset_minutes()` (never use reserved T-SQL keyword `off`).
 pub const SERVER_UTC_OFFSET_COLUMN: &str = "utc_offset_minutes";
 

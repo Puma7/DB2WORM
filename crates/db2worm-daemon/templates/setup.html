@@ -2148,7 +2148,8 @@ ELSE
         password_once: getWizardPasswordValue(prefix + '_db_pw_val'),
         windows_auth: !!document.getElementById(prefix + '_win_auth')?.checked,
         encrypt_connection: !!document.getElementById(prefix + '_encrypt_conn')?.checked,
-        trust_server_certificate: !!document.getElementById(prefix + '_trust_cert')?.checked
+        trust_server_certificate: !!document.getElementById(prefix + '_trust_cert')?.checked,
+        for_restore: prefix === 'w2'
       });
       showBox(resId, !!d.ok, d.summary || 'Done', (d.details || []).concat(['op=' + d.operation_id]));
       if (prefix === 'w1' && d.ok) {

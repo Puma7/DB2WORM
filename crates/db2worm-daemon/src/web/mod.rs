@@ -1090,6 +1090,8 @@ pub struct DbConnectionRequest {
     pub encrypt_connection: Option<bool>,
     pub trust_server_certificate: Option<bool>,
     pub database_name: Option<String>,
+    /// The connection is the target of a standby server, so its login must be able to restore.
+    pub for_restore: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

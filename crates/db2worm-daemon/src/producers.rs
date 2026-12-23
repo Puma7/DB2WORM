@@ -1223,6 +1223,17 @@ impl StandbyTargetExecutor for LiveStandbyExecutor {
         }
     }
 
+    async fn mssql_login_without_restore_rights(&self) -> Result<Option<String>, String> {
+        // A new connection sees a role that was granted a moment ago.
+        let mut client = self.connect_mssql().await?;
+        let missing = client
+            .login_without_restore_rights()
+            .await
+            .map_err(|e| e.to_string())?;
+        self.return_mssql(client).await;
+        Ok(missing)
+    }
+
     async fn query_mssql_volume_stats(&self) -> Result<Vec<MsSqlVolumeInfo>, String> {
         let (mut client, reused) = self.take_or_connect_mssql().await?;
         match client.query_volume_free_space().await {

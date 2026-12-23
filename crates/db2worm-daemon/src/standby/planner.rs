@@ -558,6 +558,7 @@ pub(super) async fn check_volume_space_before_download(
     log_dir: &str,
     work_dir: &Path,
 ) -> Result<(), String> {
+    ensure_mssql_restore_rights(executor).await?;
     if steps.is_empty() || steps.iter().any(|s| s.logical_files.is_empty()) {
         return Ok(());
     }
@@ -586,6 +587,27 @@ pub(super) async fn check_volume_space_before_download(
         overwrite_target_db,
     )
     .await
+}
+
+/// Refuses a restore that the login may not run, before a large archive is downloaded for it.
+pub(super) async fn ensure_mssql_restore_rights(
+    executor: &dyn StandbyTargetExecutor,
+) -> Result<(), String> {
+    match executor.mssql_login_without_restore_rights().await {
+        Ok(None) => Ok(()),
+        Ok(Some(login)) => Err(missing_restore_rights_error(&login)),
+        Err(err) => {
+            warn!(error = %err, "Could not check the restore rights of the SQL Server login; continuing");
+            Ok(())
+        }
+    }
+}
+
+fn missing_restore_rights_error(login: &str) -> String {
+    format!(
+        "SQL Server login '{login}' may not restore databases: the server role dbcreator is missing. Next step: run as administrator on this SQL Server: {}",
+        db2worm_db_mssql::grant_restore_role_sql(login)
+    )
 }
 
 /// How long a nightly check that could not start in its hour (another job was running) is caught up.
@@ -957,7 +979,7 @@ pub fn validate_mssql_restore_volume_space_with_existing(
         };
         let Some(vol) = match_mssql_volume(target_dir, volumes) else {
             return Err(format!(
-                "Cannot verify SQL Server free space for restore target directory '{target_dir}': no matching volume returned by sys.dm_os_volume_stats (check VIEW SERVER STATE / VIEW SERVER PERFORMANCE STATE permission) — aborting before RESTORE"
+                "Cannot verify SQL Server free space for restore target directory '{target_dir}': SQL Server reports no matching volume (check that the directory exists on this server and that the login has the server role dbcreator) — aborting before RESTORE"
             ));
         };
         // On Linux SQL Server (`is_linux_path_fallback = true`), `sys.dm_os_volume_stats` returns

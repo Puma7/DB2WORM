@@ -260,8 +260,9 @@ use self::executor::{
 };
 use self::planner::{
     ABSENT_TARGET_REASON, MIRROR_AGAIN_HINT, check_mssql_target_volume_space,
-    check_volume_space_before_download, follow_seeded_chain, has_active_checkdb_failure,
-    newer_backup_expected_by, opt_eq_ignore_ascii_case, seed_retry_not_before,
+    check_volume_space_before_download, ensure_mssql_restore_rights, follow_seeded_chain,
+    has_active_checkdb_failure, newer_backup_expected_by, opt_eq_ignore_ascii_case,
+    seed_retry_not_before,
 };
 use self::promotion::{
     drop_interrupted_check, is_waiting_elsewhere, unless_failover_waits_elsewhere,

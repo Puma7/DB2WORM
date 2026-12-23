@@ -30,7 +30,8 @@ pub use sql::{
     build_relocate_dest_path, build_relocate_file_stem, build_sql_like_prefix_pattern,
     convert_backup_window_to_utc, decode_backup_type_code, decode_msdb_backup_type_char,
     derive_linux_volume_dir, evaluate_checkdb_rows, format_mssql_actionable_error,
-    is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident, quote_literal,
+    grant_restore_role_sql, is_checkdb_corruption_row, naive_server_local_to_utc, quote_ident,
+    quote_literal,
 };
 
 #[cfg(test)]

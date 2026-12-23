@@ -12,6 +12,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 - **Compression Benchmark Encrypts LZLab Too (`db2worm-daemon`):** With encryption on, the LZLab rows are now measured encrypted, like the 7-Zip rows.
 
+### Fixed
+- **Standby Login Without the Role `dbcreator` (`db2worm-daemon`, `db2worm-db-mssql`):** The first sync stopped with "Cannot verify SQL Server free space" and named the wrong permission. It now names the login and the command that adds the role, before anything is downloaded. The connection test in the standby wizard checks the role as well.
+- **Restore to an Empty Drive (`db2worm-daemon`, `db2worm-db-mssql`):** On Windows, a target folder on a drive without any database was refused, because SQL Server reports free space only for volumes that hold databases. DB2WORM now also reads the list of drives.
+
 ## [1.0.0-rc.29] - 2026-12-23
 
 ### Added
