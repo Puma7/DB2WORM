@@ -514,3 +514,57 @@ fn exclusions_match_names_and_paths() {
     assert!(excluded("/srv/*/cache", "srv/b/cache"));
     assert!(super::scan::Rule::new("  ").is_none());
 }
+
+#[tokio::test]
+async fn an_excluded_source_folder_is_left_out() {
+    let mut setup = Setup::new();
+    fs::create_dir_all(setup.path("private")).unwrap();
+    fs::write(setup.path("private/a.txt"), "a").unwrap();
+    setup.job.folders.push(setup.path("private"));
+    for rule in [
+        "private".to_string(),
+        setup.path("private").display().to_string(),
+    ] {
+        setup.job.exclude = vec![rule];
+        let found = super::scan::scan(&setup.job, &[], None, &AtomicBool::new(false)).unwrap();
+        let private = setup.path("private");
+        assert!(!found.found.is_empty());
+        assert!(found.found.iter().all(|f| !f.source.starts_with(&private)));
+        assert!(found.problems.is_empty());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn one_entry_below_the_root_folder_is_not_an_empty_drive() {
+    let scan_root = |keep: &str| {
+        let job = FileJobConfig {
+            folders: vec!["/".into()],
+            exclude: fs::read_dir("/")
+                .unwrap()
+                .map(|e| e.unwrap().path().display().to_string())
+                .filter(|path| path != keep)
+                .collect(),
+            ..FileJobConfig::default()
+        };
+        let base = BaseState {
+            backup_id: BackupId::new(),
+            created_at_utc: Utc::now(),
+            source_id: String::new(),
+            target_id: String::new(),
+            subdir: String::new(),
+            rel_path: String::new(),
+            archive_bytes: 0,
+            entries: vec![IndexEntry {
+                path: "gone/old.txt".to_string(),
+                kind: EntryKind::File,
+                size: 1,
+                mtime_ns: 0,
+                is_in_base: false,
+            }],
+        };
+        super::scan::scan(&job, &[], Some(&base), &AtomicBool::new(false)).unwrap()
+    };
+    assert!(scan_root("/bin").problems.is_empty());
+    assert_eq!(scan_root("").problems.len(), 1, "nothing is left");
+}

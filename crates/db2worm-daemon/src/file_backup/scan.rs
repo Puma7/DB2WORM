@@ -90,6 +90,9 @@ pub(super) fn scan(
         let Some(in_archive) = archive_path(&folder.to_string_lossy()) else {
             continue; // refused by `validate_file_jobs`
         };
+        if is_excluded(&rules, &in_archive) {
+            continue;
+        }
         // The real path, so that a link given as the folder itself works.
         let root = match std::fs::canonicalize(folder) {
             Ok(root) => root,
@@ -108,7 +111,9 @@ pub(super) fn scan(
         }
         let entries_before = result.found.len();
         walk(root, in_archive.clone(), &own, &rules, &mut result, cancel)?;
-        let is_empty = result.found.len() <= entries_before + 1;
+        let is_empty = result.found[entries_before..]
+            .iter()
+            .all(|f| f.entry.path == in_archive);
         let had_files = base.is_some_and(|b| {
             b.entries
                 .iter()
@@ -169,12 +174,12 @@ fn walk(
                     for child in children {
                         let name = archive_name(child.file_name().as_encoded_bytes());
                         let path = if in_archive.is_empty() {
-                            name.clone()
+                            name
                         } else {
                             format!("{in_archive}/{name}")
                         };
                         let child = child.path();
-                        if !own.contains(&child) && !rules.iter().any(|r| r.matches(&name, &path)) {
+                        if !own.contains(&child) && !is_excluded(rules, &path) {
                             open.push((child, path));
                         }
                     }
@@ -241,6 +246,11 @@ impl Rule {
             &fold_case(if self.is_path { path } else { name }),
         )
     }
+}
+
+fn is_excluded(rules: &[Rule], path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    rules.iter().any(|r| r.matches(name, path))
 }
 
 /// Windows ignores upper and lower case in names.
