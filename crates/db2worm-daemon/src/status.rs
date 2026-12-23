@@ -1,6 +1,8 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogBackupRow, CatalogStore, DatabaseSummary, RestoreTestRecord};
@@ -35,6 +37,8 @@ use db2worm_notify::AlertState;
 pub const WATCHER_STATUS_FILENAME: &str = "watcher_status.json";
 /// Hard upper bound on `watcher_status.json` read size to keep daemon status collection O(1) RAM.
 const MAX_WATCHER_STATUS_BYTES: u64 = 512 * 1024;
+/// A report that takes longer to read counts as unreadable.
+const WATCHER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Optional parsed snapshot from `db2worm-watch` (`watcher_status.json`).
 /// Returns `None` whenever no watcher status file exists so standalone daemons stay unaffected.
@@ -73,15 +77,62 @@ pub struct WatcherStatusSnapshot {
 /// or unreadable so the daemon never requires `db2worm-watch` to be installed.
 #[must_use]
 pub fn load_watcher_status_snapshot(cfg: &DaemonConfig) -> Option<WatcherStatusSnapshot> {
-    let path = cfg
-        .watcher_status_path
-        .clone()
-        .unwrap_or_else(|| cfg.data_dir.join(WATCHER_STATUS_FILENAME));
-    let meta = std::fs::metadata(&path).ok()?;
+    match cfg.watcher_status_path.clone() {
+        Some(path) => within(WATCHER_READ_TIMEOUT, path, read_watcher_status),
+        None => read_watcher_status(&cfg.data_dir.join(WATCHER_STATUS_FILENAME)),
+    }
+}
+
+/// Reads that have not come back yet, by file, with their start.
+static PENDING_READS: Mutex<BTreeMap<PathBuf, Instant>> = Mutex::new(BTreeMap::new());
+
+fn pending_reads() -> MutexGuard<'static, BTreeMap<PathBuf, Instant>> {
+    PENDING_READS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `read`, but gives up after `limit`. A file on a dead network drive can block forever, so the
+/// read gets a thread of its own, and no second one starts for the same file until it is back.
+fn within<T: Send + 'static>(
+    limit: Duration,
+    path: PathBuf,
+    read: impl FnOnce(&Path) -> Option<T> + Send + 'static,
+) -> Option<T> {
+    let asked = Instant::now();
+    loop {
+        let mut pending = pending_reads();
+        match pending.get(&path) {
+            None => {
+                pending.insert(path.clone(), asked);
+                break;
+            }
+            Some(started) if started.elapsed() >= limit => return None,
+            Some(_) => {}
+        }
+        drop(pending);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let (done, result) = std::sync::mpsc::channel();
+    let file = path.clone();
+    let reader = std::thread::Builder::new()
+        .name("watcher-report".to_string())
+        .spawn(move || {
+            let value = read(&file);
+            pending_reads().remove(&file);
+            let _ = done.send(value);
+        });
+    if reader.is_err() {
+        pending_reads().remove(&path);
+        return None;
+    }
+    result.recv_timeout(limit).ok().flatten()
+}
+
+fn read_watcher_status(path: &Path) -> Option<WatcherStatusSnapshot> {
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_WATCHER_STATUS_BYTES {
         return None;
     }
-    let raw = std::fs::read_to_string(&path).ok()?;
+    let raw = std::fs::read_to_string(path).ok()?;
     serde_json::from_str::<WatcherStatusSnapshot>(&raw).ok()
 }
 
@@ -1332,6 +1383,34 @@ mod tests {
     use crate::jobs::{BackupJobConfig, RestoreMirrorTaskConfig};
     use crate::secrets::save_admin_token_in_vault;
     use crate::standby::StandbyDbState;
+
+    #[test]
+    fn a_report_on_a_dead_network_drive_holds_nobody_up() {
+        let limit = Duration::from_millis(200);
+        let path = PathBuf::from("/dead-drive/watcher_status.json");
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let hangs = move |_: &Path| {
+            let _ = blocked.recv();
+            Some(1)
+        };
+        assert_eq!(within(limit, path.clone(), hangs), None);
+        // Nobody waits for the same file again, and no second thread gets stuck on it.
+        let asked = Instant::now();
+        assert_eq!(
+            within(limit, path.clone(), |_| -> Option<i32> {
+                panic!("read twice")
+            }),
+            None
+        );
+        assert!(asked.elapsed() < limit);
+        // Another file and the drive after its return are read as usual.
+        assert_eq!(within(limit, PathBuf::from("/fine"), |_| Some(2)), Some(2));
+        release.send(()).unwrap();
+        while pending_reads().contains_key(&path) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(within(limit, path, |_| Some(3)), Some(3));
+    }
 
     #[test]
     fn status_collects_and_renders_en_de_with_catalog_standby_and_bind_guard() {

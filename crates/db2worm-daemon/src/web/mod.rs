@@ -134,6 +134,7 @@ use crate::{CancelJobOutcome, JobCoordinator};
 mod auth;
 mod benchmarks;
 mod dashboard;
+mod fleet;
 mod jobs;
 mod restore;
 mod runs;
@@ -2144,6 +2145,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/restore/tasks/preview",
             post(preview_restore_task_handler),
         )
+        .route("/servers", get(fleet::servers_handler))
         .route("/history", get(history_handler))
         .route("/history/run/{id}", get(runs::run_handler))
         .route("/settings", get(settings_handler))
