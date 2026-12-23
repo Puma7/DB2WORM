@@ -30,7 +30,7 @@ pub const LZLAB_EXPECTED_VERSION: &str = "0.7.2";
 /// Latest reviewed LZLab release version supported by DB2WORM.
 ///
 /// This release also ships inside the DB2WORM packages (`vendor/lzlab`).
-pub const LZLAB_LATEST_REVIEWED_VERSION: &str = "0.9.3";
+pub const LZLAB_LATEST_REVIEWED_VERSION: &str = "0.9.4";
 /// Exit-code schema version for LZLab `0.7.2` (`exit_codes = 1`, codes `0` and `2..=8`).
 pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// Reviewed `(version, cli, exit_codes)` contract allowlist accepted by DB2WORM:
@@ -40,15 +40,17 @@ pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// - `0.7.5`: CLI 3, Exit Schema 2 (`0`, `2..=9`, `hybrid`, `pack_stream`, `max_decode_threads=8`, `tune_resources`)
 /// - `0.9.0`: CLI 4, Exit Schema 2 (`recovery` is a list, `LZLAB02` encryption for jobs with `encrypt = true`)
 /// - `0.9.3`: CLI 4, Exit Schema 2 (`cipher_auto`: takes the faster cipher on this machine)
+/// - `0.9.4`: CLI 4, Exit Schema 2 (new options for BLAKE3 repair data and `pack-delta` stay unused, older programs cannot read their files)
 ///
 /// Unreviewed versions or mismatched `(version, exit_codes)` pairs are rejected fail-closed.
-pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 6] = [
+pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 7] = [
     ("0.7.2", 3, 1),
     ("0.7.3", 3, 2),
     ("0.7.4", 3, 2),
     ("0.7.5", 3, 2),
     ("0.9.0", 4, 2),
     ("0.9.3", 4, 2),
+    ("0.9.4", 4, 2),
 ];
 /// Archive block methods required for LZ4 support in LZLab 0.7+.
 pub const LZLAB_LZ4_REQUIRED_METHODS: [u8; 4] = [0, 6, 7, 8];
@@ -460,7 +462,7 @@ impl LzLabCapabilities {
             });
         if !contract_allowed {
             return Err(LzLabError::ContractMismatch(format!(
-                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — supported: 0.7.2 to 0.7.5 (CLI 3) and 0.9.0, 0.9.3 (CLI 4)",
+                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — supported: 0.7.2 to 0.7.5 (CLI 3) and 0.9.0, 0.9.3, 0.9.4 (CLI 4)",
                 self.version, self.cli, self.exit_codes
             )));
         }

@@ -40,6 +40,10 @@ pub const REFERENCE_ARCHIVES: &[ReferenceArchive] = reference_archives! {
         "compact": false, "plain": false, "hybrid": false, "utf16": false, "lz4": false,
         "encrypted": true, "xchacha20": true,
     }
+    "0.9.4" {
+        "compact": false, "plain": false, "hybrid": false, "utf16": false, "lz4": false,
+        "encrypted": true, "xchacha20": true,
+    }
 };
 
 /// The backup inside every reference archive: table rows, UTF-16 text, noise and almost
