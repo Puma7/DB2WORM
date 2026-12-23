@@ -512,9 +512,9 @@ async fn files_that_change_after_a_step_fail_the_job() {
         (1, "pack-verified", overwrite("lzl"), "changed after"),
         (1, "pack-verified", overwrite("lzr"), "changed after"),
         (1, "pack-verified", longer.clone(), "changed after"),
-        (4, "audit", overwrite("lzl"), "run the backup again"),
+        (4, "audit", overwrite("lzl"), "changed after"),
         (4, "audit", overwrite("lzr"), "changed after"),
-        (4, "audit", longer.clone(), "run the backup again"),
+        (4, "audit", longer.clone(), "changed after"),
         // Between packing and the audit.
         (4, "pack-protected", overwrite("lzl"), "`audit` exited"),
         (4, "pack-protected", overwrite("lzr"), "`audit` exited"),

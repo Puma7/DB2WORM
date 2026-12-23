@@ -12,7 +12,7 @@ use db2worm_core::{
     available_space_bytes, is_valid_lzlab_parity_k, is_valid_sha256_hex, sha256_file,
     sha256_file_until, sha256_file_with_cancel,
 };
-use futures_util::{StreamExt, TryStreamExt};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -1782,7 +1782,11 @@ impl LzLabArchiver {
             }
         };
         let (on_disk, hashed_at) = if side_by_side {
-            tokio::try_join!(hash_pair, reopen)?.0
+            // Both run to their end, because LZLab leaves a temporary file behind if it is killed.
+            let (hashed, reopened) = tokio::join!(hash_pair, reopen);
+            let hashed = hashed?;
+            reopened?;
+            hashed
         } else {
             let hashed = hash_pair.await?;
             reopen.await?;
@@ -1858,8 +1862,7 @@ impl LzLabArchiver {
             usize::from(job.threads)
         };
         futures_util::stream::iter(reopened_ranges(job.source_bytes, &packed.archive_sha256))
-            .map(Ok)
-            .try_for_each_concurrent(at_once, |(offset, length)| async move {
+            .map(|(offset, length)| async move {
                 let part = build_temp_lzlab_path(job.lzl, "part");
                 let result = self
                     .compare_range(
@@ -1876,6 +1879,10 @@ impl LzLabArchiver {
                 remove_file_with_retry(&part).await;
                 result
             })
+            .buffered(at_once)
+            // An error does not stop the other parts, because a killed LZLab leaves a
+            // temporary file behind.
+            .fold(Ok(()), |first, result| async { first.and(result) })
             .await
     }
 
