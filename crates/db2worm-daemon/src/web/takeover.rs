@@ -946,6 +946,8 @@ pub(super) async fn takeover_points_handler(
             )),
         };
     }
+    // Another server may have a database of the same name.
+    let key = |raw: &str| db2worm_core::source_id_key(source.engine, raw);
     let checked: CheckedPoints = state
         .catalog
         .lock()
@@ -955,6 +957,8 @@ pub(super) async fn takeover_points_handler(
         .into_iter()
         .filter(|t| {
             db2worm_core::db_names_match(source.engine, &t.database_name, &source.source_database)
+                && key(t.source_id.as_deref().unwrap_or(&t.database_name))
+                    == key(&source.source_key)
                 // A check that could not run says nothing about the database.
                 && (t.passed || check_found_errors(t))
         })

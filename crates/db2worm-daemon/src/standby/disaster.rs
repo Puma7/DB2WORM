@@ -156,6 +156,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
         target_touched: false,
     }
     };
+    let target_touched = AtomicBool::new(false);
     let fail = |msg: String| -> DisasterRestoreOutcome {
         let dur = started.elapsed().as_secs();
         if let Ok(cat) = catalog.lock() {
@@ -178,7 +179,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
             checkdb_passed: None,
             summary: msg.clone(),
             error: Some(msg),
-            target_touched: progress.is_some_and(|p| p.cancel_handle().protected_phase().is_some()),
+            target_touched: target_touched.load(Ordering::Relaxed),
         }
     };
 
@@ -591,6 +592,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
             ) {
                 return make_cancelled();
             }
+            target_touched.store(true, Ordering::Relaxed);
 
             // Disconnect target sessions ONLY AFTER staging and validation succeed so clients
             // cannot reconnect during a long download/decrypt window.
@@ -794,6 +796,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                     catalog,
                     op_id,
                     source_db,
+                    timeline.source_id.as_deref(),
                     // A log can reach further than the state that was checked.
                     req.stop_at_utc
                         .map_or(plan.covered_until_utc, |t| t.min(plan.covered_until_utc)),
@@ -881,6 +884,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
             ) {
                 return make_cancelled();
             }
+            target_touched.store(true, Ordering::Relaxed);
             match executor
                 .restore_and_verify_postgres(
                     target_db,
@@ -900,6 +904,7 @@ pub async fn execute_one_time_disaster_restore_with_executor_and_lzlab(
                         catalog,
                         op_id,
                         source_db,
+                        timeline.source_id.as_deref(),
                         manifest.created_at_utc,
                         dur,
                         1,

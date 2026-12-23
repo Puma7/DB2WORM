@@ -4005,6 +4005,10 @@ async fn timeline_shows_checked_states_and_plans_any_minute() {
         ] {
             cat.record_restore_test(&test).unwrap();
         }
+        // The same name on another server.
+        let mut elsewhere = record(4, true, "passed");
+        elsewhere.source_id = Some("mssql:other:1433:-:erp".to_string());
+        cat.record_restore_test(&elsewhere).unwrap();
     }
     let ask = |db: &str, stop_at: Option<&str>| {
         let request = reqwest::Client::new()

@@ -8835,6 +8835,16 @@ async fn going_back_takes_over_only_after_a_clean_check() {
     );
 
     *bench.executor.inject_checkdb_corruption.lock().unwrap() = false;
+
+    // The check itself breaks off after the restore: the copy is new, so the old state is void.
+    *bench.executor.inject_checkdb_exec_err.lock().unwrap() = true;
+    let unchecked = bench.go_back_to(Some(8)).await;
+    assert!(!unchecked.passed && unchecked.target_touched);
+    let state = bench.state("erp");
+    assert!(state.takeover_candidate_since_utc.is_some());
+    assert_eq!(state.applied_last_lsn, None);
+    *bench.executor.inject_checkdb_exec_err.lock().unwrap() = false;
+
     let done = bench.go_back_to(Some(5)).await;
     assert!(done.passed, "{:?}", done.error);
     let state = bench.state("erp");
@@ -8945,4 +8955,82 @@ async fn a_waiting_failover_gets_new_logs_but_never_a_rebuild() {
     assert_eq!(bench.state("erp").applied_last_lsn.as_deref(), Some("200"));
     drop(request);
     assert_eq!(bench.sync().await.sync_action, "full_reseed");
+}
+
+#[tokio::test]
+async fn stopping_a_mirror_ends_a_check_and_leaves_the_other_databases_alone() {
+    for (engine, databases) in [
+        (DatabaseEngine::MsSql, ["erp", "shop"]),
+        (DatabaseEngine::PostgreSql, ["erp", "shop"]),
+    ] {
+        let mode = match engine {
+            DatabaseEngine::MsSql => RestoreMirrorMode::NoRecovery,
+            DatabaseEngine::PostgreSql => RestoreMirrorMode::Recovery,
+        };
+        let Some(bench) = StandbyBench::new(engine, "*", mode) else {
+            return;
+        };
+        bench
+            .publish(databases[0], BackupKind::Full, 0, 100, 200)
+            .await;
+        assert_eq!(bench.sync().await.error, None);
+        bench
+            .publish(databases[1], BackupKind::Full, 0, 100, 200)
+            .await;
+
+        *bench.executor.hang_checks.lock().unwrap() = true;
+        let handle = crate::JobCancelHandle::new();
+        let op_id = OperationId::new();
+        let progress = crate::JobCoordinator::new().make_progress_handle(op_id, handle.clone());
+        let data_dir = bench.data_dir();
+        let run = execute_standby_task_with_executor_and_progress(
+            &bench.task,
+            &bench.conn,
+            &bench.backend,
+            Some(&bench.archiver),
+            &bench.catalog,
+            &data_dir,
+            Some(&bench.pw),
+            &bench.executor,
+            true,
+            op_id,
+            Some(&progress),
+        );
+        let stop = async {
+            while handle.protected_phase().is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(handle.try_request_cancel().is_err());
+            handle.request_stop_after_step();
+        };
+        let (run, ()) =
+            tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(run, stop) })
+                .await
+                .expect("the hanging check has to end");
+        assert!(run.cancelled, "{engine:?}");
+        assert_eq!(run.results.len(), 1, "nothing starts after the stop");
+        assert!(!bench.executor.dropped.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn only_real_damage_counts_as_corruption() {
+    let result = |action: &str, summary: Option<&str>, error: Option<&str>| StandbyDbRunResult {
+        source_database: "erp".to_string(),
+        target_database: "erp".to_string(),
+        sync_action: action.to_string(),
+        applied_steps: 0,
+        covered_until_utc: None,
+        checkdb_ran: true,
+        checkdb_passed: Some(false),
+        checkdb_summary: summary.map(str::to_string),
+        error: error.map(str::to_string),
+    };
+    let mssql = format!("{CORRUPTION_FOUND} on 'erp'");
+    let postgres = db2worm_db_postgres::PgError::Corrupted("XX002".to_string()).to_string();
+    assert!(result("up_to_date", Some(&mssql), None).found_corruption());
+    assert!(result("pg_restore", None, Some(&postgres)).found_corruption());
+    assert!(!result("waiting_to_retry", None, Some(&postgres)).found_corruption());
+    assert!(!result("up_to_date", Some("disk full"), Some("disk full")).found_corruption());
 }

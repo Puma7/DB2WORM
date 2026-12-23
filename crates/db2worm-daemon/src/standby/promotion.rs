@@ -101,6 +101,25 @@ pub(crate) async fn unless_failover_waits<T>(
     }
 }
 
+/// Runs a check, but gives up (`None`) as soon as a failover waits or the operator stops the mirror.
+/// A check works on its own copy, so it may be cut off at any time.
+pub(super) async fn unless_check_must_end<T>(
+    data_dir: &Path,
+    progress: Option<&crate::JobProgressHandle>,
+    check: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        done = unless_failover_waits(data_dir, Duration::ZERO, check) => done,
+        () = async {
+            match progress {
+                Some(p) => p.cancel_handle().wait_stop_requested().await,
+                None => std::future::pending().await,
+            }
+        } => None,
+    }
+}
+
 /// Runs `work`, but gives up (`None`) as soon as only failovers of other databases wait.
 pub(super) async fn unless_failover_waits_elsewhere<T>(
     data_dir: &Path,

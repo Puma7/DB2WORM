@@ -538,6 +538,8 @@ pub struct JobCancelHandle {
     notify: Arc<Notify>,
     /// Combined atomic state: bit `0x80` = cancelled, bits `0x0F` = `Option<ProtectedCancelPhase>`.
     state: Arc<AtomicU8>,
+    /// Becomes a cancellation as soon as the protected phase ends.
+    stop_after_step: Arc<AtomicBool>,
 }
 
 impl Default for JobCancelHandle {
@@ -553,6 +555,7 @@ impl JobCancelHandle {
             cancelled: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
             state: Arc::new(AtomicU8::new(0)),
+            stop_after_step: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -586,6 +589,25 @@ impl JobCancelHandle {
                 self.notify.notify_waiters();
                 return Ok(());
             }
+        }
+    }
+
+    /// Cancels as soon as no step is protected any more. Work that may be cut off inside a protected
+    /// phase ends earlier through [`Self::wait_stop_requested`].
+    pub(crate) fn request_stop_after_step(&self) {
+        self.stop_after_step.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+        // The phase may have ended before the flag was set.
+        let _ = self.try_request_cancel();
+    }
+
+    pub(crate) async fn wait_stop_requested(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() || self.stop_after_step.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -634,6 +656,9 @@ impl JobCancelHandle {
                 .compare_exchange(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                if phase.is_none() && self.stop_after_step.load(Ordering::SeqCst) {
+                    let _ = self.try_request_cancel();
+                }
                 return;
             }
         }
@@ -1469,8 +1494,8 @@ impl JobCoordinator {
         outcome
     }
 
-    /// Stops the syncs and checks of one mirror. Returns whether one of them has to finish a step in
-    /// the database first, because cutting it off would leave the mirror unusable.
+    /// Stops the syncs and checks of one mirror. A step that would leave the mirror unusable when cut
+    /// off still ends; nothing follows it. Returns whether there may be such a step.
     pub fn cancel_standby_task_jobs(&self, task_id: &str, catalog: &Mutex<CatalogStore>) -> bool {
         let ids: Vec<String> = self
             .jobs
@@ -1492,8 +1517,18 @@ impl JobCoordinator {
             .collect();
         let mut has_protected_step = false;
         for id in ids {
-            has_protected_step |=
-                self.cancel_job(&id, catalog) == CancelJobOutcome::ProtectedRestoreCommitting;
+            if self.cancel_job(&id, catalog) == CancelJobOutcome::ProtectedRestoreCommitting {
+                has_protected_step = true;
+                let handle = self
+                    .cancel_handles
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(&id)
+                    .cloned();
+                if let Some(handle) = handle {
+                    handle.request_stop_after_step();
+                }
+            }
         }
         has_protected_step
     }

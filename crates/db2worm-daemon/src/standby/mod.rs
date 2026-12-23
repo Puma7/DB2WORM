@@ -252,15 +252,15 @@ pub use self::takeover::{TakeoverRequest, restore_point_and_take_over};
 
 #[cfg(test)]
 use self::disaster::attach_mssql_stopat_clause;
+#[cfg(test)]
+use self::executor::{
+    CORRUPTION_FOUND, begin_mssql_reseed, execute_single_mssql_standby_db,
+    execute_single_postgres_standby_db, resolve_mssql_relocate_dirs, step_recovery_for_mode,
+};
 use self::executor::{
     RESTORED_AND_CHECKED, StandbyProgressScopeGuard, StandbyWorkGuard,
     enter_restore_point_of_no_return, make_transfer_progress_cb, record_standby_restore_test,
     save_standby_state_logged, validate_mssql_disaster_relocated_moves,
-};
-#[cfg(test)]
-use self::executor::{
-    begin_mssql_reseed, execute_single_mssql_standby_db, execute_single_postgres_standby_db,
-    resolve_mssql_relocate_dirs, step_recovery_for_mode,
 };
 use self::planner::{
     ABSENT_TARGET_REASON, MIRROR_AGAIN_HINT, check_mssql_target_volume_space,
@@ -268,5 +268,6 @@ use self::planner::{
     newer_backup_expected_by, opt_eq_ignore_ascii_case, seed_retry_not_before,
 };
 use self::promotion::{
-    drop_interrupted_check, is_waiting_elsewhere, is_waiting_for, unless_failover_waits_elsewhere,
+    drop_interrupted_check, is_waiting_elsewhere, is_waiting_for, unless_check_must_end,
+    unless_failover_waits_elsewhere,
 };
