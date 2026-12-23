@@ -2417,6 +2417,7 @@ pub(super) async fn wizard_apply_hotspare_handler(
         poll_interval_minutes,
         verify_checkdb: true,
         checkdb_hour_utc,
+        pause_on_corruption: false,
     };
     if let Some(slot) = candidate
         .restore_tasks

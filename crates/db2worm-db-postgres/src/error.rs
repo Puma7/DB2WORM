@@ -1,7 +1,13 @@
 use thiserror::Error;
 
+/// Start of the error when `amcheck` ran and found a damaged index or table.
+pub const AMCHECK_CORRUPTION: &str = "PostgreSQL amcheck found corruption";
+
 #[derive(Debug, Error)]
 pub enum PgError {
+    #[error("{AMCHECK_CORRUPTION}: {0}")]
+    Corrupted(String),
+
     #[error("PostgreSQL CLI tool '{0}' not found in configured path or PATH")]
     ToolNotFound(String),
 

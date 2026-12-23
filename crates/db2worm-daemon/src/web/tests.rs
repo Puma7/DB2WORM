@@ -3786,3 +3786,437 @@ async fn history_lists_runs_and_shows_the_steps_of_one() {
     assert!(page.contains("No measurements"));
     handle.abort();
 }
+
+/// Standby server with a mirror of `erp` whose SQL Server does not answer. The storage holds a FULL
+/// and two LOGs, starting at the returned time.
+async fn standby_server() -> (
+    String,
+    Arc<AppState>,
+    tokio::task::JoinHandle<()>,
+    tempfile::TempDir,
+    DateTime<Utc>,
+) {
+    let (base, state, handle, dir) = spawn_test_web(None).await;
+    let worm = dir.path().join("worm");
+    let mut cfg = state.config_snapshot();
+    cfg.network_profile = db2worm_core::NetworkProfile::OfflineLan;
+    cfg.server.role = ServerRole::Hotspare;
+    cfg.server.timezone = "UTC".to_string();
+    cfg.storage.local_path = Some(worm.clone());
+    cfg.connections = vec![
+        toml::from_str(
+            "id = \"sql\"\nname = \"SQL\"\nengine = \"mssql\"\nhost = \"127.0.0.1\"\nport = 1\nusername = \"sa\"",
+        )
+        .unwrap(),
+    ];
+    cfg.restore_tasks = vec![RestoreMirrorTaskConfig {
+        id: "mirror".to_string(),
+        name: "ERP copy".to_string(),
+        enabled: true,
+        source_database: "erp".to_string(),
+        source_worm_subdir: "DB2WORM".to_string(),
+        target_connection_id: "sql".to_string(),
+        restore_mode: RestoreMirrorMode::NoRecovery,
+        ..Default::default()
+    }];
+    state.replace_config(cfg);
+
+    let start: DateTime<Utc> = "2026-12-20T11:00:00Z".parse().unwrap();
+    let backend = db2worm_storage::LocalStorageBackend::new(worm).unwrap();
+    for (kind, name, hours, first, last) in [
+        ("FULL", "erp_full.7z", 0, "100", "200"),
+        ("LOG", "erp_log1.7z", 2, "200", "300"),
+        ("LOG", "erp_log2.7z", 4, "300", "400"),
+    ] {
+        let archive = dir.path().join(name);
+        std::fs::write(&archive, name).unwrap();
+        let at = start + chrono::Duration::hours(hours);
+        let (sha256, size) = db2worm_core::sha256_file(&archive).unwrap();
+        let manifest: db2worm_core::BackupManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": db2worm_core::MANIFEST_SCHEMA_VERSION,
+            "backup_id": db2worm_core::BackupId::new(),
+            "engine": "mssql",
+            "database_name": "erp",
+            "backup_kind": kind,
+            "is_copy_only": false,
+            "created_at_utc": at,
+            "created_at_epoch": at.timestamp(),
+            "archive_file_name": name,
+            "archive_size_bytes": size,
+            "archive_sha256": sha256,
+            "original_file_name": "erp.bak",
+            "original_size_bytes": 1,
+            "encrypted": true,
+            "header_encrypted": true,
+            "compression_level": 5,
+            "server_free_bytes": 1,
+            "worm_level_at_upload": "verified",
+            "mssql_lsn": db2worm_core::MsSqlLsnMetadata {
+                first_lsn: first.to_string(),
+                last_lsn: last.to_string(),
+                checkpoint_lsn: first.to_string(),
+                database_backup_lsn: "100".to_string(),
+                backup_set_guid: name.to_string(),
+                recovery_fork_id: "fork".to_string(),
+                backup_start_utc: Some(at),
+                // Writing a log takes a while. Only its start can be restored for sure.
+                backup_finish_utc: Some(
+                    at + chrono::Duration::minutes(if kind == "LOG" { 5 } else { 0 }),
+                ),
+                ..Default::default()
+            },
+            "tool_version": "1.0.0",
+        }))
+        .unwrap();
+        db2worm_storage::upload_backup_atomic(&backend, "DB2WORM", &archive, &manifest)
+            .await
+            .unwrap();
+    }
+    let mut store = StandbyStateStore::default();
+    store.upsert(crate::standby::StandbyDbState::empty(
+        "mirror",
+        "erp",
+        "erp",
+        "erp",
+        DatabaseEngine::MsSql,
+    ));
+    store.save(&state.config_snapshot().data_dir).unwrap();
+    (base, state, handle, dir, start)
+}
+
+async fn post_form(state: &AppState, url: String, fields: &str) -> String {
+    reqwest::Client::new()
+        .post(url)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(format!("csrf_token={}&{fields}", state.csrf_token))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn emergency_page_stops_and_resumes_a_mirror_and_guides_after_the_takeover() {
+    let (base, state, handle, _dir, _) = standby_server().await;
+    let is_running = || state.config_snapshot().restore_tasks[0].enabled;
+    let get = |path: &str| {
+        let url = format!("{base}{path}");
+        async move { reqwest::get(url).await.unwrap().text().await.unwrap() }
+    };
+    assert!(
+        get("/standby?lang=en")
+            .await
+            .contains("Emergency: stop now")
+    );
+    // Without a mirror id the page shows the first one, an unknown id leads back.
+    assert!(
+        get("/standby/takeover?lang=de")
+            .await
+            .contains("Sofort anhalten")
+    );
+    assert!(
+        get("/standby/takeover?task=nope&lang=en")
+            .await
+            .contains("section-standby")
+    );
+
+    // An online copy cannot take over as it is, but can go back to a point in time.
+    let set_mode = |mode| {
+        let mut cfg = state.config_snapshot();
+        cfg.restore_tasks[0].restore_mode = mode;
+        state.replace_config(cfg);
+    };
+    assert!(
+        get("/standby/takeover?lang=en")
+            .await
+            .contains("takeover-newest")
+    );
+    set_mode(RestoreMirrorMode::Recovery);
+    let online = get("/standby/takeover?lang=en").await;
+    assert!(!online.contains("takeover-newest"));
+    assert!(online.contains("id=\"takeover-form\"") && online.contains("choose \"Newest state\""));
+    assert!(
+        get("/standby?lang=en")
+            .await
+            .contains("Emergency: stop now")
+    );
+    set_mode(RestoreMirrorMode::NoRecovery);
+
+    // A sync that has started or waits for its turn ends, too.
+    let busy = state.coordinator.lanes().exclusive().await;
+    post_form(&state, format!("{base}/restore/tasks/run"), "id=mirror").await;
+    assert_eq!(
+        state.coordinator.list_jobs_snapshot(5).running_count
+            + state.coordinator.list_jobs_snapshot(5).queued_count,
+        1
+    );
+    let stopped = post_form(
+        &state,
+        format!("{base}/standby/takeover/stop?lang=en"),
+        "id=MIRROR",
+    )
+    .await;
+    let job = wait_for_jobs(&state, 1).await.remove(0);
+    assert_eq!(job.state, "cancelled");
+    drop(busy);
+    assert!(stopped.contains("No more backups are applied"));
+    assert!(stopped.contains("Resume the mirror"));
+    assert!(!is_running());
+    assert!(get("/?lang=en").await.contains("The mirror is stopped."));
+    post_form(
+        &state,
+        format!("{base}/standby/takeover/resume?lang=en"),
+        "id=mirror",
+    )
+    .await;
+    assert!(is_running());
+    let gone = post_form(
+        &state,
+        format!("{base}/standby/takeover/stop?lang=en"),
+        "id=nope",
+    )
+    .await;
+    assert!(gone.contains("not found"));
+
+    // Only a mirror with this option stops by itself.
+    let op = OperationId::new();
+    pause_mirror_after_corruption(&state, "mirror", op).await;
+    assert!(is_running());
+    let mut cfg = state.config_snapshot();
+    cfg.restore_tasks[0].pause_on_corruption = true;
+    state.replace_config(cfg);
+    pause_mirror_after_corruption(&state, "mirror", op).await;
+    assert!(!is_running());
+
+    let data_dir = state.config_snapshot().data_dir;
+    let mut store = StandbyStateStore::load(&data_dir);
+    let mut db = store.get("mirror", "erp").unwrap().clone();
+    db.promoted_at_utc = Some(Utc::now());
+    store.upsert(db);
+    store.save(&data_dir).unwrap();
+    let after = get("/standby/takeover?task=mirror&lang=en").await;
+    assert!(after.contains("127.0.0.1,1") && after.contains("USE [erp];"));
+    assert!(after.contains("Allow backups"));
+    assert!(!after.contains("takeover-newest"));
+    let allowed = post_form(
+        &state,
+        format!("{base}/standby/takeover/enable-backups?lang=en"),
+        "id=mirror",
+    )
+    .await;
+    assert!(allowed.contains("Create the backup job next"));
+    assert_eq!(state.config_snapshot().server.role, ServerRole::Combined);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn catching_up_before_a_takeover_can_be_given_up() {
+    let (base, state, handle, _dir, _) = standby_server().await;
+    let promote = |fields: &'static str| {
+        post_form(
+            &state,
+            format!("{base}/restore/tasks/promote?lang=en"),
+            fields,
+        )
+    };
+    let count = |wanted: &str| {
+        let jobs = state.coordinator.list_jobs_snapshot(20).jobs;
+        jobs.iter().filter(|j| j.state == wanted).count()
+    };
+    let with_backups = "id=mirror&confirm_promote=true&catch_up=true";
+
+    // Another job of the mirror takes long.
+    let busy = crate::standby::STANDBY_LOCK.lock().await;
+    let page = promote(with_backups).await;
+    assert!(page.contains("id=\"takeover-cancel\""));
+    assert!(
+        crate::lanes::RETENTION_GATE.try_write().is_err(),
+        "the archives must stay until they are applied"
+    );
+    // Whoever opens the page later sees the job, too.
+    let reopened = reqwest::get(format!("{base}/standby/takeover?task=mirror&lang=en"))
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(reopened.contains("id=\"takeover-cancel\""));
+
+    post_form(
+        &state,
+        format!("{base}/standby/takeover/stop?lang=en"),
+        "id=mirror",
+    )
+    .await;
+    wait_for_jobs(&state, 1).await;
+    assert_eq!(count("cancelled"), 1);
+
+    // Taking over without the newest backups does not wait for the download.
+    promote(with_backups).await;
+    let direct = promote("id=mirror&confirm_promote=true").await;
+    assert!(!direct.contains("id=\"takeover-cancel\""));
+    wait_for_jobs(&state, 2).await;
+    assert_eq!((count("cancelled"), count("running")), (2, 1));
+    drop(busy);
+    wait_for_jobs(&state, 3).await;
+    // There is no SQL Server behind this test.
+    assert_eq!(count("failed"), 1);
+    handle.abort();
+}
+
+#[tokio::test]
+async fn timeline_shows_checked_states_and_plans_any_minute() {
+    let (base, state, handle, _dir, start) = standby_server().await;
+    let record = |hours: i64, passed: bool, summary: &str| db2worm_catalog::RestoreTestRecord {
+        operation_id: OperationId::new(),
+        database_name: "erp".to_string(),
+        tested_at_utc: Utc::now(),
+        target_point_in_time_utc: start + chrono::Duration::hours(hours),
+        duration_secs: 1,
+        files_restored: 1,
+        checkdb_passed: passed,
+        passed,
+        summary: summary.to_string(),
+        source_id: None,
+    };
+    {
+        let cat = state.catalog.lock().unwrap();
+        for test in [
+            record(0, true, "passed"),
+            record(2, false, "DBCC CHECKDB CORRUPTION DETECTED on 'erp'"),
+            record(
+                4,
+                false,
+                "Isolated restore / DBCC CHECKDB failed: disk full",
+            ),
+        ] {
+            cat.record_restore_test(&test).unwrap();
+        }
+        // A check of a time that only a later log reaches says nothing about the start of this log.
+        let mut at_the_end = record(4, true, "passed");
+        at_the_end.target_point_in_time_utc += chrono::Duration::minutes(5);
+        cat.record_restore_test(&at_the_end).unwrap();
+        // The same name on another server.
+        let mut elsewhere = record(4, true, "passed");
+        elsewhere.source_id = Some("mssql:other:1433:-:erp".to_string());
+        cat.record_restore_test(&elsewhere).unwrap();
+    }
+    let ask = |db: &str, stop_at: Option<&str>| {
+        let request = reqwest::Client::new()
+            .post(format!("{base}/api/standby/takeover/points"))
+            .header("accept-language", "en")
+            .json(&serde_json::json!({
+                "csrf_token": state.csrf_token,
+                "task_id": "mirror",
+                "target_database": db,
+                "stop_at": stop_at,
+            }));
+        async move {
+            request
+                .send()
+                .await
+                .unwrap()
+                .json::<serde_json::Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let list = ask("ERP", None).await;
+    assert_eq!(list["ok"], true, "{list}");
+    let day = &list["days"][0];
+    assert_eq!(day["day"], "2026-12-20");
+    assert_eq!(day["log_count"], 2);
+    assert_eq!(
+        (&day["log_from"], &day["log_to"]),
+        (&"13:00".into(), &"15:00".into())
+    );
+    let points: Vec<_> = day["points"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| format!("{} {} {}", p["time"], p["kind"], p["check"]).replace('"', ""))
+        .collect();
+    // The last check could not run, which says nothing about the database.
+    assert_eq!(points, ["11:00 FULL ok", "13:00 LOG failed"]);
+    assert_eq!(list["last_good"], "2026-12-20 11:00:00");
+
+    let noon = ask("erp", Some("2026-12-20 12:00")).await;
+    assert_eq!(noon["plan"]["reaches"], "2026-12-20 12:00:00 UTC");
+    assert_eq!(noon["plan"]["files"], 2);
+    let latest = ask("erp", Some("latest")).await;
+    assert_eq!(latest["plan"]["files"], 3);
+    for (db, stop_at) in [
+        ("erp", Some("2026-12-20 10:00")),
+        ("erp", Some("2026-12-24 10:00")),
+        ("erp", Some("noon")),
+        ("erp", Some(" ")),
+        ("other", None),
+    ] {
+        let refused = ask(db, stop_at).await;
+        assert_eq!(refused["ok"], false, "{db} {stop_at:?}: {refused}");
+        assert!(refused["error"].as_str().unwrap().contains("(op="));
+    }
+    handle.abort();
+}
+
+#[tokio::test]
+async fn going_back_needs_a_time_and_a_confirmation_and_stops_the_mirror_first() {
+    let (base, state, handle, _dir, _) = standby_server().await;
+    let url = format!("{base}/standby/takeover/point?lang=en");
+    for (fields, expected) in [
+        ("id=mirror&target_db=erp&stop_at=latest", "confirmation box"),
+        (
+            "id=mirror&target_db=erp&stop_at=&confirm_takeover=true",
+            "choose a point in time",
+        ),
+        (
+            "id=mirror&target_db=&stop_at=latest&confirm_takeover=true",
+            "no longer exists here",
+        ),
+    ] {
+        let page = post_form(&state, url.clone(), fields).await;
+        assert!(page.contains(expected), "{expected}");
+    }
+    assert!(state.config_snapshot().restore_tasks[0].enabled);
+    assert!(state.coordinator.list_jobs_snapshot(5).jobs.is_empty());
+
+    post_form(
+        &state,
+        url,
+        "id=mirror&target_db=erp&stop_at=2026-12-20+12%3A00&confirm_takeover=true",
+    )
+    .await;
+    assert!(!state.config_snapshot().restore_tasks[0].enabled);
+    let job = wait_for_jobs(&state, 1).await.remove(0);
+    let (db, err) = job.summary.unwrap().failed_dbs.remove(0);
+    assert_eq!(db, "erp");
+    assert!(err.contains("nothing was changed"), "{err}");
+    let page = reqwest::get(format!(
+        "{base}/standby/takeover?task=mirror&op={}&lang=en",
+        job.operation_id
+    ))
+    .await
+    .unwrap()
+    .text()
+    .await
+    .unwrap();
+    assert!(page.contains("Not taken over"));
+
+    // Without the newest backups there is no takeover, unless the operator clears the box.
+    post_form(
+        &state,
+        format!("{base}/restore/tasks/promote?lang=en"),
+        "id=mirror&confirm_promote=true&catch_up=true",
+    )
+    .await;
+    let jobs = wait_for_jobs(&state, 2).await;
+    assert!(
+        jobs.iter()
+            .all(|j| !j.summary.as_ref().unwrap().failed_dbs.is_empty())
+    );
+    let store = StandbyStateStore::load(&state.config_snapshot().data_dir);
+    assert_eq!(store.get("mirror", "erp").unwrap().promoted_at_utc, None);
+    handle.abort();
+}
