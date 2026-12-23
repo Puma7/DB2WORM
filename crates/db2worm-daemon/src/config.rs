@@ -1271,6 +1271,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_stored_sftp_login_belongs_to_one_server() {
+        let secret = || Some(SecretString::new("pass-1"));
+        assert!(SftpLogin::default().is_empty());
+        let password = SftpLogin {
+            password: secret(),
+            private_key: None,
+        };
+        let private_key = SftpLogin {
+            password: None,
+            private_key: secret(),
+        };
+        assert!(!password.is_empty() && !private_key.is_empty());
+
+        let saved = StorageTargetConfig {
+            sftp_host: Some("sftp.example.com".to_string()),
+            sftp_username: Some("backup".to_string()),
+            sftp_host_key: Some(format!("SHA256:{}", "A".repeat(43))),
+            ..Default::default()
+        };
+        let mut same = saved.clone();
+        same.sftp_host = Some(" SFTP.example.com".to_string());
+        same.sftp_port = Some(22);
+        assert!(same.same_sftp_server(&saved));
+        let changes: [fn(&mut StorageTargetConfig); 4] = [
+            |s| s.sftp_host = Some("other.example.com".to_string()),
+            |s| s.sftp_port = Some(2222),
+            |s| s.sftp_username = Some("other".to_string()),
+            |s| s.sftp_host_key = None,
+        ];
+        for change in changes {
+            let mut other = saved.clone();
+            change(&mut other);
+            assert!(!other.same_sftp_server(&saved));
+            // Two targets without a confirmed key are never the same.
+            assert!(other.sftp_host_key.is_some() || !other.same_sftp_server(&other));
+        }
+
+        let locked = WormProtectionLevel::Verified;
+        assert_eq!(
+            saved.shown_worm_level(locked),
+            WormProtectionLevel::Standard
+        );
+        let share = StorageTargetConfig::default();
+        assert_eq!(share.shown_worm_level(locked), locked);
+    }
+
+    #[test]
     fn only_an_unused_server_gets_the_time_zone_of_the_machine() {
         let mut cfg = DaemonConfig::default();
         cfg.server.timezone = "Europe/Berlin".to_string();
