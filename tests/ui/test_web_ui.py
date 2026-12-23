@@ -370,6 +370,35 @@ class StandbyTests(PageChecks, LabTestCase):
         expect(page.locator("#w2_admin_pw")).to_have_value("")
         expect(page.locator("#w2_win_auth")).not_to_be_checked()
 
+    def test_wizard_follows_a_sync_of_several_hours_to_its_end(self):
+        page = self.open("/setup?wizard=hotspare", "de")
+        job = {
+            "action": "restore_test",
+            "state": "running",
+            "phase": "downloading",
+            "current_db": "erp",
+            "started_at_utc": "2026-12-23T08:00:00Z",
+        }
+        page.route(
+            "**/jobs/op1",
+            lambda r: r.fulfill(json=job, headers={"date": "Wed, 23 Dec 2026 10:05:00 GMT"}),
+        )
+        page.clock.install()
+        page.evaluate("void pollBackgroundJob('op1', 'w2-apply-res')")
+        box = page.locator("#w2-apply-res")
+        for _ in range(3):
+            page.clock.fast_forward("30:00")
+            page.wait_for_timeout(50)
+        expect(box).to_contain_text("Download vom WORM-Speicher · DB: erp · läuft seit 2h 5m 0s")
+        expect(box).to_contain_text("Eine neue Datenbank erscheint erst auf dem Datenbankserver")
+        job["phase"] = "restoring_db"
+        page.clock.fast_forward("30:00")
+        expect(box).to_contain_text("Datenbank-Restore läuft")
+        expect(box).not_to_contain_text("Eine neue Datenbank erscheint")
+        job.update(state="completed", summary={"succeeded_dbs": ["erp"]})
+        page.clock.fast_forward("30:00")
+        expect(box).to_contain_text("✓ erp")
+
 
 class SecondServerGuideTests(LabTestCase):
     scenario = "windows-prod-safe-onboarding"

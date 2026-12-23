@@ -2676,11 +2676,10 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
   }
 
   async function pollBackgroundJob(jobId, resId) {
-    const startedAt = Date.now();
-    const maxDurationMs = 20 * 60 * 1000;
     let consecutiveErrors = 0;
     let attempt = 0;
-    while (Date.now() - startedAt < maxDurationMs) {
+    // The first sync of a large database takes hours, so this only ends with the job.
+    while (true) {
       const delayMs = attempt < 40 ? 1500 : 3000;
       await new Promise(function (r) { setTimeout(r, delayMs); });
       attempt += 1;
@@ -2716,10 +2715,13 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           liveParts.push('Staging: ' + fmtBytes(job.staging_bytes_written));
         }
         if (job.active_pid) liveParts.push('PID ' + job.active_pid);
+        const elapsed = window.db2wormFormatJobElapsed(job, resp);
+        if (elapsed) liveParts.push(elapsed);
+        const hint = window.db2wormRestoreWaitHint(job);
         const statusMsg = liveParts.length
           ? ((IS_DE ? 'Läuft im Hintergrund — ' : 'Running in background — ') + liveParts.join(' · '))
           : (IS_DE ? 'Läuft im Hintergrund (op=' + jobId + ')…' : 'Running in background (op=' + jobId + ')…');
-        showBox(resId, null, statusMsg, []);
+        showBox(resId, null, statusMsg, hint ? [hint] : []);
         const boxEl = document.getElementById(resId);
         if (boxEl && job.transfer) {
           const tr = job.transfer;
@@ -2756,7 +2758,6 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
         }
       }
     }
-    showBox(resId, null, (IS_DE ? 'Läuft noch im Hintergrund — Live-Fortschritt & Abbruch unter Backup-Jobs (#live-activity), op=' : 'Still running in background — track live progress & cancel under Backup Jobs (#live-activity), op=') + jobId, []);
   }
 
   async function applyBackupWizard() {

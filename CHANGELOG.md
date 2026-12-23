@@ -7,6 +7,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ### Added
 - **Standby Login Set Up by DB2WORM (`db2worm-daemon`, `db2worm-db-mssql`):** In the standby wizard you sign in once as an administrator of the SQL Server, usually with `sa`. DB2WORM then creates its own login and stores the generated password in the vault. The administrator password is not stored. The connection test names missing rights with the statement that adds them. The SQL script for doing it by hand now works from any database and can run again.
+- **Progress of the First Sync (`db2worm-daemon`):** The setup wizard stopped following a sync after 20 minutes and only showed an operation number. It now shows the current step, the progress and the running time until the sync ends. The wizard and `/standby` also say that a new database appears on the database server only after the backups are downloaded, checked and unpacked.
 - **Relay Warning on the Standby Server (`db2worm-daemon`):** If Tailscale sends the downloads through a slow relay instead of a direct connection, the standby server now sends the same alert as the main server.
 
 ### Fixed
