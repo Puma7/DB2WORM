@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.33] - 2026-12-24
+
 ### Added
 - **Upload and Second Copy in the History (`db2worm-daemon`):** The list of backups has a column for the second copy in a folder. For the upload and for the copy it shows separately how long each took and whether it worked. The page of a run names the amount, the speed or the error, also for an upload or a copy that DB2WORM made up for later. For runs from earlier versions the error is not known, so a failed upload or copy shows only its time.
 - **Last and Next Backup on the Overview (`db2worm-daemon`):** The status at the top names the last backup of any kind, such as a LOG, next to the next one. The list of jobs shows when the next DIFF or LOG runs, not only the next full backup.
