@@ -966,7 +966,17 @@ fn judge_standby(
                 reach = Some(reach.map_or(until, |r| r.min(until)));
             }
             let name = &db.target_database;
-            if db.last_checkdb_passed == Some(false) {
+            if db.check_incomplete() {
+                found.add(
+                    HealthLevel::Problem,
+                    (
+                        format!("Die Integritätsprüfung von „{name}“ auf dem Ersatzserver wurde nicht zu Ende geführt."),
+                        format!("The integrity check of '{name}' on the standby server did not finish."),
+                    ),
+                    SHOW_CAUSE,
+                    "/standby",
+                );
+            } else if db.last_checkdb_passed == Some(false) {
                 found.add(
                     HealthLevel::Problem,
                     (
@@ -2147,7 +2157,10 @@ mod tests {
         fx.alerts.scoped.clear();
         db.last_checkdb_passed = Some(false);
         fx.standby.upsert(db.clone());
-        assert!(fx.judge(&cfg).headline.contains("Integritätsprüfung"));
+        assert!(fx.judge(&cfg).headline.contains("fehlgeschlagen"));
+        db.last_checkdb_summary = Some("connection closed".to_string());
+        fx.standby.upsert(db.clone());
+        assert!(fx.judge(&cfg).headline.contains("nicht zu Ende geführt"));
         cfg.restore_tasks[0].enabled = false;
         assert!(fx.judge(&cfg).headline.contains("angehalten"));
         // After a failover the database is live and no longer mirrored, so it needs backups here.

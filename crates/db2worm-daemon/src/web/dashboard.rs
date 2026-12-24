@@ -359,6 +359,7 @@ pub(super) async fn dashboard_handler(
         |e| fmt_opt_time(&clock, e.last_checkdb_utc),
     );
     let hotspare_checkdb_state = match latest_checkdb_entry.and_then(|e| e.last_checkdb_passed) {
+        Some(false) if latest_checkdb_entry.is_some_and(|e| e.check_incomplete()) => "incomplete",
         Some(true) => "ok",
         Some(false) => "failed",
         None => "unknown",

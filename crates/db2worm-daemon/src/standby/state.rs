@@ -69,6 +69,17 @@ pub struct StandbyDbState {
 }
 
 impl StandbyDbState {
+    /// The last check ended without a result, for example because the connection broke. That says
+    /// nothing about damage in the database.
+    #[must_use]
+    pub fn check_incomplete(&self) -> bool {
+        self.last_checkdb_passed == Some(false)
+            && self
+                .last_checkdb_summary
+                .as_deref()
+                .is_some_and(|text| !super::reports_corruption(text))
+    }
+
     #[must_use]
     pub fn empty(
         task_id: impl Into<String>,
