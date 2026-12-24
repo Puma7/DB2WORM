@@ -2050,8 +2050,11 @@ async fn execute_single_mssql_standby_db_with_progress(
                 cur_state.last_attempted_checkdb_full_guid =
                     Some(full_step.backup_set_guid.clone());
                 cur_state.last_attempted_checkdb_utc = Some(attempted_at);
-                let summary_text = format!(
-                    "Isolated restore / DBCC CHECKDB failed for '{source_db}' in {duration_secs}s: {err}"
+                let summary_text = keep_known_damage(
+                    &cur_state,
+                    format!(
+                        "Isolated restore / DBCC CHECKDB failed for '{source_db}' in {duration_secs}s: {err}"
+                    ),
                 );
                 record_standby_restore_test(
                     catalog,
@@ -2539,7 +2542,8 @@ pub(super) async fn execute_single_postgres_standby_db_with_progress(
                     cur_state.last_attempted_checkdb_utc = Some(attempted_at);
                     cur_state.last_checkdb_utc = Some(attempted_at);
                     cur_state.last_checkdb_passed = Some(false);
-                    cur_state.last_checkdb_summary = Some(err.clone());
+                    cur_state.last_checkdb_summary =
+                        Some(keep_known_damage(&cur_state, err.clone()));
                     record_standby_restore_test(
                         catalog,
                         op_id,
@@ -2672,8 +2676,11 @@ pub(super) async fn execute_single_postgres_standby_db_with_progress(
                 checkdb_summary = Some(text);
             }
             Err(err) => {
-                let text = format!(
-                    "Isolated PostgreSQL restore check failed for '{source_db}' in {duration_secs}s: {err}"
+                let text = keep_known_damage(
+                    &cur_state,
+                    format!(
+                        "Isolated PostgreSQL restore check failed for '{source_db}' in {duration_secs}s: {err}"
+                    ),
                 );
                 record_standby_restore_test(
                     catalog,
@@ -2798,6 +2805,28 @@ pub(crate) fn check_found_errors(test: &RestoreTestRecord) -> bool {
             .any(|start| test.summary.starts_with(start))
 }
 
+/// Whether the result of a check names errors in the database, and not only why it could not finish.
+pub(crate) fn reports_corruption(text: &str) -> bool {
+    text.contains(CORRUPTION_FOUND) || text.contains(db2worm_db_postgres::AMCHECK_CORRUPTION)
+}
+
+/// A check that could not finish does not clear damage that an earlier one found.
+pub(super) fn keep_known_damage(state: &StandbyDbState, text: String) -> String {
+    let known = state
+        .last_checkdb_summary
+        .as_deref()
+        .filter(|_| state.last_checkdb_passed == Some(false) && !reports_corruption(&text));
+    let marker = [CORRUPTION_FOUND, db2worm_db_postgres::AMCHECK_CORRUPTION]
+        .into_iter()
+        .find(|marker| known.is_some_and(|k| k.contains(marker)));
+    match marker {
+        Some(marker) => {
+            format!("{text} An earlier check found damage and none has passed since: {marker}")
+        }
+        None => text,
+    }
+}
+
 impl StandbyDbRunResult {
     /// Whether this run found errors in the database itself. A run that only repeats an earlier
     /// result does not count.
@@ -2807,10 +2836,21 @@ impl StandbyDbRunResult {
             && [&self.checkdb_summary, &self.error]
                 .into_iter()
                 .flatten()
-                .any(|text| {
-                    text.contains(CORRUPTION_FOUND)
-                        || text.contains(db2worm_db_postgres::AMCHECK_CORRUPTION)
-                })
+                .any(|text| reports_corruption(text))
+    }
+
+    /// Alert code of a failed check.
+    #[must_use]
+    pub(crate) fn failed_check_code(&self) -> &'static str {
+        let corrupt = [&self.checkdb_summary, &self.error]
+            .into_iter()
+            .flatten()
+            .any(|text| reports_corruption(text));
+        if corrupt {
+            "E_CHECKDB_CORRUPTION"
+        } else {
+            "E_CHECKDB_INCOMPLETE"
+        }
     }
 }
 

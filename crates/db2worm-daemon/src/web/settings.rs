@@ -4777,6 +4777,16 @@ pub(super) async fn cutover_action_handler(
         };
     }
 
+    if current.server.role == ServerRole::Hotspare {
+        let msg = say!(
+            ui_locale,
+            "Hier gibt es nichts umzuschalten: Dieser Server ist ein Ersatzserver und macht selbst keine Backups. Er spielt die Sicherungen des Hauptservers unabhängig vom Testbetrieb ein. Soll er nach einer Übernahme selbst sichern, erlaube das zuerst unter Ersatzserver > Notfall (op={op_id}).",
+            "Nothing to switch here: this server is a standby server and makes no backups itself. It applies the backups of the main server in test mode too. If it should make backups after a takeover, allow that first under Standby Server > Emergency (op={op_id})."
+        );
+        return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+            .into_response();
+    }
+
     let enabled_dbs: Vec<_> = current.databases.iter().filter(|d| d.enabled).collect();
     let enabled_jobs: Vec<_> = current.jobs.iter().filter(|j| j.enabled).collect();
 

@@ -224,7 +224,7 @@ pub use self::disaster::{
 };
 pub(crate) use self::executor::{
     NEEDS_REBUILD, append_mssql_move_clauses, check_found_errors, discover_added_step_files,
-    validate_mssql_relocated_moves,
+    reports_corruption, validate_mssql_relocated_moves,
 };
 pub use self::executor::{
     StandbyDbRunResult, StandbyPromoteSummary, StandbyTargetExecutor, StandbyTaskRunSummary,

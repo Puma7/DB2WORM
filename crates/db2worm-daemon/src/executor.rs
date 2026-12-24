@@ -3135,7 +3135,7 @@ async fn finalize_standby_alerts(
             vec![ProblemKey::new(
                 &r.target_database,
                 &db_scope,
-                "E_CHECKDB_CORRUPTION",
+                r.failed_check_code(),
             )]
         } else {
             Vec::new()
@@ -3199,11 +3199,7 @@ async fn finalize_standby_alerts(
             AuditEvent::failure(
                 summary.operation_id,
                 "standby.sync.failed",
-                if checkdb_failed_count > 0 {
-                    "E_CHECKDB_CORRUPTION"
-                } else {
-                    "E_STANDBY_SYNC"
-                },
+                failed_check_code(&summary).unwrap_or("E_STANDBY_SYNC"),
                 format!("Task '{}': {detail}", summary.task_name),
             )
         };
@@ -3305,10 +3301,17 @@ async fn finalize_standby_alerts(
                 NotificationMessage {
                     operation_id: summary.operation_id,
                     severity: "CRITICAL".to_string(),
-                    title: format!(
-                        "DB2WORM Standby CHECKDB FAILED: '{}' ({checkdb_failed_count} error(s))",
-                        summary.task_name
-                    ),
+                    title: if failed_check_code(&summary) == Some("E_CHECKDB_INCOMPLETE") {
+                        format!(
+                            "DB2WORM Standby CHECKDB did not finish: '{}' ({checkdb_failed_count} database(s))",
+                            summary.task_name
+                        )
+                    } else {
+                        format!(
+                            "DB2WORM Standby CHECKDB FAILED: '{}' ({checkdb_failed_count} error(s))",
+                            summary.task_name
+                        )
+                    },
                     body: format!(
                         "{}\n{}",
                         checkdb_failed_bodies.join("\n"),
@@ -3392,8 +3395,28 @@ fn skip_promoted_mirrors(summary: &mut StandbyTaskRunSummary, promoted: &[String
     }
 }
 
+/// The most serious code of all failed checks of a run.
+fn failed_check_code(summary: &StandbyTaskRunSummary) -> Option<&'static str> {
+    let mut codes = summary
+        .results
+        .iter()
+        .filter(|r| r.checkdb_ran && r.checkdb_passed == Some(false))
+        .map(StandbyDbRunResult::failed_check_code);
+    let first = codes.next()?;
+    Some(codes.fold(first, |worst, code| {
+        if code == "E_CHECKDB_CORRUPTION" {
+            code
+        } else {
+            worst
+        }
+    }))
+}
+
 /// Tells the operator what the mirror does after a failed check and where to act.
 fn failed_check_next_step(cfg: &DaemonConfig, summary: &StandbyTaskRunSummary) -> &'static str {
+    if failed_check_code(summary) == Some("E_CHECKDB_INCOMPLETE") {
+        return "The check did not run to the end, so it says nothing about damage. The mirror keeps applying new backups. Next step: fix the cause above, then press Verify now under Standby Server. DB2WORM also tries again later.";
+    }
     let pauses = cfg
         .restore_tasks
         .iter()
@@ -5427,6 +5450,49 @@ mod tests {
         assert!(!pinged(ServerRole::Hotspare, None, false).await);
         // It would cover up that this server's own backups are missing.
         assert!(!pinged(ServerRole::Combined, None, true).await);
+    }
+
+    #[test]
+    fn an_unfinished_check_is_not_reported_as_damage() {
+        let result = |text: &str| crate::standby::StandbyDbRunResult {
+            source_database: "erp".to_string(),
+            target_database: "erp".to_string(),
+            sync_action: "up_to_date".to_string(),
+            applied_steps: 0,
+            covered_until_utc: None,
+            checkdb_ran: true,
+            checkdb_passed: Some(false),
+            checkdb_summary: Some(text.to_string()),
+            error: Some(text.to_string()),
+        };
+        let mut summary = super::StandbyTaskRunSummary {
+            operation_id: super::OperationId::new(),
+            task_id: "t".to_string(),
+            task_name: "Nightly".to_string(),
+            results: Vec::new(),
+            succeeded_dbs: Vec::new(),
+            failed_dbs: Vec::new(),
+            alert_decision: String::new(),
+            cancelled: false,
+        };
+        let cfg = super::DaemonConfig::default();
+        assert_eq!(super::failed_check_code(&summary), None);
+        summary.results.push(result("connection closed"));
+        assert_eq!(
+            super::failed_check_code(&summary),
+            Some("E_CHECKDB_INCOMPLETE")
+        );
+        assert!(super::failed_check_next_step(&cfg, &summary).contains("Verify now"));
+        // Damage in one database outweighs an unfinished check of another, in any order.
+        summary
+            .results
+            .push(result("DBCC CHECKDB CORRUPTION DETECTED on 'crm'"));
+        summary.results.push(result("connection closed"));
+        assert_eq!(
+            super::failed_check_code(&summary),
+            Some("E_CHECKDB_CORRUPTION")
+        );
+        assert!(super::failed_check_next_step(&cfg, &summary).contains("on the main server"));
     }
 
     #[tokio::test]

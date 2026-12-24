@@ -1467,7 +1467,9 @@ impl UiChrome {
                 "Einstellungen",
             ),
         };
+        // The mode only controls own backups, and a standby server makes none.
         let mode_label = match cfg.mode {
+            _ if cfg.server.role == ServerRole::Hotspare => "STANDBY",
             OperatingMode::Test => "TEST",
             OperatingMode::Production => "PRODUCTION",
         };

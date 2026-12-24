@@ -9130,4 +9130,40 @@ fn only_real_damage_counts_as_corruption() {
     assert!(result("pg_restore", None, Some(&postgres)).found_corruption());
     assert!(!result("waiting_to_retry", None, Some(&postgres)).found_corruption());
     assert!(!result("up_to_date", Some("disk full"), Some("disk full")).found_corruption());
+
+    let code = |text: &str| result("up_to_date", Some(text), Some(text)).failed_check_code();
+    assert_eq!(code(&mssql), "E_CHECKDB_CORRUPTION");
+    assert_eq!(code(&postgres), "E_CHECKDB_CORRUPTION");
+    assert_eq!(code("connection closed"), "E_CHECKDB_INCOMPLETE");
+}
+
+#[test]
+fn a_check_that_could_not_finish_says_nothing_about_damage() {
+    let mut state = StandbyDbState::empty("t", "erp", "erp", "erp", DatabaseEngine::MsSql);
+    assert!(!state.check_incomplete());
+    state.last_checkdb_passed = Some(false);
+    assert!(
+        !state.check_incomplete(),
+        "without a reason it stays failed"
+    );
+    let lost = super::executor::keep_known_damage(&state, "connection closed".to_string());
+    assert_eq!(lost, "connection closed");
+    state.last_checkdb_summary = Some(lost);
+    assert!(state.check_incomplete());
+
+    // Damage stays known until a check passes, however often one breaks off in between.
+    for damage in [CORRUPTION_FOUND, db2worm_db_postgres::AMCHECK_CORRUPTION] {
+        state.last_checkdb_summary = Some(format!("{damage} on 'erp'"));
+        for _ in 0..2 {
+            let text = super::executor::keep_known_damage(&state, "connection closed".to_string());
+            assert_eq!(text.matches(damage).count(), 1);
+            state.last_checkdb_summary = Some(text);
+            assert!(!state.check_incomplete());
+        }
+    }
+    state.last_checkdb_passed = Some(true);
+    assert_eq!(
+        super::executor::keep_known_damage(&state, "x".to_string()),
+        "x"
+    );
 }

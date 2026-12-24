@@ -1695,8 +1695,17 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
 <div class="card" id="section-cutover" data-area="databases">
   <div class="card-header">
     <h2>{{ heading_cutover }}</h2>
-    <span class="badge {% if cfg_mode == "production" %}badge-ok{% else %}badge-warn{% endif %}">{{ mode_label }}</span>
+    <span class="badge {% if cfg_server_role == "hotspare" %}badge-info{% else if cfg_mode == "production" %}badge-ok{% else %}badge-warn{% endif %}">{{ mode_label }}</span>
   </div>
+  {% if cfg_server_role == "hotspare" %}
+  <div class="alert alert-ok" id="cutover-not-needed" style="display:block;">
+    <strong>{% if is_de %}Hier musst du nichts umschalten.{% else %}Nothing to switch here.{% endif %}</strong>
+    <div class="small" style="margin-top:4px;">{% if is_de %}Dieser Server ist ein Ersatzserver. Er spielt die Sicherungen des Hauptservers ein und macht selbst keine. Test- und Produktivbetrieb betreffen nur Server, die selbst sichern.{% else %}This server is a standby server. It applies the backups of the main server and makes none itself. Test and production mode only matter on servers that make backups.{% endif %}</div>
+  </div>
+  <div class="btn-row">
+    <a class="btn btn-secondary" href="/standby?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Zum Ersatzserver{% else %}Open Standby Server{% endif %}</a>
+  </div>
+  {% else %}
   <p class="small muted" style="margin-bottom:8px;">
     {% if is_de %}
       Im <strong>TEST</strong>-Modus erstellt DB2WORM ausschließlich <code>COPY_ONLY FULL</code>-Sicherungen (keine LOG-Ketten-Konflikte mit vorhandenen Tools). Im <strong>PRODUCTION</strong>-Modus laufen vollständige <code>FULL + DIFF + LOG</code>-Ketten sowie automatische Wiederherstellungstests.
@@ -1809,6 +1818,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       </form>
     </div>
   </div>
+  {% endif %}
   {% endif %}
 </div>
 
