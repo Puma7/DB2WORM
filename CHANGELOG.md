@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.32] - 2026-12-24
+
 ### Added
 - **More Rules for the Extra Copy in a Folder (`db2worm-daemon`):** The job form has new settings for the copy folder. DIFF and LOG copies can be removed earlier than full copies (`local_copy_diff_log_retention_days`). A size limit removes the oldest copies first, even before their days are over (`local_copy_max_gb`). `local_copy_content` selects which backups are copied; full backups always are. An emergency folder is only used when the upload fails (`local_copy_only_on_failure`); its copies go after their days once a newer full backup is in the storage. `local_copy_verify` reads every copy again after writing it, which the form suggests for a new folder. No rule removes a copy that a kept DIFF or LOG backup still needs, or anything from a database without a full copy of the last two days. Existing jobs behave as before.
 - **Test for the Copy Folder (`db2worm-daemon`):** A button in the job form checks whether the service can write into the folder. It shows how many copies it holds and what the next cleanup would delete with the settings in the form. Nothing is deleted by the test.
