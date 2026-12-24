@@ -2805,9 +2805,12 @@ pub(crate) fn check_found_errors(test: &RestoreTestRecord) -> bool {
             .any(|start| test.summary.starts_with(start))
 }
 
-/// Whether the result of a check names errors in the database, and not only why it could not finish.
+/// Whether the result of a failed check names errors in the database, and not only why it could not
+/// finish.
 pub(crate) fn reports_corruption(text: &str) -> bool {
-    text.contains(CORRUPTION_FOUND) || text.contains(db2worm_db_postgres::AMCHECK_CORRUPTION)
+    text.contains(CORRUPTION_FOUND)
+        || text.contains(db2worm_db_postgres::AMCHECK_CORRUPTION)
+        || text.starts_with(RESTORED_AND_CHECKED)
 }
 
 /// A check that could not finish does not clear damage that an earlier one found.
@@ -2815,16 +2818,16 @@ pub(super) fn keep_known_damage(state: &StandbyDbState, text: String) -> String 
     let known = state
         .last_checkdb_summary
         .as_deref()
-        .filter(|_| state.last_checkdb_passed == Some(false) && !reports_corruption(&text));
-    let marker = [CORRUPTION_FOUND, db2worm_db_postgres::AMCHECK_CORRUPTION]
-        .into_iter()
-        .find(|marker| known.is_some_and(|k| k.contains(marker)));
-    match marker {
-        Some(marker) => {
-            format!("{text} An earlier check found damage and none has passed since: {marker}")
-        }
-        None => text,
-    }
+        .filter(|k| state.last_checkdb_passed == Some(false) && reports_corruption(k));
+    let Some(known) = known.filter(|_| !reports_corruption(&text)) else {
+        return text;
+    };
+    let marker = if known.contains(db2worm_db_postgres::AMCHECK_CORRUPTION) {
+        db2worm_db_postgres::AMCHECK_CORRUPTION
+    } else {
+        CORRUPTION_FOUND
+    };
+    format!("{text} An earlier check found damage and none has passed since: {marker}")
 }
 
 impl StandbyDbRunResult {

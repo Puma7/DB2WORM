@@ -9161,6 +9161,12 @@ fn a_check_that_could_not_finish_says_nothing_about_damage() {
             assert!(!state.check_incomplete());
         }
     }
+    // A restore to an earlier point words its finished check differently.
+    state.last_checkdb_summary = Some(format!("{RESTORED_AND_CHECKED} 'erp' -> 'erp': 2 errors"));
+    assert!(!state.check_incomplete());
+    let text = super::executor::keep_known_damage(&state, "connection closed".to_string());
+    assert!(text.contains(CORRUPTION_FOUND));
+
     state.last_checkdb_passed = Some(true);
     assert_eq!(
         super::executor::keep_known_damage(&state, "x".to_string()),
