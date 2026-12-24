@@ -2477,6 +2477,7 @@ pub(super) async fn execute_single_postgres_standby_db_with_progress(
         Err(err) => {
             let mut msg = format!("Failed staging PostgreSQL dump for '{source_db}': {err}");
             if up_to_date {
+                msg = keep_known_damage(&cur_state, msg);
                 // Without a recorded attempt every poll would download the dump again.
                 let attempted_at = Utc::now();
                 cur_state.last_attempted_checkdb_full_guid = Some(latest_id);
@@ -2533,7 +2534,10 @@ pub(super) async fn execute_single_postgres_standby_db_with_progress(
         {
             Err(err) => {
                 let duration_secs = sync_started.elapsed().as_secs();
-                let err = record_seed_failure(&mut cur_state, &latest_id, &err);
+                let mut err = record_seed_failure(&mut cur_state, &latest_id, &err);
+                if need_verify {
+                    err = keep_known_damage(&cur_state, err);
+                }
                 cur_state.last_sync_utc = Some(now_utc);
                 cur_state.last_error = Some(err.clone());
                 if need_verify {
@@ -2542,8 +2546,7 @@ pub(super) async fn execute_single_postgres_standby_db_with_progress(
                     cur_state.last_attempted_checkdb_utc = Some(attempted_at);
                     cur_state.last_checkdb_utc = Some(attempted_at);
                     cur_state.last_checkdb_passed = Some(false);
-                    cur_state.last_checkdb_summary =
-                        Some(keep_known_damage(&cur_state, err.clone()));
+                    cur_state.last_checkdb_summary = Some(err.clone());
                     record_standby_restore_test(
                         catalog,
                         op_id,
@@ -2805,29 +2808,31 @@ pub(crate) fn check_found_errors(test: &RestoreTestRecord) -> bool {
             .any(|start| test.summary.starts_with(start))
 }
 
-/// Whether the result of a failed check names errors in the database, and not only why it could not
-/// finish.
+/// Added to the result of a check that could not finish while damage from an earlier one is open.
+pub(super) const DAMAGE_STILL_OPEN: &str =
+    "An earlier check found damage, and no check has passed since.";
+
+/// Whether the result of a failed check names errors in the database, found now or by an earlier
+/// check, and not only why it could not finish.
 pub(crate) fn reports_corruption(text: &str) -> bool {
     text.contains(CORRUPTION_FOUND)
         || text.contains(db2worm_db_postgres::AMCHECK_CORRUPTION)
+        || text.contains(DAMAGE_STILL_OPEN)
         || text.starts_with(RESTORED_AND_CHECKED)
 }
 
 /// A check that could not finish does not clear damage that an earlier one found.
 pub(super) fn keep_known_damage(state: &StandbyDbState, text: String) -> String {
-    let known = state
-        .last_checkdb_summary
-        .as_deref()
-        .filter(|k| state.last_checkdb_passed == Some(false) && reports_corruption(k));
-    let Some(known) = known.filter(|_| !reports_corruption(&text)) else {
-        return text;
-    };
-    let marker = if known.contains(db2worm_db_postgres::AMCHECK_CORRUPTION) {
-        db2worm_db_postgres::AMCHECK_CORRUPTION
+    let open = state.last_checkdb_passed == Some(false)
+        && state
+            .last_checkdb_summary
+            .as_deref()
+            .is_some_and(reports_corruption);
+    if open && !reports_corruption(&text) {
+        format!("{text} {DAMAGE_STILL_OPEN}")
     } else {
-        CORRUPTION_FOUND
-    };
-    format!("{text} An earlier check found damage and none has passed since: {marker}")
+        text
+    }
 }
 
 impl StandbyDbRunResult {
@@ -2839,7 +2844,10 @@ impl StandbyDbRunResult {
             && [&self.checkdb_summary, &self.error]
                 .into_iter()
                 .flatten()
-                .any(|text| reports_corruption(text))
+                .any(|text| {
+                    text.contains(CORRUPTION_FOUND)
+                        || text.contains(db2worm_db_postgres::AMCHECK_CORRUPTION)
+                })
     }
 
     /// Alert code of a failed check.

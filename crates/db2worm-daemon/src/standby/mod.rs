@@ -255,7 +255,7 @@ pub use self::takeover::{TakeoverRequest, restore_point_and_take_over};
 use self::disaster::attach_mssql_stopat_clause;
 #[cfg(test)]
 use self::executor::{
-    CORRUPTION_FOUND, begin_mssql_reseed, execute_single_mssql_standby_db,
+    CORRUPTION_FOUND, DAMAGE_STILL_OPEN, begin_mssql_reseed, execute_single_mssql_standby_db,
     execute_single_postgres_standby_db, execute_single_postgres_standby_db_with_progress,
     resolve_mssql_relocate_dirs, step_recovery_for_mode,
 };
