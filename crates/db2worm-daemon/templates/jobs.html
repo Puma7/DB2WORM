@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "time_cell.html" as cells %}
 {% block content %}
 {% if !status_message.is_empty() && !show_editor %}
 <div class="alert {% if status_is_error %}alert-err{% else %}alert-ok{% endif %}">
@@ -77,6 +78,7 @@
         <tr>
           <th>Job &amp; DBMS</th>
           <th>{% if is_de %}Datenbanken &amp; Ziele{% else %}Databases &amp; Destinations{% endif %}</th>
+          <th>{% if is_de %}Letzter Lauf{% else %}Last Run{% endif %}</th>
           <th>{% if is_de %}Zeitplan &amp; Nächster Lauf{% else %}Schedule &amp; Next Run{% endif %}</th>
           <th>{% if is_de %}Kompression &amp; Optionen{% else %}Compression &amp; Options{% endif %}</th>
           <th>{% if is_de %}Aktionen{% else %}Actions{% endif %}</th>
@@ -94,6 +96,7 @@
             <div>{{ j.databases_label }}</div>
             <div class="small muted">→ {{ j.destination_label }}</div>
           </td>
+          <td>{% call cells::last_run_cell(j.last_run, is_de) %}</td>
           <td class="cell-wrap">
             <div class="small">{{ j.schedule_label }}</div>
             <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
@@ -2191,8 +2194,8 @@
     const thead = document.createElement('thead');
     const hr = document.createElement('tr');
     (JOB_IS_DE
-      ? ['Job & Vorgang', 'Status & Phase', 'Laufzeit & Fortschritt / Staging', 'Aktionen']
-      : ['Job & Operation', 'Status & Phase', 'Duration & Progress / Staging', 'Actions']
+      ? ['Job & Vorgang', 'Start & Ende', 'Status & Phase', 'Laufzeit & Fortschritt / Staging', 'Aktionen']
+      : ['Job & Operation', 'Start & End', 'Status & Phase', 'Duration & Progress / Staging', 'Actions']
     ).forEach(function (label) {
       const th = document.createElement('th');
       th.scope = 'col';
@@ -2226,7 +2229,21 @@
       }
       tr.appendChild(tdJob);
 
-      // Col 2: Status & Phase
+      // Col 2: Start & End
+      const tdTime = document.createElement('td');
+      tdTime.className = 'cell-nowrap small';
+      const isWaiting = j.state === 'queued';
+      [
+        [isWaiting ? (JOB_IS_DE ? 'Wartet seit: ' : 'Waiting since: ') : 'Start: ', j.started_at_utc],
+        [JOB_IS_DE ? 'Ende: ' : 'End: ', j.finished_at_utc]
+      ].forEach(function (time) {
+        const line = document.createElement('div');
+        line.textContent = time[0] + window.db2wormFormatTime(time[1]);
+        tdTime.appendChild(line);
+      });
+      tr.appendChild(tdTime);
+
+      // Col 3: Status & Phase
       const tdPhase = document.createElement('td');
       tdPhase.className = 'cell-wrap';
       const stBadge = document.createElement('span');
@@ -2264,7 +2281,7 @@
       }
       tr.appendChild(tdPhase);
 
-      // Col 3: Duration & Staging / Outcome
+      // Col 4: Duration & Staging / Outcome
       const tdProg = document.createElement('td');
       tdProg.className = 'cell-wrap small';
       const startMs = Date.parse(j.started_at_utc || '');
@@ -2396,7 +2413,7 @@
       }
       tr.appendChild(tdProg);
 
-      // Col 4: Actions
+      // Col 5: Actions
       const tdAct = document.createElement('td');
       tdAct.className = 'cell-nowrap';
       const btnGroup = document.createElement('div');

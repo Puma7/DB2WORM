@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "time_cell.html" as cells %}
 {% block content %}
 <div class="card" id="section-files" data-running="{{ running_op }}">
   <div class="card-header">
@@ -26,6 +27,7 @@
         <th>{% if is_de %}Job{% else %}Job{% endif %}</th>
         <th>{% if is_de %}Zustand{% else %}State{% endif %}</th>
         <th>{% if is_de %}Letzte Sicherung{% else %}Last backup{% endif %}</th>
+        <th>{% if is_de %}Letzter Lauf{% else %}Last run{% endif %}</th>
         <th>{% if is_de %}Nächste{% else %}Next{% endif %}</th>
         <th>{% if is_de %}Im Speicher{% else %}On the storage{% endif %}</th>
         <th></th>
@@ -35,11 +37,12 @@
         <tr>
           <td class="cell-wrap"><strong>{{ j.name }}</strong><div class="small muted">{% for f in j.folders %}<div>{{ f }}</div>{% endfor %}</div></td>
           <td><span class="badge {{ j.state_class }}">{{ j.state_label }}</span>{% if j.has_failed %}<div class="small"><a href="/history?outcome=failure&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Ursache ansehen{% else %}Show the cause{% endif %}</a></div>{% endif %}</td>
-          <td class="cell-nowrap">{{ j.last_backup }}</td>
+          <td class="cell-time">{% call cells::time_cell(j.last_backup) %}</td>
+          <td>{% call cells::last_run_cell(j.last_run, is_de) %}</td>
           <td class="cell-nowrap">{{ j.next_run }}<div class="small muted">{{ j.schedule }}</div></td>
           <td class="cell-nowrap">{{ j.stored }}</td>
           <td>
-            <div class="btn-row" style="margin:0; flex-wrap:nowrap;">
+            <div class="btn-row" style="margin:0;">
               {% if !is_hotspare %}
               <form method="post" action="/files/run" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />

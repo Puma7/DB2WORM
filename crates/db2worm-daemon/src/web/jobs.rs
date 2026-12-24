@@ -748,7 +748,9 @@ pub(super) fn describe_job_schedule(
 }
 
 pub(super) fn build_job_summary_views(
+    state: &AppState,
     cfg: &DaemonConfig,
+    chrome: &UiChrome,
     locale: Locale,
 ) -> Vec<BackupJobSummaryView> {
     let now = Utc::now();
@@ -858,6 +860,8 @@ pub(super) fn build_job_summary_views(
             if j.options.pg_backup_mode == crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal {
                 flags.push("PG PITR (Base+WAL)");
             }
+            let last_run =
+                runs::last_run_of_job(state, &j.id, Some(&j.name), chrome, &clock, locale);
             BackupJobSummaryView {
                 id_url: percent_encode_query_value(&j.id),
                 id: j.id.clone(),
@@ -868,6 +872,7 @@ pub(super) fn build_job_summary_views(
                 destination_label: dest,
                 schedule_label,
                 next_run_label,
+                last_run,
                 compression_label,
                 options_label: flags.join(" · "),
             }
@@ -1163,6 +1168,8 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
     let worm_lock_warn = worm_proj.estimate.exceeds_warn_threshold;
     let worm_lock_over_quota = worm_proj.estimate.exceeds_free_quota;
 
+    let jobs = build_job_summary_views(state, cfg, &chrome, locale);
+
     render_template(BackupJobsTemplate {
         is_de: locale == Locale::De,
         lang: chrome.lang,
@@ -1190,7 +1197,7 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         auth_active: state.admin_token.is_some(),
         status_message,
         status_is_error,
-        jobs: build_job_summary_views(cfg, locale),
+        jobs,
         connections: build_connection_views_with_vault(cfg, &vault_snap),
         editing: build_job_editor_view(&editing_job, &clock),
         show_editor,

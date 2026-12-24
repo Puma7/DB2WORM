@@ -1280,6 +1280,7 @@ struct BackupJobSummaryView {
     destination_label: String,
     schedule_label: String,
     next_run_label: String,
+    last_run: Option<runs::LastRunView>,
     compression_label: String,
     options_label: String,
 }
@@ -1493,10 +1494,10 @@ struct DbRowView {
     name: String,
     name_url: String,
     engine_url: String,
-    latest_full: String,
-    latest_diff: String,
-    latest_log: String,
-    recoverable_until: String,
+    latest_full: TimeCell,
+    latest_diff: TimeCell,
+    latest_log: TimeCell,
+    recoverable_until: TimeCell,
     worm_label: String,
     worm_detail: String,
     worm_badge_class: String,
@@ -1732,7 +1733,9 @@ struct BackupJobsTemplate {
 
 struct PlanStepView {
     kind: String,
-    finished_utc: String,
+    /// `—` when the database server did not report it.
+    started: String,
+    finished: TimeCell,
     archive: String,
     codec_badge: String,
 }
@@ -1762,12 +1765,13 @@ struct JobOptionView {
 }
 
 struct ChainGenerationView {
-    full_created_utc: String,
+    full_started: String,
+    full_finished: TimeCell,
     source_id: String,
     is_copy_only: bool,
     diff_count: usize,
     log_count: usize,
-    covered_until_utc: String,
+    covered_until: TimeCell,
     size_label: String,
     storage_share_pct: u8,
     worm_lock_expires_utc: String,
@@ -2560,6 +2564,50 @@ fn apply_time_zone(cfg: &mut DaemonConfig, raw: &str, locale: Locale) -> Result<
 
 fn fmt_opt_time(clock: &DisplayClock, t: Option<DateTime<Utc>>) -> String {
     t.map_or_else(|| "—".to_string(), |dt| clock.format(dt, "%Y-%m-%d %H:%M"))
+}
+
+/// How long ago something happened, rounded down: `3 h ago`.
+fn age_label(at: DateTime<Utc>, now: DateTime<Utc>, locale: Locale) -> String {
+    let minutes = (now - at).num_minutes();
+    let (hours, days) = (minutes / 60, minutes / (60 * 24));
+    match minutes {
+        ..1 => say!(locale, "gerade eben", "just now"),
+        1..60 => say!(locale, "vor {minutes} Min.", "{minutes} min ago"),
+        60..2880 => say!(locale, "vor {hours} Std.", "{hours} h ago"),
+        _ => say!(locale, "vor {days} Tagen", "{days} days ago"),
+    }
+}
+
+/// A time in a table with its age below it.
+struct TimeCell {
+    at: String,
+    /// Empty when the time is not known.
+    age: String,
+}
+
+impl TimeCell {
+    fn new(
+        clock: &DisplayClock,
+        at: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+        locale: Locale,
+    ) -> Self {
+        Self {
+            at: fmt_opt_time(clock, at),
+            age: at.map_or_else(String::new, |at| age_label(at, now, locale)),
+        }
+    }
+}
+
+/// When the database server started and finished writing a backup. Only SQL Server reports the
+/// start. Without its report the end is when DB2WORM took over the finished file.
+fn backup_times(m: &db2worm_core::BackupManifest) -> (Option<DateTime<Utc>>, DateTime<Utc>) {
+    let lsn = m.mssql_lsn.as_ref();
+    (
+        lsn.and_then(|l| l.backup_start_utc),
+        lsn.and_then(|l| l.backup_finish_utc)
+            .unwrap_or(m.created_at_utc),
+    )
 }
 
 fn vendor_profile_slug(profile: NasVendorProfile) -> &'static str {

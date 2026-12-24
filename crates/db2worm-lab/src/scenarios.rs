@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use axum::Router;
 use chrono::{DateTime, Duration, Timelike, Utc};
-use db2worm_catalog::{CatalogStore, RestoreTestRecord};
+use db2worm_catalog::{CatalogStore, RestoreTestRecord, RunProfileRow};
 use db2worm_core::{
     AuditEvent, BackupId, BackupKind, BackupManifest, DatabaseEngine, GIB, Locale,
     MANIFEST_FILE_SUFFIX, MANIFEST_SCHEMA_VERSION, MsSqlLogicalFile, MsSqlLsnMetadata,
@@ -346,6 +346,7 @@ impl LabSandbox {
                     PgGlobalsStatus::Included,
                 )?;
                 seed_restore_test(&catalog, "eazybusiness", now - Duration::hours(2), true, 14)?;
+                seed_runs(&catalog, &cfg.jobs[0], now)?;
                 seed_restore_test(&catalog, "shop_pg", now - Duration::hours(5), true, 9)?;
                 seed_sample_upload_benchmark(&data_dir, now - Duration::hours(1))?;
                 seed_lab_config_history(&data_dir, &cfg_path, &cfg)?;
@@ -2979,6 +2980,76 @@ fn write_pending_upload_stub(data_dir: &Path, db_name: &str) -> Result<(), Strin
         serde_json::to_string_pretty(&rec).map_err(|e| format!("serialize pending record: {e}"))?;
     let file = dir.join(format!("{id}.json"));
     fs::write(&file, payload).map_err(|e| format!("write pending stub: {e}"))?;
+    Ok(())
+}
+
+/// One finished full backup of a job and one restore, with their steps.
+fn seed_runs(
+    catalog: &CatalogStore,
+    job: &BackupJobConfig,
+    now: DateTime<Utc>,
+) -> Result<(), String> {
+    let backup = [
+        ("sql_backup", 0, 1_500_000),
+        ("compressing", 1_500_000, 2_400_000),
+        ("uploading", 2_400_000, 2_820_000),
+    ];
+    let restore = [
+        ("downloading", 0, 420_000),
+        ("restore_full", 420_000, 900_000),
+    ];
+    for (action, kind, name, started, steps) in [
+        (
+            "full_regular",
+            "backup",
+            job.name.as_str(),
+            now - SEEDED_FULL_AGE,
+            &backup[..],
+        ),
+        (
+            "restore_test",
+            "restore",
+            "Disaster Restore (eazybusiness)",
+            now - Duration::hours(30),
+            &restore[..],
+        ),
+    ] {
+        let load = serde_json::json!({
+            "measured_ms": 0, "cpu_ms": 0.0, "cpu_max": 0.0, "mem_max": 0,
+            "disk_read_bytes": 0, "disk_write_bytes": 0, "net_in_bytes": 0, "net_out_bytes": 0
+        });
+        let steps: Vec<_> = steps
+            .iter()
+            .map(|(phase, start, end)| {
+                serde_json::json!({
+                    "phase": phase, "database": "eazybusiness", "start_ms": start, "end_ms": end
+                })
+            })
+            .collect();
+        let summary = serde_json::json!({
+            "action": action,
+            "kind": kind,
+            "job_id": (kind == "backup").then_some(&job.id),
+            "job_name": name,
+            "started_at_utc": started,
+            "duration_ms": steps[steps.len() - 1]["end_ms"],
+            "state": "completed",
+            "encrypted": true,
+            "memory_total": 64 * GIB,
+            "load": load,
+            "steps": steps,
+        });
+        catalog
+            .record_run_profile(&RunProfileRow {
+                operation_id: OperationId::new().to_string(),
+                started_at_utc: started,
+                is_log: false,
+                is_backup: kind == "backup",
+                summary_json: summary.to_string(),
+                samples_json: "[]".to_string(),
+            })
+            .map_err(|e| format!("record run: {e}"))?;
+    }
     Ok(())
 }
 

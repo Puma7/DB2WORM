@@ -1686,7 +1686,8 @@ html[data-theme="dark"] .run-chart {
 .run-tip-row { display: flex; justify-content: space-between; gap: 16px; }
 .run-back { margin: 0 0 14px; }
 .card-subtitle + .run-table { margin-top: 12px; }
-.run-table th, .run-table td { padding-left: 9px; padding-right: 9px; }
+.run-table th, .run-table td { padding-left: 7px; padding-right: 7px; }
+.run-table .cell-time { min-width: 98px; }
 .run-table th { letter-spacing: 0; text-transform: none; font-size: 0.8rem; }
 
 /* Full compression benchmark */

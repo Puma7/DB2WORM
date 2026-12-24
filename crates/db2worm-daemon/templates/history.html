@@ -5,7 +5,7 @@
     <div>
       <h2>{% if is_de %}Letzte Backups{% else %}Latest backups{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Wie lange jeder Schritt gedauert hat und wie stark der Server dabei ausgelastet war. Ein Klick auf den Zeitpunkt zeigt den Ablauf als Grafik.{% else %}How long each step took and how busy the server was. Click the time to see the run as a chart.{% endif %}
+        {% if is_de %}Wie lange jeder Schritt gedauert hat und wie stark der Server dabei ausgelastet war. Ein Klick auf den Start zeigt den Ablauf als Grafik.{% else %}How long each step took and how busy the server was. Click the start to see the run as a chart.{% endif %}
       </div>
     </div>
     <div class="toolbar-right">
@@ -23,7 +23,8 @@
     <table>
       <thead>
         <tr>
-          <th>{% if is_de %}Zeitpunkt{% else %}Time{% endif %}</th>
+          <th>Start</th>
+          <th>{% if is_de %}Ende{% else %}End{% endif %}</th>
           <th>Job</th>
           <th>Status</th>
           <th>{% if is_de %}Gesamt{% else %}Total{% endif %}</th>
@@ -37,7 +38,8 @@
       <tbody>
         {% for run in runs %}
         <tr>
-          <td class="cell-nowrap"><a href="{{ run.url }}">{{ run.time }}</a></td>
+          <td class="cell-time"><a href="{{ run.url }}">{{ run.started }}</a></td>
+          <td class="cell-time">{{ run.ended }}</td>
           <td>{{ run.name }}{% if run.kind != "" %} <span class="muted">{{ run.kind }}</span>{% endif %}</td>
           <td class="cell-nowrap"><span class="badge {{ run.state_class }}">{{ run.state }}</span></td>
           <td class="cell-nowrap"><strong>{{ run.total }}</strong></td>
@@ -62,7 +64,8 @@
     <table>
       <thead>
         <tr>
-          <th>{% if is_de %}Zeitpunkt{% else %}Time{% endif %}</th>
+          <th>Start</th>
+          <th>{% if is_de %}Ende{% else %}End{% endif %}</th>
           <th>{% if is_de %}Vorgang{% else %}Operation{% endif %}</th>
           <th>Status</th>
           <th>{% if is_de %}Gesamt{% else %}Total{% endif %}</th>
@@ -77,7 +80,8 @@
       <tbody>
         {% for run in other_runs %}
         <tr>
-          <td class="cell-nowrap"><a href="{{ run.url }}">{{ run.time }}</a></td>
+          <td class="cell-time"><a href="{{ run.url }}">{{ run.started }}</a></td>
+          <td class="cell-time">{{ run.ended }}</td>
           <td>{{ run.kind }} <span class="muted">{{ run.name }}</span></td>
           <td class="cell-nowrap"><span class="badge {{ run.state_class }}">{{ run.state }}</span></td>
           <td class="cell-nowrap"><strong>{{ run.total }}</strong></td>

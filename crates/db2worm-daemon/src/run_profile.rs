@@ -254,6 +254,10 @@ pub struct RunProfile {
     /// Missing in runs that rc.30 stored.
     #[serde(default)]
     pub(crate) kind: Option<RunKind>,
+    /// ID of a database job, or [`FILE_JOB_SCOPE`](crate::file_jobs::FILE_JOB_SCOPE) and the ID
+    /// of a file job. Missing in runs that rc.31 stored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<String>,
     pub job_name: Option<String>,
     pub started_at_utc: DateTime<Utc>,
     /// Length of the run, or its age while it is running.
@@ -282,6 +286,16 @@ impl RunProfile {
     #[must_use]
     pub fn is_backup(&self) -> bool {
         self.action != ScheduledAction::RestoreTest
+    }
+
+    /// Standby tasks have IDs of their own, so one can have the ID of a backup job.
+    #[must_use]
+    pub fn is_backup_of(&self, job_id: &str) -> bool {
+        self.is_backup()
+            && self
+                .job_id
+                .as_deref()
+                .is_some_and(|id| id.eq_ignore_ascii_case(job_id))
     }
 
     /// Runs that come many times a day and are hidden in the history at first: LOG backups, and
@@ -340,6 +354,7 @@ impl Recording {
             profile: RunProfile {
                 action,
                 kind: Some(kind),
+                job_id: None,
                 job_name,
                 started_at_utc: now_utc,
                 duration_ms: 0,
@@ -582,12 +597,15 @@ impl RunRecorder {
     pub(crate) fn start(
         action: ScheduledAction,
         kind: RunKind,
+        job_id: Option<String>,
         job_name: Option<String>,
     ) -> Arc<Self> {
+        let mut recording = Recording::new(action, kind, job_name, Utc::now());
+        recording.profile.job_id = job_id;
         let recorder = Arc::new(Self {
             started: Instant::now(),
             finished: AtomicBool::new(false),
-            recording: Mutex::new(Recording::new(action, kind, job_name, Utc::now())),
+            recording: Mutex::new(recording),
         });
         let weak = Arc::downgrade(&recorder);
         let sampling = std::thread::Builder::new()
@@ -858,6 +876,20 @@ mod tests {
             None,
             Utc::now(),
         )
+    }
+
+    #[test]
+    fn a_standby_task_with_the_id_of_a_job_is_not_its_backup() {
+        let mut backup = recording().profile;
+        backup.job_id = Some("shop".to_string());
+        assert!(backup.is_backup_of("Shop"));
+        assert!(!backup.is_backup_of("erp"));
+        let sync = RunProfile {
+            action: ScheduledAction::RestoreTest,
+            kind: Some(RunKind::Standby),
+            ..backup
+        };
+        assert!(!sync.is_backup_of("shop"));
     }
 
     fn sample(t: u64, cpu: f64) -> LoadSample {

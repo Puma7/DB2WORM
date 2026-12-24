@@ -305,13 +305,23 @@ pub(super) fn render_restore_page(
                         };
                         ("badge-ok", lbl)
                     };
+                    let (full_started, full_finished) = rows
+                        .iter()
+                        .find(|r| r.manifest.backup_id.to_string() == g.full_backup_id)
+                        .map_or((None, g.full_created_utc), |r| backup_times(&r.manifest));
                     ChainGenerationView {
-                        full_created_utc: clock.minute(g.full_created_utc),
+                        full_started: fmt_opt_time(&clock, full_started),
+                        full_finished: TimeCell::new(&clock, Some(full_finished), now_utc, locale),
                         source_id: g.source_id.unwrap_or_default(),
                         is_copy_only: g.is_copy_only,
                         diff_count: g.diff_count,
                         log_count: g.log_count,
-                        covered_until_utc: clock.minute(g.covered_until_utc),
+                        covered_until: TimeCell::new(
+                            &clock,
+                            Some(g.covered_until_utc),
+                            now_utc,
+                            locale,
+                        ),
                         size_label: format_bytes_human(g.total_archive_bytes),
                         storage_share_pct: g.storage_share_pct,
                         worm_lock_expires_utc: if matches!(
@@ -346,6 +356,16 @@ pub(super) fn render_restore_page(
         };
 
         let manifests: Vec<_> = rows.into_iter().map(|r| r.manifest).collect();
+        let started = |m: Option<&db2worm_core::BackupManifest>| {
+            m.and_then(|m| backup_times(m).0).map_or_else(
+                || "—".to_string(),
+                |at| clock.format(at, "%Y-%m-%d %H:%M:%S"),
+            )
+        };
+        let finished = |at: DateTime<Utc>| TimeCell {
+            at: clock.format(at, "%Y-%m-%d %H:%M:%S"),
+            age: age_label(at, now_utc, locale),
+        };
         has_pg_pitr = is_postgres && has_postgres_pitr_manifests(&manifests);
         match parsed_stop {
             Err(err) => plan_error = err,
@@ -359,8 +379,8 @@ pub(super) fn render_restore_page(
                                 .find(|m| m.archive_file_name == plan.base_backup.path);
                             plan_steps.push(PlanStepView {
                                 kind: "FULL (pg_basebackup)".to_string(),
-                                finished_utc: clock
-                                    .format(plan.base_backup.finished_at_utc, "%Y-%m-%d %H:%M:%S"),
+                                started: started(base_matched),
+                                finished: finished(plan.base_backup.finished_at_utc),
                                 archive: plan.base_backup.path.clone(),
                                 codec_badge: format_manifest_codec_badge(base_matched),
                             });
@@ -380,7 +400,8 @@ pub(super) fn render_restore_page(
                                 let seg_ts = seg.last_commit_utc.unwrap_or(seg.archived_at_utc);
                                 plan_steps.push(PlanStepView {
                                     kind: "WAL".to_string(),
-                                    finished_utc: clock.format(seg_ts, "%Y-%m-%d %H:%M:%S"),
+                                    started: started(matched),
+                                    finished: finished(seg_ts),
                                     archive: seg.path.clone(),
                                     codec_badge: format_manifest_codec_badge(matched),
                                 });
@@ -396,8 +417,8 @@ pub(super) fn render_restore_page(
                                 }
                                 plan_steps.push(PlanStepView {
                                     kind: "HISTORY".to_string(),
-                                    finished_utc: clock
-                                        .format(hm.created_at_utc, "%Y-%m-%d %H:%M:%S"),
+                                    started: started(Some(hm)),
+                                    finished: finished(hm.created_at_utc),
                                     archive: hm.archive_file_name.clone(),
                                     codec_badge: format_manifest_codec_badge(Some(hm)),
                                 });
@@ -433,8 +454,8 @@ pub(super) fn render_restore_page(
                             covered_until = clock.second(manifest.created_at_utc);
                             plan_steps.push(PlanStepView {
                                 kind: manifest.backup_kind.as_str().to_string(),
-                                finished_utc: clock
-                                    .format(manifest.created_at_utc, "%Y-%m-%d %H:%M:%S"),
+                                started: started(Some(manifest)),
+                                finished: finished(manifest.created_at_utc),
                                 archive: manifest.archive_file_name.clone(),
                                 codec_badge: format_manifest_codec_badge(Some(manifest)),
                             });
@@ -513,8 +534,8 @@ pub(super) fn render_restore_page(
                                 }
                                 plan_steps.push(PlanStepView {
                                     kind: step.backup_kind.as_str().to_string(),
-                                    finished_utc: clock
-                                        .format(step.backup_finish_utc, "%Y-%m-%d %H:%M:%S"),
+                                    started: started(matched),
+                                    finished: finished(step.backup_finish_utc),
                                     archive: step.file_path.clone(),
                                     codec_badge: format_manifest_codec_badge(matched),
                                 });

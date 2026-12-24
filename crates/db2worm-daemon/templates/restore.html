@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "time_cell.html" as cells %}
 {% block content %}
 <div class="card">
   <div class="card-header">
@@ -144,7 +145,8 @@
           <tr>
             <th>#</th>
             <th>{% if is_de %}Typ{% else %}Type{% endif %}</th>
-            <th>{% if is_de %}Abgeschlossen{% else %}Finished{% endif %}</th>
+            <th>Start</th>
+            <th>{% if is_de %}Ende{% else %}End{% endif %}</th>
             <th>{% if is_de %}Format / Parität{% else %}Codec / Parity{% endif %}</th>
             <th>{% if is_de %}Archivdatei{% else %}Archive{% endif %}</th>
           </tr>
@@ -154,7 +156,8 @@
           <tr>
             <td class="cell-nowrap">{{ loop.index }}</td>
             <td class="cell-nowrap"><span class="badge badge-info">{{ step.kind }}</span></td>
-            <td class="cell-nowrap">{{ step.finished_utc }}</td>
+            <td class="cell-nowrap">{{ step.started }}</td>
+            <td class="cell-nowrap">{% call cells::time_cell(step.finished) %}</td>
             <td class="cell-nowrap"><span class="badge badge-ok">{{ step.codec_badge }}</span></td>
             <td class="cell-mono">{{ step.archive }}</td>
           </tr>
@@ -206,7 +209,9 @@
         {% for g in chain_generations %}
         <tr>
           <td class="cell-wrap">
-            <strong>{{ g.full_created_utc }}</strong>
+            <div class="cell-nowrap">Start: {{ g.full_started }}</div>
+            <div class="cell-nowrap">{% if is_de %}Ende:{% else %}End:{% endif %} <strong>{{ g.full_finished.at }}</strong></div>
+            <div class="small muted">{{ g.full_finished.age }}</div>
             {% if !g.source_id.is_empty() %}<div class="small muted"><code>{{ g.source_id }}</code></div>{% endif %}
             {% if g.is_copy_only %}<div><span class="badge badge-info">COPY_ONLY</span></div>{% endif %}
           </td>
@@ -216,7 +221,7 @@
             {% if g.log_count > 0 %}<span class="badge badge-ok">{{ g.log_count }} LOG</span>{% endif %}
             <div class="small muted" style="margin-top:4px;">{{ g.codec_summary }}</div>
           </td>
-          <td class="cell-nowrap">{{ g.covered_until_utc }}</td>
+          <td class="cell-nowrap">{% call cells::time_cell(g.covered_until) %}</td>
           <td class="cell-nowrap">
             <div class="chain-share-wrap">
               <span><strong>{{ g.size_label }}</strong> <span class="small muted">({{ g.storage_share_pct }}%)</span></span>

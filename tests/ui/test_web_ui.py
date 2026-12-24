@@ -205,6 +205,43 @@ class HealthyBackupTests(PageChecks, LabTestCase):
             expect(rows.nth(index)).to_contain_text(text)
         self.assert_clean(page)
 
+    def test_tables_say_when_a_run_or_backup_started_and_ended(self):
+        date = r"\d{4}-\d\d-\d\d \d\d:\d\d"
+        start_and_end = re.compile(rf"Start: {date}.*Ende: {date}", re.S)
+        page = self.open("/restore", "de")
+        jobs = [
+            {"operation_id": "op-1", "action": "FULL", "state": "completed",
+             "started_at_utc": "2026-12-23T01:00:00Z", "finished_at_utc": "2026-12-23T01:05:00Z"},
+            {"operation_id": "op-2", "action": "FULL", "state": "running",
+             "started_at_utc": "2026-12-23T01:00:00Z", "finished_at_utc": None},
+            {"operation_id": "op-3", "action": "FULL", "state": "queued",
+             "started_at_utc": "2026-12-23T01:00:00Z", "finished_at_utc": None},
+        ]
+        reply = {"ok": True, "running_count": 1, "queued_count": 1, "jobs": jobs}
+        page.route("**/api/jobs", lambda route: route.fulfill(json=reply))
+        page.goto(f"{self.base}/backup-jobs?lang=de")
+        rows = page.locator("#live-jobs-container tbody tr")
+        expect(rows.nth(0)).to_contain_text(start_and_end)
+        expect(rows.nth(1)).to_contain_text(re.compile(rf"Start: {date}\s*Ende: —"))
+        expect(rows.nth(2)).to_contain_text(re.compile(rf"Wartet seit: {date}"))
+        last_run = page.locator("tr", has=page.locator("a[href*='edit=erp-daily-worm']"))
+        expect(last_run).to_contain_text(start_and_end)
+        self.assert_clean(page)
+
+        page = self.open("/restore", "de")
+        chain = page.locator("#section-chains tbody tr").first
+        expect(chain).to_contain_text(start_and_end)
+        expect(chain).to_contain_text(re.compile(r"vor \d+ (Std\.|Tagen)"))
+
+        page = self.open("/history", "de")
+        for table in ["#runs", "#other-runs"]:
+            cells = page.locator(f"{table} tbody tr").first.locator("td")
+            expect(cells.nth(0)).to_have_text(re.compile(date))
+            expect(cells.nth(1)).to_have_text(re.compile(date))
+        page.locator("#runs tbody a").first.click()
+        expect(page.locator("tbody tr").first).to_contain_text(re.compile(rf"{date}:\d\d.*{date}:\d\d", re.S))
+        self.assert_clean(page)
+
     def test_backup_jobs_page_starts_with_the_runs_ten_per_page(self):
         def run(number, state="completed"):
             done = None if state == "running" else "2026-12-23T01:05:00Z"
