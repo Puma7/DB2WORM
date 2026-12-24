@@ -215,7 +215,7 @@ impl LoadTotals {
     /// `None` when the step was too short to be measured.
     #[must_use]
     pub fn cpu_average(&self) -> Option<f64> {
-        (self.measured_ms > 0).then(|| self.cpu_ms / self.measured_ms as f64)
+        (self.measured_ms > 0).then_some(self.cpu_ms / self.measured_ms as f64)
     }
 }
 
