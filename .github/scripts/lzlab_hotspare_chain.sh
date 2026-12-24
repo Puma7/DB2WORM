@@ -225,7 +225,7 @@ import json, sys
 check = next(c for c in json.load(open(sys.argv[1]))["checks"] if c["name"] == "lzlab")
 print(check)
 # "warn" is right here: the job stores unencrypted .lzl archives on purpose.
-assert check["status"] == "warn" and "LZLab v0.9.4" in check["detail"], check
+assert check["status"] == "warn" and "LZLab v0.9.6" in check["detail"], check
 PY
 
 
