@@ -395,6 +395,7 @@ struct MockStandbyExecutor {
     interrupt_restore: Mutex<Option<String>>,
     /// Checks run forever, like CHECKDB on a huge database.
     hang_checks: Mutex<bool>,
+    check_hangs: tokio::sync::Notify,
     login_without_rights: Mutex<Option<String>>,
 }
 
@@ -417,8 +418,16 @@ impl MockStandbyExecutor {
             db_file_allocations: Mutex::new(BTreeMap::new()),
             interrupt_restore: Mutex::new(None),
             hang_checks: Mutex::new(false),
+            check_hangs: tokio::sync::Notify::new(),
             login_without_rights: Mutex::new(None),
         }
+    }
+
+    /// Returns once a check hangs because of `hang_checks`.
+    async fn wait_until_check_hangs(&self) {
+        tokio::time::timeout(Duration::from_secs(60), self.check_hangs.notified())
+            .await
+            .expect("the check has to start");
     }
 }
 
@@ -559,6 +568,7 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
 
     async fn run_mssql_checkdb(&self, db_name: &str) -> Result<CheckDbReport, String> {
         if *self.hang_checks.lock().unwrap() {
+            self.check_hangs.notify_one();
             std::future::pending::<()>().await;
         }
         if *self.inject_checkdb_exec_err.lock().unwrap() {
@@ -640,6 +650,7 @@ impl StandbyTargetExecutor for MockStandbyExecutor {
             .unwrap()
             .push((target_db.to_string(), overwrite_existing, purpose));
         if purpose == PgRestorePurpose::Test && *self.hang_checks.lock().unwrap() {
+            self.check_hangs.notify_one();
             std::future::pending::<()>().await;
         }
         if *self.inject_pg_err.lock().unwrap() {
@@ -8721,7 +8732,7 @@ async fn failover_cuts_off_the_check_and_other_databases_but_not_its_own() {
     bench.publish("shop", BackupKind::Log, 11, 200, 300).await;
     *bench.executor.hang_checks.lock().unwrap() = true;
     let (run, all) = tokio::join!(bench.run(true, &bench.pw), async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        bench.executor.wait_until_check_hangs().await;
         request("mirror", None)
     });
     drop(all);
@@ -8742,7 +8753,7 @@ async fn failover_cuts_off_the_check_and_other_databases_but_not_its_own() {
     bench.publish("web", BackupKind::Full, 0, 0, 0).await;
     assert_eq!(bench.sync().await.sync_action, "pg_restore");
     let (run, _all) = tokio::join!(bench.run(true, &bench.pw), async {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
+        bench.executor.wait_until_check_hangs().await;
         request("mirror", None)
     });
     assert!(run.cancelled && run.failed_dbs.is_empty());
