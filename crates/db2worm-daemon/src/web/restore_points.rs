@@ -535,4 +535,56 @@ mod unit_tests {
         assert!(other.title.contains("cannot be checked"));
         assert!(other.details.contains("disk"));
     }
+
+    /// The German page for the backups, with `stop_at` as the requested time.
+    fn page(manifests: &[BackupManifest], stop_at: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let catalog = CatalogStore::open(&dir.path().join("catalog.db")).unwrap();
+        for m in manifests {
+            catalog
+                .record_backup("nas", &m.archive_file_name, m)
+                .unwrap();
+        }
+        let cfg = DaemonConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let state = AppState::new(cfg.clone(), catalog, dir.path().join("db2worm.toml"));
+        let params = UiParams {
+            db: Some("shop".to_string()),
+            stop_at: Some(stop_at.to_string()),
+            ..Default::default()
+        };
+        crate::web::restore::render_restore_page(&state, &cfg, &params, Locale::De, Theme::Light).0
+    }
+
+    #[test]
+    fn an_older_dump_is_not_shown_as_the_requested_time() {
+        let dump = BackupManifest {
+            created_at_utc: at(8, 0),
+            created_at_epoch: at(8, 0).timestamp(),
+            ..stored_backup_manifest()
+        };
+        let exact = page(std::slice::from_ref(&dump), "2026-12-10T08:00:00Z");
+        assert!(exact.contains("Gewählter Stand") && !exact.contains("Älterer Stand"));
+        let later = page(&[dump], "2026-12-10T12:00:00Z");
+        assert!(later.contains("Älterer Stand") && !later.contains("Kette vollständig"));
+        assert!(later.contains("Änderungen nach dem gezeigten Stand fehlen"));
+    }
+
+    #[test]
+    fn an_exact_time_can_be_typed_even_if_only_an_old_chain_has_logs() {
+        let day = |d: i64| at(1, 0) + chrono::Duration::days(d);
+        let mut manifests: Vec<_> = (0..26u32)
+            .map(|i| {
+                let lsn = 1000 * u64::from(i + 1);
+                let mut m = backup(BackupKind::Full, day(i.into()), (lsn, lsn + 10), 0);
+                m.archive_file_name = format!("shop_FULL_{i}.7z");
+                m
+            })
+            .collect();
+        assert!(!page(&manifests, "").contains(r#"id="stop_at_custom""#));
+        manifests.push(backup(BackupKind::Log, at(2, 0), (1005, 1500), 1000));
+        assert!(page(&manifests, "").contains(r#"id="stop_at_custom""#));
+    }
 }

@@ -131,6 +131,8 @@ pub(super) fn render_restore_page(
     let mut is_postgres = false;
     let mut has_pg_pitr = false;
     let mut has_backups = false;
+    let mut has_logs = false;
+    let mut is_older_state = false;
     let mut chain_generations = Vec::new();
 
     if !selected_db.is_empty() {
@@ -158,6 +160,7 @@ pub(super) fn render_restore_page(
         }
         let now_utc = Utc::now();
         let generations = build_database_chain_overview(&rows, cfg.storage.worm_lock_days, now_utc);
+        has_logs = generations.iter().any(|g| g.log_count > 0);
         chain_generations = generations
             .iter()
             .take(24)
@@ -407,6 +410,8 @@ pub(super) fn render_restore_page(
                         }
                         Ok(PgRestoreStrategy::LogicalDump(manifest)) => {
                             covered_until = clock.second(manifest.created_at_utc);
+                            is_older_state =
+                                target_utc.is_some_and(|t| t > manifest.created_at_utc);
                             plan_steps.push(PlanStepView {
                                 kind: manifest.backup_kind.as_str().to_string(),
                                 started: started(Some(manifest)),
@@ -582,7 +587,6 @@ pub(super) fn render_restore_page(
         );
     }
     let (chains, older_chains) = restore_chain_views;
-    let has_logs = chain_generations.iter().any(|g| g.log_count > 0);
     let plan_contents = plan_contents(&plan_steps, locale);
 
     render_template(RestoreTemplate {
@@ -615,6 +619,7 @@ pub(super) fn render_restore_page(
             .unwrap_or_default(),
         stop_at_label: typed_stop.map_or_else(|| stop_at.clone(), |t| clock.second(t)),
         stop_at,
+        is_older_state,
         covered_until,
         plan_problem,
         plan_contents,

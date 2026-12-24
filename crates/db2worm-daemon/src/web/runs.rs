@@ -367,8 +367,16 @@ fn delivery(profile: &RunProfile, phases: &[&str], locale: Locale) -> DeliveryVi
     let ms: u64 = steps.iter().map(time).sum();
     // Reading the archive back moves the same data again.
     let transfers = || steps.iter().filter(|step| step.phase == phases[0]);
-    // Only a finished transfer has an amount.
-    let bytes: Option<u64> = transfers().map(|step| step.bytes).sum();
+    // Only a finished transfer has an amount. One backup can take several steps, for example for
+    // its repair data; the last one then carries the whole amount.
+    let is_done = |step: &RunStep| {
+        transfers()
+            .rfind(|other| other.database == step.database)
+            .is_some_and(|last| last.bytes.is_some())
+    };
+    let bytes: Option<u64> = transfers()
+        .all(|step| is_done(step))
+        .then(|| transfers().filter_map(|step| step.bytes).sum());
     let amount = |bytes: u64| {
         let speed = speed_label(bytes, transfers().map(time).sum(), locale);
         format!("{} · {speed}", size_label(bytes, locale))
@@ -923,6 +931,22 @@ mod unit_tests {
             view(steps, copy),
             expect("< 0,1 s", "Fehlgeschlagen", "shop: Ordner voll")
         );
+
+        // An archive and its repair data are one backup; the amount is noted at the end.
+        let two_files = vec![
+            step("uploading", "shop", 0, 1_000),
+            step("verifying_remote", "shop", 1_000, 1_500),
+            done("uploading", 1_500, 2_500),
+            done("verifying_remote", 2_500, 3_000),
+        ];
+        let (_, state, detail) = view(two_files, UPLOAD_PHASES);
+        assert_eq!(state, "OK");
+        assert!(detail.ends_with("100,0 MB/s"), "{detail}");
+        let half = vec![
+            done("uploading", 0, 1_000),
+            step("uploading", "erp", 1_000, 2_000),
+        ];
+        assert_eq!(view(half, UPLOAD_PHASES).1, "");
 
         // One failed database is enough, and an older run says nothing about the result.
         let mixed = vec![done("local_copy", 0, 500), failed("local_copy", "weg")];

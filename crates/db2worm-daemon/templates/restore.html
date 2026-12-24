@@ -98,9 +98,15 @@
   {% if !plan_steps.is_empty() %}
   <div class="restore-result" id="restore-plan">
     <div class="restore-result-title">
+      {% if is_older_state %}
+      <span class="badge badge-warn">{% if is_de %}Älterer Stand{% else %}Older state{% endif %}</span>
+      <strong>{% if is_de %}Letzter Stand davor{% else %}Last state before that{% endif %}: {{ covered_until }}</strong>
+      {% else %}
       <span class="badge badge-ok">{% if is_de %}Kette vollständig{% else %}Chain Intact{% endif %}</span>
       <strong>{% if stop_at.is_empty() %}{% if is_de %}Neuester Stand{% else %}Latest state{% endif %}{% else %}{% if is_de %}Gewählter Stand{% else %}Chosen state{% endif %}{% endif %}: {% if stop_at.is_empty() %}{{ covered_until }}{% else %}{{ stop_at_label }}{% endif %}</strong>
+      {% endif %}
     </div>
+    {% if is_older_state %}<p>{% if is_de %}Genau {{ stop_at_label }} lässt sich mit den vorhandenen Sicherungen nicht wiederherstellen. Änderungen nach dem gezeigten Stand fehlen.{% else %}The backups cannot restore exactly {{ stop_at_label }}. Changes after the state shown here are missing.{% endif %}</p>{% endif %}
     <p>{% if is_de %}Dafür nötig: {{ plan_contents }}.{% else %}This needs: {{ plan_contents }}.{% endif %}</p>
     <div class="btn-row">
       <a class="btn" id="restore-guided" href="/setup?wizard=disaster&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Jetzt wiederherstellen →{% else %}Restore Now →{% endif %}</a>

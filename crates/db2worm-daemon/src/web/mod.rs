@@ -1801,6 +1801,8 @@ struct RestoreTemplate {
     /// `stop_at` for the date and time picker; empty when the picker cannot show it.
     stop_at_input: String,
     stop_at_label: String,
+    /// The plan ends before the requested time, because only an older PostgreSQL dump is left.
+    is_older_state: bool,
     covered_until: String,
     plan_problem: Option<restore_points::RestoreProblemView>,
     /// What the restore puts together, e.g. `full backup + 7 LOG`.
