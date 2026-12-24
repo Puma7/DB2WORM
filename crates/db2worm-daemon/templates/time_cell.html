@@ -6,3 +6,4 @@
 <div class="small" style="margin-top:4px;"><a href="{{ run.url }}">{{ run.kind }}</a> <span class="badge {{ run.state_class }}">{{ run.state }}</span></div>
 {% else %}<span class="muted">—</span>{% endif %}
 {% endmacro %}
+{% macro delivery_cell(delivery) %}{{ delivery.duration }}{% if !delivery.state.is_empty() %}<br /><span class="badge {{ delivery.state_class }}"{% if !delivery.detail.is_empty() %} tabindex="0" data-tip="{{ delivery.detail }}"{% endif %}>{{ delivery.state }}</span>{% endif %}{% endmacro %}

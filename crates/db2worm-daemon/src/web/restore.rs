@@ -1,3 +1,6 @@
+use super::restore_points::{
+    RestoreProblemView, explain_plan_error, restorable_range, restore_chains,
+};
 use super::*;
 
 pub(super) async fn restore_handler(
@@ -118,17 +121,18 @@ pub(super) fn render_restore_page(
     let stop_at = params.stop_at.clone().unwrap_or_default();
     let typed_stop = clock.parse(&stop_at).ok();
 
-    let mut plan_error = String::new();
+    let mut plan_problem: Option<RestoreProblemView> = None;
     let mut plan_steps = Vec::new();
     let mut covered_until = String::new();
     let mut sql_preview = String::new();
-    let mut recovery_points = Vec::new();
-    let mut timeline_points = Vec::new();
+    let mut restore_chain_views = (Vec::new(), Vec::new());
     let mut earliest_utc = String::new();
     let mut latest_utc = String::new();
     let mut is_postgres = false;
     let mut has_pg_pitr = false;
     let mut has_backups = false;
+    let mut has_logs = false;
+    let mut is_older_state = false;
     let mut chain_generations = Vec::new();
 
     if !selected_db.is_empty() {
@@ -150,201 +154,145 @@ pub(super) fn render_restore_page(
 
         // Sort in-place (avoiding 2x extra Vec<CatalogBackupRow> + Vec<BackupManifest> clones in RAM).
         rows.sort_by_key(|r| r.manifest.created_at_utc);
-        if let (Some(first), Some(last)) = (rows.first(), rows.last()) {
-            let first_ts = first.manifest.created_at_utc;
-            let last_ts = last.manifest.created_at_utc;
-            earliest_utc = clock.second(first_ts);
-            latest_utc = clock.second(last_ts);
+        if let Some((first, last)) = restorable_range(&rows) {
+            earliest_utc = clock.minute(first);
+            latest_utc = clock.minute(last);
         }
-        let make_point = |r: &db2worm_catalog::CatalogBackupRow| -> Option<RecoveryPointOption> {
-            // Skip PostgreSQL `.backup` / `.history` auxiliary archive files as clickable recovery
-            // points — they carry no transaction commit boundary.
-            if r.manifest
-                .pg_pitr
-                .as_ref()
-                .is_some_and(|p| p.auxiliary_file_name.is_some())
-            {
-                return None;
-            }
-            let ts = if r.manifest.engine == DatabaseEngine::PostgreSql
-                && r.manifest.backup_kind == BackupKind::Log
-            {
-                r.manifest
-                    .pg_pitr
-                    .as_ref()
-                    .and_then(|p| p.last_commit_utc)
-                    .unwrap_or(r.manifest.created_at_utc)
-            } else {
-                r.manifest.created_at_utc
-            };
-            // Use `Z` UTC suffix (never `+00:00`) so URL query strings stay unambiguous (#97).
-            let rfc = ts.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-            let kind = r.manifest.backup_kind.as_str().to_string();
-            let kind_class = match r.manifest.backup_kind {
-                BackupKind::Full => "pt-full",
-                BackupKind::Diff => "pt-diff",
-                BackupKind::Log => "pt-log",
-            }
-            .to_string();
-            let copy_tag = if r.manifest.is_copy_only {
-                " (COPY_ONLY)"
-            } else {
-                ""
-            };
-            let is_selected = (!stop_at.trim().is_empty() && stop_at.trim() == rfc)
-                || typed_stop.is_some_and(|p| p == ts);
-            Some(RecoveryPointOption {
-                display_label: format!("[{kind}{copy_tag}] {}", clock.second(ts)),
-                short_time: clock.format(ts, "%m-%d %H:%M"),
-                selected: is_selected,
-                timestamp_url_encoded: percent_encode_query_value(&rfc),
-                timestamp_rfc3339: rfc,
-                kind,
-                kind_class,
-            })
-        };
-        let all_points: Vec<RecoveryPointOption> = rows.iter().filter_map(make_point).collect();
-        let total_pts = all_points.len();
-        let timeline_start = total_pts.saturating_sub(36);
-        timeline_points = all_points[timeline_start..].to_vec();
-        recovery_points = all_points.into_iter().rev().take(200).collect();
-
         let now_utc = Utc::now();
-        chain_generations =
-            build_database_chain_overview(&rows, cfg.storage.worm_lock_days, now_utc)
-                .into_iter()
-                .take(24)
-                .map(|mut g| {
-                    g.worm_level = cfg.storage.shown_worm_level(g.worm_level);
-                    let (worm_lock_badge_class, worm_lock_label) = match g.worm_level {
-                        WormProtectionLevel::Standard => (
-                            "badge-info",
-                            if locale == Locale::De {
-                                "Änderbar (Standard)".to_string()
-                            } else {
-                                "Mutable (Standard)".to_string()
-                            },
-                        ),
-                        WormProtectionLevel::SnapshotProtected => (
-                            "badge-info",
-                            if locale == Locale::De {
-                                "Snapshot-Schutz (kein WORM-Lock)".to_string()
-                            } else {
-                                "Snapshot-protected (no file WORM)".to_string()
-                            },
-                        ),
-                        WormProtectionLevel::Configured | WormProtectionLevel::Verified
-                            if g.is_worm_locked =>
-                        {
-                            (
-                                "badge-ok",
-                                if g.worm_lock_is_estimated {
-                                    if locale == Locale::De {
-                                        format!(
-                                            "🔒 Ca. ~{}d (Richtlinie)",
-                                            g.worm_locked_remaining_days
-                                        )
-                                    } else {
-                                        format!(
-                                            "🔒 Est. ~{}d (policy)",
-                                            g.worm_locked_remaining_days
-                                        )
-                                    }
-                                } else if locale == Locale::De {
-                                    format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
-                                } else {
-                                    format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
-                                },
-                            )
-                        }
-                        WormProtectionLevel::Configured | WormProtectionLevel::Verified
-                            if g.is_partially_worm_locked =>
-                        {
-                            (
-                                "badge-warn",
-                                if g.worm_lock_is_estimated {
-                                    if locale == Locale::De {
-                                        "⚠ Ca. teilweise (Teil abgelaufen)".to_string()
-                                    } else {
-                                        "⚠ Est. partial (member expired)".to_string()
-                                    }
-                                } else if locale == Locale::De {
-                                    "⚠ Teilweise (Teil abgelaufen)".to_string()
-                                } else {
-                                    "⚠ Partial (member expired)".to_string()
-                                },
-                            )
-                        }
-                        WormProtectionLevel::Configured | WormProtectionLevel::Verified => (
-                            "badge-info",
+        let generations = build_database_chain_overview(&rows, cfg.storage.worm_lock_days, now_utc);
+        has_logs = generations.iter().any(|g| g.log_count > 0);
+        chain_generations = generations
+            .iter()
+            .take(24)
+            .cloned()
+            .map(|mut g| {
+                g.worm_level = cfg.storage.shown_worm_level(g.worm_level);
+                let (worm_lock_badge_class, worm_lock_label) = match g.worm_level {
+                    WormProtectionLevel::Standard => (
+                        "badge-info",
+                        if locale == Locale::De {
+                            "Änderbar (Standard)".to_string()
+                        } else {
+                            "Mutable (Standard)".to_string()
+                        },
+                    ),
+                    WormProtectionLevel::SnapshotProtected => (
+                        "badge-info",
+                        if locale == Locale::De {
+                            "Snapshot-Schutz (kein WORM-Lock)".to_string()
+                        } else {
+                            "Snapshot-protected (no file WORM)".to_string()
+                        },
+                    ),
+                    WormProtectionLevel::Configured | WormProtectionLevel::Verified
+                        if g.is_worm_locked =>
+                    {
+                        (
+                            "badge-ok",
                             if g.worm_lock_is_estimated {
                                 if locale == Locale::De {
-                                    "Ca. abgelaufen (Richtlinie)".to_string()
+                                    format!(
+                                        "🔒 Ca. ~{}d (Richtlinie)",
+                                        g.worm_locked_remaining_days
+                                    )
                                 } else {
-                                    "Est. expired (policy)".to_string()
+                                    format!("🔒 Est. ~{}d (policy)", g.worm_locked_remaining_days)
                                 }
                             } else if locale == Locale::De {
-                                "Entsperrt (abgelaufen)".to_string()
+                                format!("🔒 Gesperrt ({}d)", g.worm_locked_remaining_days)
                             } else {
-                                "Unlocked (expired)".to_string()
+                                format!("🔒 Locked ({}d)", g.worm_locked_remaining_days)
                             },
-                        ),
-                    };
-                    let (status_badge_class, status_label) = if g.has_lsn_gap {
-                        let lbl = if locale == Locale::De {
-                            "⚠ LSN-Lücke".to_string()
-                        } else {
-                            "⚠ LSN Gap".to_string()
-                        };
-                        ("badge-warn", lbl)
-                    } else {
-                        let lbl = if locale == Locale::De {
-                            "✓ Intakt".to_string()
-                        } else {
-                            "✓ Intact".to_string()
-                        };
-                        ("badge-ok", lbl)
-                    };
-                    let (full_started, full_finished) = rows
-                        .iter()
-                        .find(|r| r.manifest.backup_id.to_string() == g.full_backup_id)
-                        .map_or((None, g.full_created_utc), |r| backup_times(&r.manifest));
-                    ChainGenerationView {
-                        full_started: fmt_opt_time(&clock, full_started),
-                        full_finished: TimeCell::new(&clock, Some(full_finished), now_utc, locale),
-                        source_id: g.source_id.unwrap_or_default(),
-                        is_copy_only: g.is_copy_only,
-                        diff_count: g.diff_count,
-                        log_count: g.log_count,
-                        covered_until: TimeCell::new(
-                            &clock,
-                            Some(g.covered_until_utc),
-                            now_utc,
-                            locale,
-                        ),
-                        size_label: format_bytes_human(g.total_archive_bytes),
-                        storage_share_pct: g.storage_share_pct,
-                        worm_lock_expires_utc: if matches!(
-                            g.worm_level,
-                            WormProtectionLevel::Configured | WormProtectionLevel::Verified
-                        ) {
-                            let date_str = clock.day(g.worm_lock_expires_utc);
-                            if g.worm_lock_is_estimated {
-                                format!("~{date_str}")
-                            } else {
-                                date_str
-                            }
-                        } else {
-                            "—".to_string()
-                        },
-                        worm_lock_badge_class,
-                        worm_lock_label,
-                        status_badge_class,
-                        status_label,
-                        codec_summary: g.codec_summary,
+                        )
                     }
-                })
-                .collect();
+                    WormProtectionLevel::Configured | WormProtectionLevel::Verified
+                        if g.is_partially_worm_locked =>
+                    {
+                        (
+                            "badge-warn",
+                            if g.worm_lock_is_estimated {
+                                if locale == Locale::De {
+                                    "⚠ Ca. teilweise (Teil abgelaufen)".to_string()
+                                } else {
+                                    "⚠ Est. partial (member expired)".to_string()
+                                }
+                            } else if locale == Locale::De {
+                                "⚠ Teilweise (Teil abgelaufen)".to_string()
+                            } else {
+                                "⚠ Partial (member expired)".to_string()
+                            },
+                        )
+                    }
+                    WormProtectionLevel::Configured | WormProtectionLevel::Verified => (
+                        "badge-info",
+                        if g.worm_lock_is_estimated {
+                            if locale == Locale::De {
+                                "Ca. abgelaufen (Richtlinie)".to_string()
+                            } else {
+                                "Est. expired (policy)".to_string()
+                            }
+                        } else if locale == Locale::De {
+                            "Entsperrt (abgelaufen)".to_string()
+                        } else {
+                            "Unlocked (expired)".to_string()
+                        },
+                    ),
+                };
+                let (status_badge_class, status_label) = if g.has_lsn_gap {
+                    let lbl = if locale == Locale::De {
+                        "⚠ LSN-Lücke".to_string()
+                    } else {
+                        "⚠ LSN Gap".to_string()
+                    };
+                    ("badge-warn", lbl)
+                } else {
+                    let lbl = if locale == Locale::De {
+                        "✓ Intakt".to_string()
+                    } else {
+                        "✓ Intact".to_string()
+                    };
+                    ("badge-ok", lbl)
+                };
+                let (full_started, full_finished) = rows
+                    .iter()
+                    .find(|r| r.manifest.backup_id.to_string() == g.full_backup_id)
+                    .map_or((None, g.full_created_utc), |r| backup_times(&r.manifest));
+                ChainGenerationView {
+                    full_started: fmt_opt_time(&clock, full_started),
+                    full_finished: TimeCell::new(&clock, Some(full_finished), now_utc, locale),
+                    source_id: g.source_id.unwrap_or_default(),
+                    is_copy_only: g.is_copy_only,
+                    diff_count: g.diff_count,
+                    log_count: g.log_count,
+                    covered_until: TimeCell::new(
+                        &clock,
+                        Some(g.covered_until_utc),
+                        now_utc,
+                        locale,
+                    ),
+                    size_label: format_bytes_human(g.total_archive_bytes),
+                    storage_share_pct: g.storage_share_pct,
+                    worm_lock_expires_utc: if matches!(
+                        g.worm_level,
+                        WormProtectionLevel::Configured | WormProtectionLevel::Verified
+                    ) {
+                        let date_str = clock.day(g.worm_lock_expires_utc);
+                        if g.worm_lock_is_estimated {
+                            format!("~{date_str}")
+                        } else {
+                            date_str
+                        }
+                    } else {
+                        "—".to_string()
+                    },
+                    worm_lock_badge_class,
+                    worm_lock_label,
+                    status_badge_class,
+                    status_label,
+                    codec_summary: g.codec_summary,
+                }
+            })
+            .collect();
 
         let parsed_stop: Result<Option<DateTime<Utc>>, String> = if stop_at.trim().is_empty() {
             Ok(None)
@@ -368,8 +316,18 @@ pub(super) fn render_restore_page(
         };
         has_pg_pitr = is_postgres && has_postgres_pitr_manifests(&manifests);
         match parsed_stop {
-            Err(err) => plan_error = err,
+            Err(err) => {
+                plan_problem = Some(RestoreProblemView {
+                    title: err,
+                    help: String::new(),
+                    instead: None,
+                    details: String::new(),
+                });
+            }
             Ok(target_utc) => {
+                let explain = |err: &db2worm_restore::RestoreError| {
+                    explain_plan_error(err, &manifests, is_postgres, target_utc, &clock, locale)
+                };
                 if is_postgres {
                     match select_postgres_restore_strategy(&manifests, target_utc) {
                         Ok(PgRestoreStrategy::PhysicalPitr(plan)) => {
@@ -452,6 +410,8 @@ pub(super) fn render_restore_page(
                         }
                         Ok(PgRestoreStrategy::LogicalDump(manifest)) => {
                             covered_until = clock.second(manifest.created_at_utc);
+                            is_older_state =
+                                target_utc.is_some_and(|t| t > manifest.created_at_utc);
                             plan_steps.push(PlanStepView {
                                 kind: manifest.backup_kind.as_str().to_string(),
                                 started: started(Some(manifest)),
@@ -506,7 +466,7 @@ pub(super) fn render_restore_page(
                                 "{fallback_note}# Step 1: Extract & verify native dump from WORM storage:\n#   {prep_cmd}\n\n{rendered}"
                             );
                         }
-                        Err(err) => plan_error = err.to_string(),
+                        Err(err) => plan_problem = Some(explain(&err)),
                     }
                 } else {
                     // Use the single shared MS SQL chain planner & script renderer (native extracted paths,
@@ -611,24 +571,23 @@ pub(super) fn render_restore_page(
                                 "{dst_warn}-- Step 1: Extract & verify native files using:\n--   {prep_cmd}\n\n{rendered}"
                             );
                         }
-                        Err(err) => plan_error = err.to_string(),
+                        Err(err) => plan_problem = Some(explain(&err)),
                     }
                 }
             }
         }
+        restore_chain_views = restore_chains(
+            &generations,
+            &manifests,
+            typed_stop,
+            plan_steps.first().map(|step| step.archive.as_str()),
+            &clock,
+            now_utc,
+            locale,
+        );
     }
-
-    let (heading_restore, btn_calculate, heading_chain) = match locale {
-        Locale::En => (
-            "Point-in-Time Restore Assistant",
-            "Check This Point",
-            "Verified Chain",
-        ),
-        Locale::De => ("Wiederherstellen", "Stand prüfen", "Geprüfte Kette"),
-    };
-
-    let has_custom_stop_at =
-        !stop_at.trim().is_empty() && !recovery_points.iter().any(|pt| pt.selected);
+    let (chains, older_chains) = restore_chain_views;
+    let plan_contents = plan_contents(&plan_steps, locale);
 
     render_template(RestoreTemplate {
         is_de: locale == Locale::De,
@@ -652,24 +611,24 @@ pub(super) fn render_restore_page(
             "Restore"
         }
         .to_string(),
-        heading_restore: heading_restore.to_string(),
-        btn_calculate: btn_calculate.to_string(),
-        heading_chain: heading_chain.to_string(),
         selected_db_url: percent_encode_query_value(&selected_db),
+        selected_db,
         selected_engine: selected_engine.unwrap_or_default(),
         stop_at_input: typed_stop
             .map(|t| clock.picker_value(t))
             .unwrap_or_default(),
         stop_at_label: typed_stop.map_or_else(|| stop_at.clone(), |t| clock.second(t)),
-        has_custom_stop_at,
         stop_at,
+        is_older_state,
         covered_until,
-        plan_error,
+        plan_problem,
+        plan_contents,
         plan_steps,
         sql_preview,
         available_databases,
-        recovery_points,
-        timeline_points,
+        chains,
+        older_chains,
+        has_logs,
         earliest_utc,
         latest_utc,
         is_postgres,
@@ -680,6 +639,35 @@ pub(super) fn render_restore_page(
         csrf_token: state.csrf_token.clone(),
         auth_active: state.admin_token.is_some(),
     })
+}
+
+/// Names what a restore puts together, e.g. `Vollsicherung + 1 DIFF + 7 LOG`.
+fn plan_contents(steps: &[PlanStepView], locale: Locale) -> String {
+    let mut parts: Vec<(String, usize)> = Vec::new();
+    for step in steps {
+        let kind = if step.kind.starts_with("FULL") {
+            say!(locale, "Vollsicherung", "full backup")
+        } else {
+            step.kind.clone()
+        };
+        match parts.iter_mut().find(|(known, _)| *known == kind) {
+            Some((_, count)) => *count += 1,
+            None => parts.push((kind, 1)),
+        }
+    }
+    let parts: Vec<String> = parts
+        .into_iter()
+        .enumerate()
+        // A restore starts with exactly one full backup.
+        .map(|(index, (kind, count))| {
+            if index == 0 {
+                kind
+            } else {
+                format!("{count} {kind}")
+            }
+        })
+        .collect();
+    parts.join(" + ")
 }
 
 pub(super) async fn standby_handler(

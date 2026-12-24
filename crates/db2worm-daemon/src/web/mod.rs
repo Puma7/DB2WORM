@@ -140,6 +140,7 @@ mod files;
 mod fleet;
 mod jobs;
 mod restore;
+mod restore_points;
 mod runs;
 mod settings;
 mod sftp;
@@ -1280,6 +1281,8 @@ struct BackupJobSummaryView {
     destination_label: String,
     schedule_label: String,
     next_run_label: String,
+    /// The next run when it is not the full backup, such as `LOG, 2026-12-24 15:25`.
+    next_any_label: String,
     last_run: Option<runs::LastRunView>,
     compression_label: String,
     options_label: String,
@@ -1750,17 +1753,6 @@ struct RestoreDbOption {
     selected: bool,
 }
 
-#[derive(Clone)]
-struct RecoveryPointOption {
-    timestamp_rfc3339: String,
-    timestamp_url_encoded: String,
-    display_label: String,
-    short_time: String,
-    kind: String,
-    kind_class: String,
-    selected: bool,
-}
-
 struct JobOptionView {
     id: String,
     name: String,
@@ -1804,23 +1796,27 @@ struct RestoreTemplate {
     css_version: &'static str,
     current_path: String,
     page_title: String,
-    heading_restore: String,
-    btn_calculate: String,
-    heading_chain: String,
+    selected_db: String,
     selected_db_url: String,
     selected_engine: String,
     stop_at: String,
     /// `stop_at` for the date and time picker; empty when the picker cannot show it.
     stop_at_input: String,
     stop_at_label: String,
-    has_custom_stop_at: bool,
+    /// The plan ends before the requested time, because only an older PostgreSQL dump is left.
+    is_older_state: bool,
     covered_until: String,
-    plan_error: String,
+    plan_problem: Option<restore_points::RestoreProblemView>,
+    /// What the restore puts together, e.g. `full backup + 7 LOG`.
+    plan_contents: String,
     plan_steps: Vec<PlanStepView>,
     sql_preview: String,
     available_databases: Vec<RestoreDbOption>,
-    recovery_points: Vec<RecoveryPointOption>,
-    timeline_points: Vec<RecoveryPointOption>,
+    /// Newest full backups with everything that builds on them, then the older ones.
+    chains: Vec<restore_points::RestoreChainView>,
+    older_chains: Vec<restore_points::RestoreChainView>,
+    /// LOG backups exist, so every moment between two backups can be restored.
+    has_logs: bool,
     earliest_utc: String,
     latest_utc: String,
     is_postgres: bool,

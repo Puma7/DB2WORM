@@ -4622,3 +4622,42 @@ async fn emergency_folder_is_only_used_when_the_upload_fails() {
     assert!(copy_errors.is_empty());
     assert_eq!(fx.copied_archives(), 0);
 }
+
+#[tokio::test]
+async fn history_records_the_upload_and_the_second_copy_separately() {
+    use crate::run_profile::{RunKind, RunStep};
+    let mut fx = CopyFixture::new();
+    fn start(fx: &mut CopyFixture) -> crate::CommandRun {
+        let action = crate::scheduler::ScheduledAction::FullRegular;
+        let run = crate::CommandRun::start(OperationId::new(), action, RunKind::Backup, None);
+        fx.options.progress = Some(run.progress());
+        run
+    }
+    let step = |run: &crate::CommandRun, phase: &str| -> RunStep {
+        let steps = run.recorder.snapshot().steps;
+        steps.into_iter().rev().find(|s| s.phase == phase).unwrap()
+    };
+    let is_done = |step: &RunStep| step.error.is_none() && step.bytes.is_some_and(|b| b > 0);
+    let offline = OfflineStorage::new("NAS is off");
+
+    let run = start(&mut fx);
+    fx.run(&fx.nas(), false).await.unwrap();
+    assert!(is_done(&step(&run, "uploading")));
+    assert!(is_done(&step(&run, "local_copy")));
+
+    let run = start(&mut fx);
+    fx.run(&offline, true).await.unwrap_err();
+    let upload = step(&run, "uploading");
+    assert!(upload.error.unwrap().contains("NAS is off"));
+    assert_eq!(upload.bytes, None);
+    assert!(is_done(&step(&run, "local_copy")));
+
+    std::fs::remove_dir_all(fx.dir.path().join("copies")).unwrap();
+    fx.block_copy_folder();
+    let run = start(&mut fx);
+    fx.run(&fx.nas(), false).await.unwrap();
+    assert!(is_done(&step(&run, "uploading")));
+    let copy = step(&run, "local_copy");
+    assert!(copy.error.unwrap().contains("copies"));
+    assert_eq!(copy.bytes, None);
+}

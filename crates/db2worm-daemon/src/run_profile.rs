@@ -57,6 +57,8 @@ pub const PHASE_WORM_PROBE: &str = "worm_probe";
 pub const PHASE_TEST_UPLOAD: &str = "test_upload";
 pub const PHASE_UPLOADING: &str = "uploading";
 pub const PHASE_VERIFYING_REMOTE: &str = "verifying_remote";
+/// Everything that brings a backup to the storage.
+pub const UPLOAD_PHASES: &[&str] = &[PHASE_UPLOADING, PHASE_VERIFYING_REMOTE];
 
 /// What a run was started for. [`ScheduledAction`] has one value for everything but backups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -229,6 +231,10 @@ pub struct RunStep {
     /// Data that the step worked on, where known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bytes: Option<u64>,
+    /// Why the step failed. Only recorded for the upload and the second copy; steps that rc.32
+    /// stored have none either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     #[serde(default)]
     pub load: LoadTotals,
 }
@@ -385,6 +391,7 @@ impl Recording {
             start_ms: now_ms,
             end_ms: None,
             bytes: None,
+            error: None,
             load: LoadTotals::default(),
         });
     }
@@ -426,6 +433,7 @@ impl Recording {
             start_ms: creating.last_seen_ms,
             end_ms: Some(now_ms),
             bytes: creating.backup_bytes,
+            error: None,
             load: LoadTotals::default(),
         };
         self.current = self.profile.steps.len();
@@ -523,16 +531,25 @@ impl Recording {
         }
     }
 
-    fn add_bytes(&mut self, phases: &[&str], bytes: u64) {
+    /// The latest step of the current database with one of `phases`.
+    fn latest_step(&mut self, phases: &[&str]) -> Option<&mut RunStep> {
         let database = &self.database;
-        if let Some(step) = self
-            .profile
+        self.profile
             .steps
             .iter_mut()
             .rev()
             .find(|step| phases.contains(&step.phase.as_str()) && step.database == *database)
-        {
+    }
+
+    fn add_bytes(&mut self, phases: &[&str], bytes: u64) {
+        if let Some(step) = self.latest_step(phases) {
             step.bytes = Some(step.bytes.unwrap_or(0).saturating_add(bytes));
+        }
+    }
+
+    fn fail_step(&mut self, phases: &[&str], error: &str) {
+        if let Some(step) = self.latest_step(phases) {
+            step.error = Some(error.to_string());
         }
     }
 
@@ -683,6 +700,11 @@ impl RunRecorder {
     /// Adds the amount of data to the latest step of the current database with one of `phases`.
     pub(crate) fn add_bytes(&self, phases: &[&str], bytes: u64) {
         self.lock().add_bytes(phases, bytes);
+    }
+
+    /// Notes why the latest step of the current database with one of `phases` failed.
+    pub(crate) fn fail_step(&self, phases: &[&str], error: &str) {
+        self.lock().fail_step(phases, error);
     }
 
     pub(crate) fn set_encrypted(&self, encrypted: bool) {

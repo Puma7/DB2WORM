@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% import "time_cell.html" as cells %}
 {% block content %}
 <p class="run-back"><a class="btn btn-secondary btn-sm" href="/history?lang={{ lang }}&theme={{ theme }}">← {% if is_de %}Zum Verlauf{% else %}Back to history{% endif %}</a></p>
 <div id="run-body" data-live="{{ is_live }}">
@@ -23,7 +24,8 @@
     {% if run.is_backup %}
     <div><span>{% if is_de %}Datenbank sichern{% else %}Database backup{% endif %}</span><strong>{{ run.backup }}</strong></div>
     <div><span>{% if is_de %}Packen, verschlüsseln, prüfen{% else %}Compress, encrypt, check{% endif %}</span><strong>{{ run.pack }}</strong></div>
-    <div><span>{% if is_de %}Hochladen{% else %}Upload{% endif %}</span><strong>{{ run.upload }}</strong></div>
+    <div><span>{% if is_de %}Hochladen{% else %}Upload{% endif %}</span><strong>{{ run.upload.duration }}</strong></div>
+    <div><span>{% if is_de %}Zweite Kopie{% else %}Second copy{% endif %}</span><strong>{{ run.copy.duration }}</strong></div>
     {% else %}
     {% if run.download != "–" %}<div><span>{% if is_de %}Suchen und herunterladen{% else %}Find and download{% endif %}</span><strong>{{ run.download }}</strong></div>{% endif %}
     {% if run.unpack != "–" %}<div><span>{% if is_de %}Prüfen und entpacken{% else %}Check and extract{% endif %}</span><strong>{{ run.unpack }}</strong></div>{% endif %}
@@ -33,6 +35,18 @@
     <div><span>{% if is_de %}CPU, höchster Wert{% else %}CPU, highest{% endif %}</span><strong>{{ run.cpu_max }}</strong></div>
     <div><span>{% if is_de %}RAM, höchster Wert{% else %}RAM, highest{% endif %}</span><strong>{{ run.mem_max }}</strong></div>
   </div>
+  {% if run.is_backup && (!run.upload.state.is_empty() || !run.copy.state.is_empty()) %}
+  <dl class="run-deliveries" id="run-deliveries">
+    {% if !run.upload.state.is_empty() %}
+    <dt>{% if is_de %}Speicher (NAS oder Cloud){% else %}Storage (NAS or cloud){% endif %}</dt>
+    <dd><span class="badge {{ run.upload.state_class }}">{{ run.upload.state }}</span> {{ run.upload.detail }}</dd>
+    {% endif %}
+    {% if !run.copy.state.is_empty() %}
+    <dt>{% if is_de %}Zweite Kopie im Ordner{% else %}Second copy in the folder{% endif %}</dt>
+    <dd><span class="badge {{ run.copy.state_class }}">{{ run.copy.state }}</span> {{ run.copy.detail }}</dd>
+    {% endif %}
+  </dl>
+  {% endif %}
   {% for finding in findings %}
   <p class="run-finding">{{ finding }}</p>
   {% endfor %}
@@ -70,7 +84,7 @@
         {% for step in steps %}
         <tr>
           {% if has_several_databases %}<td>{{ step.database }}</td>{% endif %}
-          <td class="cell-nowrap">{{ step.label }}</td>
+          <td class="cell-nowrap">{{ step.label }}{% if !step.error.is_empty() %} <span class="badge badge-err" tabindex="0" data-tip="{{ step.error }}">{% if is_de %}Fehlgeschlagen{% else %}Failed{% endif %}</span>{% endif %}</td>
           <td class="cell-time">{{ step.started }}</td>
           <td class="cell-time">{{ step.ended }}</td>
           <td class="cell-nowrap"><strong>{{ step.duration }}</strong></td>

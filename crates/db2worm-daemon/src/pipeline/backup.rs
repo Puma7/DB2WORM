@@ -1,5 +1,7 @@
 use super::*;
-use crate::run_profile::{PHASE_LOCAL_COPY, PHASE_UPLOADING, PHASE_VERIFYING_REMOTE};
+use crate::run_profile::{
+    PHASE_LOCAL_COPY, PHASE_UPLOADING, PHASE_VERIFYING_REMOTE, UPLOAD_PHASES,
+};
 
 /// Optional RAII guard that removes a staging directory on error ONLY while armed and no
 /// irreplaceable regular `LOG` commit hook has fired. Sharing `committed` via `Arc<AtomicBool>`
@@ -1258,11 +1260,7 @@ pub async fn execute_backup_pipeline_with_options(
             || opts.override_stuck_part_breaker,
         ..Default::default()
     };
-    let stored_bytes = manifest.archive_size_bytes
-        + manifest
-            .recovery_sidecar
-            .as_ref()
-            .map_or(0, |sidecar| sidecar.size_bytes);
+    let stored_bytes = super::local_copy::stored_bytes(&manifest);
     let upload_started = Instant::now();
     let progress_cb =
         make_transfer_progress_callback(opts.progress.as_ref(), manifest.archive_file_name.clone());
@@ -1289,6 +1287,9 @@ pub async fn execute_backup_pipeline_with_options(
         if let Some(ref p) = opts.progress {
             p.end_step(PHASE_UPLOADING);
             p.end_step(PHASE_VERIFYING_REMOTE);
+            if let Err(ref err) = uploaded.0 {
+                p.fail_step(UPLOAD_PHASES, &err.to_string());
+            }
         }
         uploaded
     };
@@ -1315,8 +1316,9 @@ pub async fn execute_backup_pipeline_with_options(
         .await;
         if let Some(ref p) = opts.progress {
             p.end_step(PHASE_LOCAL_COPY);
-            if copied.is_ok() {
-                p.add_step_bytes(&[PHASE_LOCAL_COPY], stored_bytes);
+            match copied {
+                Ok(_) => p.add_step_bytes(&[PHASE_LOCAL_COPY], stored_bytes),
+                Err(ref err) => p.fail_step(&[PHASE_LOCAL_COPY], err),
             }
         }
         Some(copied)
@@ -1436,10 +1438,6 @@ pub async fn execute_backup_pipeline_with_options(
         resumes_used = telemetry.as_ref().map(|t| t.resumes_used).unwrap_or(0),
         "Backup archive upload throughput recorded"
     );
-    if let Some(ref p) = opts.progress {
-        p.add_step_bytes(&["uploading"], stored_bytes);
-        p.add_step_bytes(&["verifying_remote"], stored_bytes);
-    }
     super::benchmark::save_backup_upload_speed(
         &cfg.data_dir,
         &cfg.storage,
@@ -1452,26 +1450,41 @@ pub async fn execute_backup_pipeline_with_options(
     if let Some(ref p) = opts.progress {
         p.set_phase("cleanup", Some(manifest.database_name.clone()));
     }
-    let remote_archive_size = file_size_with_retry(backend, &uploaded.archive_rel_path).await?;
-    let remote_manifest_size = file_size_with_retry(backend, &uploaded.manifest_rel_path).await?;
-    let remote_sidecar_ok = match (
-        uploaded.recovery_sidecar_rel_path.as_deref(),
-        manifest.recovery_sidecar.as_ref(),
-    ) {
-        (Some(sc_rel), Some(sc)) => {
-            file_size_with_retry(backend, sc_rel).await? == Some(sc.size_bytes)
+    let stored = async {
+        let archive_size = file_size_with_retry(backend, &uploaded.archive_rel_path).await?;
+        let manifest_size = file_size_with_retry(backend, &uploaded.manifest_rel_path).await?;
+        let is_sidecar_ok = match (
+            uploaded.recovery_sidecar_rel_path.as_deref(),
+            manifest.recovery_sidecar.as_ref(),
+        ) {
+            (Some(sc_rel), Some(sc)) => {
+                file_size_with_retry(backend, sc_rel).await? == Some(sc.size_bytes)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if archive_size != Some(manifest.archive_size_bytes)
+            || manifest_size.unwrap_or(0) == 0
+            || !is_sidecar_ok
+        {
+            return Err(PipelineError::RemoteVerificationFailed(
+                uploaded.archive_rel_path.clone(),
+            ));
         }
-        (None, None) => true,
-        _ => false,
-    };
-    if remote_archive_size != Some(manifest.archive_size_bytes)
-        || remote_manifest_size.unwrap_or(0) == 0
-        || !remote_sidecar_ok
-    {
-        return Err(PipelineError::RemoteVerificationFailed(
-            uploaded.archive_rel_path,
-        ));
+        Ok(())
     }
+    .await;
+    // The history shows an upload as done only once the storage confirmed the files.
+    if let Some(ref p) = opts.progress {
+        match stored {
+            Ok(()) => {
+                p.add_step_bytes(&[PHASE_UPLOADING], stored_bytes);
+                p.add_step_bytes(&[PHASE_VERIFYING_REMOTE], stored_bytes);
+            }
+            Err(ref err) => p.fail_step(UPLOAD_PHASES, &err.to_string()),
+        }
+    }
+    stored?;
     staging_guard.disarm();
     // Remove pending journal BEFORE staging directory so a crash between calls cannot wedge the LOG chain (#24).
     if pending_rec.is_some() {

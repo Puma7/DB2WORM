@@ -1004,6 +1004,10 @@ impl JobProgressHandle {
         self.with_recorder(|recorder| recorder.add_bytes(phases, bytes));
     }
 
+    pub(crate) fn fail_step(&self, phases: &[&str], error: &str) {
+        self.with_recorder(|recorder| recorder.fail_step(phases, error));
+    }
+
     pub(crate) fn set_encrypted(&self, encrypted: bool) {
         self.with_recorder(|recorder| recorder.set_encrypted(encrypted));
     }

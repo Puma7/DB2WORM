@@ -1,4 +1,8 @@
+use super::local_copy::stored_bytes;
 use super::*;
+use crate::run_profile::{
+    PHASE_LOCAL_COPY, PHASE_UPLOADING, PHASE_VERIFYING_REMOTE, UPLOAD_PHASES,
+};
 
 fn default_pending_archive_format() -> ArchiveFormat {
     ArchiveFormat::SevenZip
@@ -1501,6 +1505,13 @@ pub async fn replay_pending_uploads_filtered(
                 }
                 p.clear_transfer_progress();
                 p.set_protected_phase(None);
+                match upload_res {
+                    Ok(_) => {
+                        p.add_step_bytes(&[PHASE_UPLOADING], stored_bytes(&manifest));
+                        p.add_step_bytes(&[PHASE_VERIFYING_REMOTE], stored_bytes(&manifest));
+                    }
+                    Err(ref err) => p.fail_step(UPLOAD_PHASES, &err.to_string()),
+                }
             }
             let uploaded = upload_res?;
             manifest.worm_lock_until_utc = uploaded.published_worm_lock_until_utc;
@@ -1566,8 +1577,11 @@ pub async fn replay_pending_uploads_filtered(
         }
 
         // The upload just worked, so an emergency folder has nothing to do.
-        if let Some(target) = rec.local_copy.take().filter(|t| !t.only_on_failure)
-            && let Err(detail) = write_local_copy(
+        if let Some(target) = rec.local_copy.take().filter(|t| !t.only_on_failure) {
+            if let Some(p) = progress {
+                p.begin_side_step(PHASE_LOCAL_COPY);
+            }
+            let copied = write_local_copy(
                 cfg,
                 rec.staging_dir.parent(),
                 &target,
@@ -1576,17 +1590,25 @@ pub async fn replay_pending_uploads_filtered(
                 &manifest,
                 op_id,
             )
-            .await
-        {
-            if let Ok(cat) = catalog.lock() {
-                let _ = cat.record_audit_event(&AuditEvent::failure(
-                    op_id,
-                    "backup.local_copy_failed",
-                    "E_LOCAL_COPY",
-                    format!("{}: {detail}", manifest.database_name),
-                ));
+            .await;
+            if let Some(p) = progress {
+                p.end_step(PHASE_LOCAL_COPY);
+                match copied {
+                    Ok(_) => p.add_step_bytes(&[PHASE_LOCAL_COPY], stored_bytes(&manifest)),
+                    Err(ref err) => p.fail_step(&[PHASE_LOCAL_COPY], err),
+                }
             }
-            local_copy_errors.push((manifest.database_name.clone(), detail));
+            if let Err(detail) = copied {
+                if let Ok(cat) = catalog.lock() {
+                    let _ = cat.record_audit_event(&AuditEvent::failure(
+                        op_id,
+                        "backup.local_copy_failed",
+                        "E_LOCAL_COPY",
+                        format!("{}: {detail}", manifest.database_name),
+                    ));
+                }
+                local_copy_errors.push((manifest.database_name.clone(), detail));
+            }
         }
 
         // Remove pending journal BEFORE staging directory so a crash between calls leaves only

@@ -277,12 +277,7 @@ pub(super) async fn dashboard_handler(
         .into_iter()
         .map(|mut s| {
             s.worm_level = cfg.storage.shown_worm_level(s.worm_level);
-            let worm_badge_class = match s.worm_level {
-                WormProtectionLevel::Verified | WormProtectionLevel::Configured => "badge-ok",
-                WormProtectionLevel::SnapshotProtected => "badge-warn",
-                WormProtectionLevel::Standard => "badge-err",
-            }
-            .to_string();
+            let protection = protection_view(s.worm_level, deletion_check, on_sftp, locale);
             let eng_str = format!("{:?}", s.engine);
             let display_name = if name_counts
                 .get(&(
@@ -306,21 +301,9 @@ pub(super) async fn dashboard_handler(
                 latest_diff: time_cell(s.latest_diff_utc),
                 latest_log: time_cell(s.latest_log_utc),
                 recoverable_until: time_cell(s.recoverable_until_utc),
-                worm_label: match (s.worm_level, locale) {
-                    (WormProtectionLevel::Standard, Locale::De) if on_sftp => "Nicht geschützt",
-                    (WormProtectionLevel::Standard, Locale::En) if on_sftp => "Not protected",
-                    (WormProtectionLevel::Verified, Locale::De) => "Bestätigt",
-                    (WormProtectionLevel::Verified, Locale::En) => "Verified",
-                    (WormProtectionLevel::Configured, Locale::De) => "Eingerichtet",
-                    (WormProtectionLevel::Configured, Locale::En) => "Configured",
-                    (WormProtectionLevel::SnapshotProtected, Locale::De) => "Nur Snapshots",
-                    (WormProtectionLevel::SnapshotProtected, Locale::En) => "Snapshots only",
-                    (WormProtectionLevel::Standard, Locale::De) => "Nicht bestätigt",
-                    (WormProtectionLevel::Standard, Locale::En) => "Unconfirmed",
-                }
-                .to_string(),
-                worm_detail: s.worm_level.label(locale).to_string(),
-                worm_badge_class,
+                worm_label: protection.label,
+                worm_detail: protection.detail,
+                worm_badge_class: protection.badge_class.to_string(),
             }
         })
         .collect();
@@ -1476,6 +1459,58 @@ pub(super) async fn metrics_handler(
     }
 }
 
+struct ProtectionView {
+    label: String,
+    detail: String,
+    badge_class: &'static str,
+}
+
+/// Whether anyone could delete the backups of a database. That is a separate question from whether
+/// they succeeded, so only a protection known to fail is shown in red.
+fn protection_view(
+    level: WormProtectionLevel,
+    check: WormCheck,
+    on_sftp: bool,
+    locale: Locale,
+) -> ProtectionView {
+    let (badge_class, label) = match level {
+        WormProtectionLevel::Verified => ("badge-ok", say!(locale, "Bestätigt", "Verified")),
+        WormProtectionLevel::Configured => ("badge-ok", say!(locale, "Eingerichtet", "Configured")),
+        WormProtectionLevel::SnapshotProtected => (
+            "badge-warn",
+            say!(locale, "Nur Snapshots", "Snapshots only"),
+        ),
+        WormProtectionLevel::Standard if on_sftp || check == WormCheck::Unprotected => (
+            "badge-err",
+            say!(locale, "Nicht geschützt", "Not protected"),
+        ),
+        WormProtectionLevel::Standard => match check {
+            WormCheck::Running => ("badge-info", say!(locale, "Wird geprüft", "Being checked")),
+            WormCheck::Missing => (
+                "badge-warn",
+                say!(locale, "Noch nicht geprüft", "Not checked yet"),
+            ),
+            WormCheck::Fine | WormCheck::Unprotected => {
+                ("badge-warn", say!(locale, "Nicht bestätigt", "Unconfirmed"))
+            }
+        },
+    };
+    let detail = if level == WormProtectionLevel::Standard {
+        say!(
+            locale,
+            "Für mindestens eine dieser Sicherungen ist nicht bestätigt, dass der Speicher sie vor Löschen schützt. Ob die Sicherung geklappt hat, ist davon unabhängig.",
+            "For at least one of these backups it is not confirmed that the storage protects it from deletion. This does not mean that the backup failed."
+        )
+    } else {
+        level.label(locale).to_string()
+    };
+    ProtectionView {
+        label,
+        detail,
+        badge_class,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1511,5 +1546,30 @@ mod tests {
         assert!(start_steps(&cfg, true, Locale::En).is_empty());
         cfg.server.role = ServerRole::Hotspare;
         assert!(start_steps(&cfg, false, Locale::En).is_empty());
+    }
+
+    #[test]
+    fn only_a_protection_known_to_fail_is_red() {
+        let badge = |level, check, on_sftp| {
+            let view = protection_view(level, check, on_sftp, Locale::De);
+            (view.badge_class, view.label)
+        };
+        let expect = |class, label: &str| (class, label.to_string());
+        let open = WormProtectionLevel::Standard;
+        for (check, class, label) in [
+            (WormCheck::Unprotected, "badge-err", "Nicht geschützt"),
+            (WormCheck::Running, "badge-info", "Wird geprüft"),
+            (WormCheck::Missing, "badge-warn", "Noch nicht geprüft"),
+            (WormCheck::Fine, "badge-warn", "Nicht bestätigt"),
+        ] {
+            assert_eq!(badge(open, check, false), expect(class, label));
+        }
+        let sftp = badge(open, WormCheck::Fine, true);
+        assert_eq!(sftp, expect("badge-err", "Nicht geschützt"));
+        // What was confirmed for the stored backups stays true while a new check runs.
+        let verified = badge(WormProtectionLevel::Verified, WormCheck::Running, false);
+        assert_eq!(verified, expect("badge-ok", "Bestätigt"));
+        let detail = protection_view(open, WormCheck::Missing, false, Locale::En).detail;
+        assert!(detail.contains("does not mean that the backup failed"));
     }
 }

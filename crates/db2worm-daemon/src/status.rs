@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use db2worm_catalog::{CatalogBackupRow, CatalogStore, DatabaseSummary, RestoreTestRecord};
 use db2worm_core::{
-    ArchiveCodec, BackupKind, BackupManifest, DatabaseEngine, GIB, Locale, NetworkProfile,
-    WormProtectionLevel, source_id_key,
+    ArchiveCodec, BackupId, BackupKind, BackupManifest, DatabaseEngine, GIB, Locale,
+    NetworkProfile, WormProtectionLevel, source_id_key,
 };
 use serde::{Deserialize, Serialize};
 
@@ -141,6 +141,9 @@ fn read_watcher_status(path: &Path) -> Option<WatcherStatusSnapshot> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ChainGenerationSummary {
     pub full_backup_id: String,
+    /// Backups of this generation, the full backup first.
+    #[serde(skip)]
+    pub member_ids: Vec<BackupId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_id: Option<String>,
     pub full_created_utc: DateTime<Utc>,
@@ -484,6 +487,7 @@ pub fn build_database_chain_overview(
 
         out.push(ChainGenerationSummary {
             full_backup_id: full.backup_id.to_string(),
+            member_ids: group.iter().map(|r| r.manifest.backup_id).collect(),
             source_id: full
                 .source_id
                 .as_deref()

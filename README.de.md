@@ -94,7 +94,7 @@ Laufende und letzte Jobs stehen oben, 10 pro Seite. Mit **Neuere** und **Ältere
 Klicke einen echten Sicherungspunkt an (`FULL`, `DIFF`, `LOG` oder sekundengenau per `STOPAT`), DB2WORM prüft die vollständige Kette, und du startest die geführte Wiederherstellung in eine neue Datenbank. Das fertige Skript zum Selbstausführen ist einen Klick entfernt.
 
 <p align="center">
-  <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Zeitstrahl und geprüfte Kette der Wiederherstellung" width="100%" />
+  <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Wiederherstellen mit neuestem Stand und geprüfter Kette" width="100%" />
 </p>
 
 ### 5. Ersatzserver mit automatischem `DBCC CHECKDB` (`/standby`)

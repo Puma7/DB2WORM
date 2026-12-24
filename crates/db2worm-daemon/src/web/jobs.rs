@@ -803,9 +803,20 @@ pub(super) fn build_job_summary_views(
                 dest.push_str(&format!(" + {}{when}", local_cp.display()));
             }
             let schedule_label = describe_job_schedule(cfg, &j.schedule, locale);
-            let next_run_label =
-                next_job_run(&j.schedule, cfg.mode, full_act, cfg.schedule_clock(), now)
-                    .map_or_else(|| "—".to_string(), |t| clock.minute(t));
+            let next_of = |act| next_job_run(&j.schedule, cfg.mode, act, cfg.schedule_clock(), now);
+            let next_full = next_of(full_act);
+            let next_run_label = next_full.map_or_else(|| "—".to_string(), |t| clock.minute(t));
+            let next_any_label = [
+                ("FULL", next_full),
+                ("DIFF", next_of(ScheduledAction::Diff)),
+                ("LOG", next_of(ScheduledAction::Log)),
+            ]
+            .into_iter()
+            .filter_map(|(kind, at)| Some((kind, at?)))
+            .min_by_key(|(_, at)| *at)
+            .filter(|(kind, _)| j.enabled && *kind != "FULL")
+            .map(|(kind, at)| format!("{kind}, {}", clock.minute(at)))
+            .unwrap_or_default();
             let thread_tag = match j.compression.threads {
                 Some(t) => format!("{t}T"),
                 None => "Auto".to_string(),
@@ -872,6 +883,7 @@ pub(super) fn build_job_summary_views(
                 destination_label: dest,
                 schedule_label,
                 next_run_label,
+                next_any_label,
                 last_run,
                 compression_label,
                 options_label: flags.join(" · "),
