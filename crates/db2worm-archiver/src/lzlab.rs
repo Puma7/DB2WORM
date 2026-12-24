@@ -32,7 +32,7 @@ pub const LZLAB_EXPECTED_VERSION: &str = "0.7.2";
 /// Latest reviewed LZLab release version supported by DB2WORM.
 ///
 /// This release also ships inside the DB2WORM packages (`vendor/lzlab`).
-pub const LZLAB_LATEST_REVIEWED_VERSION: &str = "0.9.4";
+pub const LZLAB_LATEST_REVIEWED_VERSION: &str = "0.9.6";
 /// Exit-code schema version for LZLab `0.7.2` (`exit_codes = 1`, codes `0` and `2..=8`).
 pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// Reviewed `(version, cli, exit_codes)` contract allowlist accepted by DB2WORM:
@@ -43,9 +43,10 @@ pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// - `0.9.0`: CLI 4, Exit Schema 2 (`recovery` is a list, `LZLAB02` encryption for jobs with `encrypt = true`)
 /// - `0.9.3`: CLI 4, Exit Schema 2 (`cipher_auto`: takes the faster cipher on this machine)
 /// - `0.9.4`: CLI 4, Exit Schema 2 (new options for BLAKE3 repair data and `pack-delta` stay unused, older programs cannot read their files)
+/// - `0.9.6`: CLI 4, Exit Schema 2 (repairs scattered 4 KiB damage; `max_audit_threads=16`, DB2WORM keeps its limit of 6)
 ///
 /// Unreviewed versions or mismatched `(version, exit_codes)` pairs are rejected fail-closed.
-pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 7] = [
+pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 8] = [
     ("0.7.2", 3, 1),
     ("0.7.3", 3, 2),
     ("0.7.4", 3, 2),
@@ -53,6 +54,7 @@ pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 7] = [
     ("0.9.0", 4, 2),
     ("0.9.3", 4, 2),
     ("0.9.4", 4, 2),
+    ("0.9.6", 4, 2),
 ];
 /// Archive block methods required for LZ4 support in LZLab 0.7+.
 pub const LZLAB_LZ4_REQUIRED_METHODS: [u8; 4] = [0, 6, 7, 8];
@@ -464,7 +466,7 @@ impl LzLabCapabilities {
             });
         if !contract_allowed {
             return Err(LzLabError::ContractMismatch(format!(
-                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — supported: 0.7.2 to 0.7.5 (CLI 3) and 0.9.0, 0.9.3, 0.9.4 (CLI 4)",
+                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — supported: 0.7.2 to 0.7.5 (CLI 3) and 0.9.0, 0.9.3, 0.9.4, 0.9.6 (CLI 4)",
                 self.version, self.cli, self.exit_codes
             )));
         }
@@ -2754,6 +2756,14 @@ impl LzLabArchiver {
             .unwrap_or_else(recommended_auto_threads)
     }
 
+    /// Automatic verification threads: as many as for packing, up to the limit of the program and of
+    /// the setting. LZLab 0.9.6 takes up to 16, but more than 6 only cost memory and CPU time.
+    fn auto_audit_threads(&self, caps: &LzLabCapabilities) -> u8 {
+        self.pack_threads()
+            .min(caps.effective_max_audit_threads())
+            .min(LZLAB_MAX_AUDIT_THREADS)
+    }
+
     /// Verification threads for this program: the configured count (rejected if the program cannot
     /// use it) or as many as for packing. With a memory limit the automatic count is 1, the smallest
     /// working set; [`Self::fit_pack_threads`] raises it where `lzlab plan` can prove that more fits.
@@ -2766,7 +2776,7 @@ impl LzLabArchiver {
             ))),
             Some(t) => Ok(t),
             None if self.config.max_memory_mib.is_some() => Ok(1),
-            None => Ok(self.pack_threads().min(max)),
+            None => Ok(self.auto_audit_threads(caps)),
         }
     }
 
@@ -2786,7 +2796,7 @@ impl LzLabArchiver {
         let mut pack = self.pack_threads();
         let mut audit = self.audit_threads_for_caps(caps)?;
         if self.config.audit_threads.is_none() {
-            audit = pack.min(caps.effective_max_audit_threads());
+            audit = self.auto_audit_threads(caps);
         }
         loop {
             let mut cmd = self.build_base_command();
@@ -6126,6 +6136,15 @@ fn main() {
         let (_, caps) = arch.probe_capabilities().await.unwrap();
         assert!(!caps.supports_plain() && !caps.supports_utf16() && !caps.reports_pack_receipt());
         assert_eq!(arch.audit_threads_for_caps(&caps).unwrap(), 2);
+        let mut wide = caps.clone();
+        wide.max_audit_threads = Some(16);
+        let mut many = arch.clone();
+        many.config.max_threads = Some(16);
+        assert_eq!(
+            many.audit_threads_for_caps(&wide).unwrap(),
+            LZLAB_MAX_AUDIT_THREADS,
+            "the automatic count stays within the limit of the setting"
+        );
         let mut only_flag = caps.clone();
         only_flag.utf16 = true;
         assert!(!only_flag.supports_utf16(), "method 10 is required as well");
