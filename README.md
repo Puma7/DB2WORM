@@ -94,7 +94,7 @@ Running and recent runs come first, 10 per page. **Newer** and **Older** turn th
 Click any real recovery point (`FULL`, `DIFF`, `LOG`, or exact-second `STOPAT`) to verify the complete chain, then start the guided restore into a new database. The finished script for running it yourself is one click away.
 
 <p align="center">
-  <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Point-in-Time Restore Timeline and Verified Chain" width="100%" />
+  <img src="docs/assets/ui-restore-pitr.png" alt="DB2WORM Restore Page With the Newest State and the Verified Chain" width="100%" />
 </p>
 
 ### 5. Standby Server With Automatic `DBCC CHECKDB` (`/standby`)

@@ -1,11 +1,12 @@
 {% extends "base.html" %}
+{% import "time_cell.html" as cells %}
 {% block content %}
 <div class="card" id="runs">
   <div class="card-header">
     <div>
       <h2>{% if is_de %}Letzte Backups{% else %}Latest backups{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Wie lange jeder Schritt gedauert hat und wie stark der Server dabei ausgelastet war. Ein Klick auf den Start zeigt den Ablauf als Grafik.{% else %}How long each step took and how busy the server was. Click the start to see the run as a chart.{% endif %}
+        {% if is_de %}Wie lange jeder Schritt gedauert hat und wie stark der Server dabei ausgelastet war. „Hochladen“ geht zum Speicher, „Zweite Kopie“ in den Ordner auf diesem Server. Ein Klick auf den Start zeigt alle Schritte.{% else %}How long each step took and how busy the server was. “Upload” goes to the storage, “Second copy” to the folder on this server. Click the start to see all steps.{% endif %}
       </div>
     </div>
     <div class="toolbar-right">
@@ -31,6 +32,7 @@
           <th>{% if is_de %}Datenbank sichern{% else %}Database backup{% endif %}</th>
           <th>{% if is_de %}Packen &amp; verschlüsseln{% else %}Compress &amp; encrypt{% endif %}</th>
           <th>{% if is_de %}Hochladen{% else %}Upload{% endif %}</th>
+          <th>{% if is_de %}Zweite Kopie{% else %}Second copy{% endif %}</th>
           <th>{% if is_de %}CPU max.{% else %}CPU max{% endif %}</th>
           <th>{% if is_de %}RAM max.{% else %}RAM max{% endif %}</th>
         </tr>
@@ -45,7 +47,8 @@
           <td class="cell-nowrap"><strong>{{ run.total }}</strong></td>
           <td class="cell-nowrap">{{ run.backup }}</td>
           <td class="cell-nowrap">{{ run.pack }}</td>
-          <td class="cell-nowrap">{{ run.upload }}</td>
+          <td class="cell-nowrap">{% call cells::delivery_cell(run.upload) %}</td>
+          <td class="cell-nowrap">{% call cells::delivery_cell(run.copy) %}</td>
           <td class="cell-nowrap">{{ run.cpu_max }}</td>
           <td class="cell-nowrap">{{ run.mem_max }}</td>
         </tr>

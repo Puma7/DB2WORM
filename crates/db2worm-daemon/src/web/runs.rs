@@ -2,11 +2,11 @@
 
 use super::*;
 use crate::run_profile::{
-    LoadSample, LoadTotals, PHASE_BENCHMARK, PHASE_CHECKDB, PHASE_LZLAB_RECOMMEND,
-    PHASE_LZLAB_SELF_TEST, PHASE_PACKING_FILES, PHASE_PG_CHECK, PHASE_PROMOTING,
-    PHASE_RESTORE_DIFF, PHASE_RESTORE_FILES, PHASE_RESTORE_FINISH, PHASE_RESTORE_FULL,
-    PHASE_RESTORE_LOG, PHASE_SCANNING_FILES, PHASE_TEST_UPLOAD, PHASE_UPLOAD_BENCHMARK,
-    PHASE_WORM_PROBE, RunKind, RunProfile, RunStep,
+    LoadSample, LoadTotals, PHASE_BENCHMARK, PHASE_CHECKDB, PHASE_LOCAL_COPY,
+    PHASE_LZLAB_RECOMMEND, PHASE_LZLAB_SELF_TEST, PHASE_PACKING_FILES, PHASE_PG_CHECK,
+    PHASE_PROMOTING, PHASE_RESTORE_DIFF, PHASE_RESTORE_FILES, PHASE_RESTORE_FINISH,
+    PHASE_RESTORE_FULL, PHASE_RESTORE_LOG, PHASE_SCANNING_FILES, PHASE_TEST_UPLOAD,
+    PHASE_UPLOAD_BENCHMARK, PHASE_WORM_PROBE, RunKind, RunProfile, RunStep, UPLOAD_PHASES,
 };
 use crate::scheduler::ScheduledAction;
 use db2worm_restore::files::PHASE_WRITING_FILES;
@@ -25,7 +25,6 @@ const PACK_PHASES: &[&str] = &[
     "protecting",
     "auditing_parity",
 ];
-const UPLOAD_PHASES: &[&str] = &["uploading", "verifying_remote"];
 const DOWNLOAD_PHASES: &[&str] = &["reconstructing", "downloading"];
 const UNPACK_PHASES: &[&str] = &["verifying", "repairing", "extracting"];
 const RESTORE_PHASES: &[&str] = &[
@@ -53,7 +52,9 @@ pub(super) struct RunRowView {
     pub(super) total: String,
     pub(super) backup: String,
     pub(super) pack: String,
-    pub(super) upload: String,
+    pub(super) upload: DeliveryView,
+    /// The copy in a folder of this server.
+    pub(super) copy: DeliveryView,
     pub(super) download: String,
     pub(super) unpack: String,
     pub(super) restore: String,
@@ -62,9 +63,22 @@ pub(super) struct RunRowView {
     pub(super) mem_max: String,
 }
 
+/// Where a backup was stored, how long that took and whether it worked.
+pub(super) struct DeliveryView {
+    /// `–` when the run did not get that far or the job has no such target.
+    pub(super) duration: String,
+    /// Empty when the result is not known.
+    pub(super) state: String,
+    pub(super) state_class: &'static str,
+    /// Amount and speed, or what went wrong.
+    pub(super) detail: String,
+}
+
 struct StepRowView {
     database: String,
     label: String,
+    /// Empty when the step worked or was not checked.
+    error: String,
     started: String,
     /// `–` while the step runs.
     ended: String,
@@ -342,6 +356,60 @@ fn percent_of(part: u64, whole: u64) -> Option<f64> {
     (whole > 0).then(|| part as f64 * 100.0 / whole as f64)
 }
 
+/// Sums up the steps that bring the backups of a run to one target.
+fn delivery(profile: &RunProfile, phases: &[&str], locale: Locale) -> DeliveryView {
+    let steps: Vec<&RunStep> = profile
+        .steps
+        .iter()
+        .filter(|step| phases.contains(&step.phase.as_str()))
+        .collect();
+    let time = |step: &&RunStep| step.duration_ms(profile.duration_ms);
+    let ms: u64 = steps.iter().map(time).sum();
+    // Reading the archive back moves the same data again.
+    let transfers = || steps.iter().filter(|step| step.phase == phases[0]);
+    // Only a finished transfer has an amount.
+    let bytes: Option<u64> = transfers().map(|step| step.bytes).sum();
+    let amount = |bytes: u64| {
+        let speed = speed_label(bytes, transfers().map(time).sum(), locale);
+        format!("{} · {speed}", size_label(bytes, locale))
+    };
+    let failed: Vec<String> = steps
+        .iter()
+        .filter_map(|step| {
+            let error = step.error.as_deref()?;
+            Some(match step.database.as_deref() {
+                Some(database) => format!("{database}: {error}"),
+                None => error.to_string(),
+            })
+        })
+        .collect();
+    let is_active = profile.state == "running" && steps.iter().any(|step| step.end_ms.is_none());
+    let (state, state_class, detail) = if !failed.is_empty() {
+        let state = say!(locale, "Fehlgeschlagen", "Failed");
+        (state, "badge-err", failed.join(" · "))
+    } else if is_active {
+        (
+            say!(locale, "Läuft", "Running"),
+            "badge-info",
+            String::new(),
+        )
+    } else if let Some(bytes) = bytes.filter(|_| !steps.is_empty()) {
+        ("OK".to_string(), "badge-ok", amount(bytes))
+    } else {
+        (String::new(), "", String::new())
+    };
+    DeliveryView {
+        duration: match ms {
+            _ if steps.is_empty() => "–".to_string(),
+            0..100 => format!("< {} s", decimal(0.1, locale)),
+            _ => duration_label(ms, locale),
+        },
+        state,
+        state_class,
+        detail,
+    }
+}
+
 fn run_row(
     operation_id: &str,
     profile: &RunProfile,
@@ -381,7 +449,8 @@ fn run_row(
         total: duration_label(profile.duration_ms, locale),
         backup: time_in(BACKUP_PHASES),
         pack: time_in(PACK_PHASES),
-        upload: time_in(UPLOAD_PHASES),
+        upload: delivery(profile, UPLOAD_PHASES, locale),
+        copy: delivery(profile, &[PHASE_LOCAL_COPY], locale),
         download: time_in(DOWNLOAD_PHASES),
         unpack: time_in(UNPACK_PHASES),
         restore: time_in(RESTORE_PHASES),
@@ -453,6 +522,7 @@ pub(super) fn last_run_of_job(
 struct StepSum<'a> {
     database: Option<&'a str>,
     phase: &'a str,
+    error: Option<&'a str>,
     /// First start and last end; `None` while a step of this kind runs.
     start_ms: u64,
     end_ms: Option<u64>,
@@ -473,6 +543,7 @@ fn sum_steps(steps: &[RunStep], now_ms: u64) -> Vec<StepSum<'_>> {
                 sums.push(StepSum {
                     database,
                     phase: &step.phase,
+                    error: None,
                     start_ms: step.start_ms,
                     end_ms: step.end_ms,
                     duration_ms: 0,
@@ -485,12 +556,15 @@ fn sum_steps(steps: &[RunStep], now_ms: u64) -> Vec<StepSum<'_>> {
         sum.duration_ms += step.duration_ms(now_ms);
         sum.start_ms = sum.start_ms.min(step.start_ms);
         sum.end_ms = sum.end_ms.zip(step.end_ms).map(|(a, b)| a.max(b));
+        sum.error = sum.error.or(step.error.as_deref());
         if let Some(bytes) = step.bytes {
             sum.bytes = Some(sum.bytes.unwrap_or(0) + bytes);
         }
         sum.load.merge(&step.load);
     }
-    sums.retain(|sum| sum.duration_ms >= MIN_SHOWN_STEP_MS || sum.bytes.is_some());
+    sums.retain(|sum| {
+        sum.duration_ms >= MIN_SHOWN_STEP_MS || sum.bytes.is_some() || sum.error.is_some()
+    });
     sums
 }
 
@@ -513,6 +587,7 @@ fn step_row(
     StepRowView {
         database: sum.database.unwrap_or_default().to_string(),
         label: phase_label(sum.phase, profile.encrypted, locale),
+        error: sum.error.unwrap_or_default().to_string(),
         started: time(sum.start_ms),
         ended: match sum.end_ms {
             Some(ms) => time(ms),
@@ -770,6 +845,7 @@ mod unit_tests {
             start_ms,
             end_ms: Some(end_ms),
             bytes: None,
+            error: None,
             load: LoadTotals::default(),
         }
     }
@@ -816,6 +892,52 @@ mod unit_tests {
         run.state = "running".to_string();
         assert_eq!(row(&run), (started, "–".into()));
         assert_eq!(ended_label(&run, &clock), "–");
+    }
+
+    #[test]
+    fn upload_and_second_copy_show_their_own_result() {
+        let done = |phase: &str, start, end| RunStep {
+            bytes: Some(200_000_000),
+            ..step(phase, "shop", start, end)
+        };
+        let failed = |phase: &str, error: &str| RunStep {
+            error: Some(error.to_string()),
+            ..step(phase, "shop", 0, 20)
+        };
+        let view = |steps: Vec<RunStep>, phases| {
+            let v = delivery(&profile(steps), phases, Locale::De);
+            (v.duration, v.state, v.detail)
+        };
+        let copy: &[&str] = &[PHASE_LOCAL_COPY];
+        let expect = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+
+        let steps = vec![
+            done("uploading", 0, 2_000),
+            done("verifying_remote", 2_000, 3_000),
+            failed("local_copy", "Ordner voll"),
+        ];
+        let (duration, state, detail) = view(steps.clone(), UPLOAD_PHASES);
+        assert_eq!((duration.as_str(), state.as_str()), ("3,0 s", "OK"));
+        assert!(detail.ends_with("100,0 MB/s"), "{detail}");
+        assert_eq!(
+            view(steps, copy),
+            expect("< 0,1 s", "Fehlgeschlagen", "shop: Ordner voll")
+        );
+
+        // One failed database is enough, and an older run says nothing about the result.
+        let mixed = vec![done("local_copy", 0, 500), failed("local_copy", "weg")];
+        assert_eq!(view(mixed, copy).1, "Fehlgeschlagen");
+        assert_eq!(view(Vec::new(), copy), expect("–", "", ""));
+        let old = vec![step("uploading", "shop", 0, 2_000)];
+        assert_eq!(view(old, UPLOAD_PHASES), expect("2,0 s", "", ""));
+
+        let mut running = profile(vec![step("uploading", "shop", 0, 2_000)]);
+        running.state = "running".to_string();
+        running.steps[0].end_ms = None;
+        assert_eq!(
+            delivery(&running, UPLOAD_PHASES, Locale::En).state,
+            "Running"
+        );
     }
 
     #[test]

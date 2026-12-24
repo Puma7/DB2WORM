@@ -494,7 +494,7 @@ fn read_copies(database_dir: &Path) -> Vec<Copy> {
     copies
 }
 
-fn copy_bytes(manifest: &BackupManifest) -> u64 {
+pub(super) fn stored_bytes(manifest: &BackupManifest) -> u64 {
     let sidecar = manifest.recovery_sidecar.as_ref();
     manifest
         .archive_size_bytes
@@ -602,7 +602,7 @@ fn plan_cleanup(
         copies
             .iter()
             .filter(|(_, m)| !expired.contains(&m.backup_id))
-            .map(|(_, m)| copy_bytes(m))
+            .map(|(_, m)| stored_bytes(m))
             .sum()
     };
     let (full_days, diff_log_days) = target.limits();
@@ -635,9 +635,9 @@ fn plan_cleanup(
     for (_, m) in copies {
         if expired.contains(&m.backup_id) {
             cleanup.removed += 1;
-            cleanup.removed_bytes += copy_bytes(m);
+            cleanup.removed_bytes += stored_bytes(m);
         } else {
-            cleanup.keep(m, copy_bytes(m));
+            cleanup.keep(m, stored_bytes(m));
         }
     }
     cleanup.is_over_limit = max_bytes.is_some_and(|max| cleanup.kept_bytes > max);

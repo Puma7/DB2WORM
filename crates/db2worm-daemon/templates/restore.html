@@ -1,12 +1,41 @@
 {% extends "base.html" %}
 {% import "time_cell.html" as cells %}
+{% macro restore_chain(chain) %}
+<a class="restore-row{% if chain.is_open %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&stop_at={{ chain.until.stop_at }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if chain.is_open %} aria-current="true"{% endif %}>
+  <span class="restore-row-main"><strong>{% if is_de %}Vollsicherung{% else %}Full backup{% endif %} {{ chain.full.label }}</strong> <span class="muted">{{ chain.age }}</span></span>
+  {% if chain.later.is_empty() %}
+  <span class="restore-row-until muted">{% if is_de %}nur dieser Stand{% else %}only this state{% endif %}</span>
+  {% else %}
+  <span class="restore-row-until">+ {{ chain.later }}, {% if is_de %}bis{% else %}until{% endif %} {{ chain.until.label }}</span>
+  {% endif %}
+  {% if chain.has_gap %}<span class="badge badge-warn">{% if is_de %}danach fehlt eine Sicherung{% else %}a backup is missing after that{% endif %}</span>{% endif %}
+</a>
+{% if chain.is_open && !chain.later.is_empty() %}
+<div class="restore-points" id="restore-points">
+  <div class="restore-points-row">
+    <span class="restore-points-name">{% if is_de %}Voll und DIFF{% else %}Full and DIFF{% endif %}</span>
+    <span class="restore-points-list">
+      {% call restore_link(chain.full, "FULL ") %}
+      {% for p in chain.diffs %}{% call restore_link(p, "DIFF ") %}{% endfor %}
+    </span>
+  </div>
+  {% for hour in chain.log_hours %}
+  <div class="restore-points-row">
+    <span class="restore-points-name">LOG {{ hour.hour }}</span>
+    <span class="restore-points-list">{% for p in hour.logs %}{% call restore_link(p, "") %}{% endfor %}</span>
+  </div>
+  {% endfor %}
+  {% if chain.hidden_logs > 0 %}<p class="small muted">{% if is_de %}{{ chain.hidden_logs }} ältere LOG-Sicherungen sind nicht aufgeführt. Gib dafür unten einen genauen Zeitpunkt ein.{% else %}{{ chain.hidden_logs }} older LOG backups are not listed. Enter an exact time below to use them.{% endif %}</p>{% endif %}
+</div>
+{% endif %}
+{% endmacro %}
+{% macro restore_link(p, kind) %}<a class="restore-point{% if p.is_selected %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&stop_at={{ p.stop_at }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if p.is_selected %} aria-current="true"{% endif %}>{{ kind }}{{ p.label }}</a>{% endmacro %}
 {% block content %}
 <div class="card">
   <div class="card-header">
     <div>
-      <h2>{{ heading_restore }}</h2>
+      <h2>{% if is_de %}Wiederherstellen{% else %}Restore{% endif %}</h2>
       <div class="card-subtitle">
-        {% if is_de %}Wähle eine vorhandene Datenbank und einen echten Sicherungspunkt aus der Liste oder direkt auf dem Zeitstrahl.{% else %}Choose a backed-up database and select a real available recovery point from the list or clickable timeline.{% endif %}
         {% if is_de %}Hier holst du einen Stand einmalig zurück. Eine Kopie, die sich laufend selbst aktualisiert, richtest du unter{% else %}This brings back one state, once. For a copy that keeps itself up to date, see{% endif %} <a href="/standby?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Ersatzserver{% else %}Standby Server{% endif %}</a>{% if is_de %} ein{% endif %}.
         {% if is_de %}Dateien holst du unter{% else %}To restore files, see{% endif %} <a href="/files?lang={{ lang }}&theme={{ theme }}#file-restore">{% if is_de %}Dateien und Ordner{% else %}Files and Folders{% endif %}</a> {% if is_de %}zurück {% endif %}{% include "beta_badge.html" %}
       </div>
@@ -34,142 +63,78 @@
     <input type="hidden" name="lang" value="{{ lang }}" />
     <input type="hidden" name="theme" value="{{ theme }}" />
     <input type="hidden" id="engine_input" name="engine" value="{{ selected_engine }}" />
-    <div class="field-grid-2">
-      <div class="field">
-        <label class="field-label" for="db">
-          {% if is_de %}Datenbank auswählen{% else %}Select Database{% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Zeigt alle Datenbanken aus dem lokalen Katalog und deiner Konfiguration inklusive Anzahl vorhandener Sicherungen.{% else %}Lists all databases in the catalog and configuration with available backup counts.{% endif %}">?</span>
-        </label>
-        <select id="db" name="db" onchange="const opt=this.selectedOptions[0]; const ei=document.getElementById('engine_input'); if (ei) ei.value=(opt && opt.dataset.engine) || ''; document.getElementById('stop_at_select').value=''; this.form.submit();">
-          {% for opt in available_databases %}
-          <option value="{{ opt.name }}" data-engine="{{ opt.engine }}"{% if opt.selected %} selected{% endif %}>
-            {{ opt.name }} ({{ opt.engine }} · {% if opt.backup_count > 0 %}{{ opt.backup_count }} {% if is_de %}Backups, bis{% else %}backups, until{% endif %} {{ opt.recoverable_until }}{% else %}{% if is_de %}noch keine Backups{% else %}no backups yet{% endif %}{% endif %})
-          </option>
-          {% endfor %}
-        </select>
-      </div>
-
-      <div class="field">
-        <label class="field-label" for="stop_at_select">
-          {% if is_de %}Wiederherstellungspunkt (vorhandene Sicherungen){% else %}Recovery Point (Available Backups){% endif %}
-          <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Wähle einen real existierenden FULL-, DIFF- oder LOG-Zeitpunkt. 'Neuester intakter Stand' wählt automatisch den aktuellsten vollständig prüfbaren Stand.{% else %}Pick an actual recorded FULL, DIFF, or LOG backup timestamp. 'Latest intact point' automatically selects the newest verifiable recovery point.{% endif %}">?</span>
-        </label>
-        <select id="stop_at_select" name="stop_at" onchange="this.form.submit();">
-          <option value=""{% if stop_at.is_empty() %} selected{% endif %}>
-            {% if is_de %}Neuester intakter Stand{% else %}Latest intact recovery point{% endif %}{% if !latest_utc.is_empty() %} ({{ latest_utc }}){% endif %}
-          </option>
-          {% if has_custom_stop_at %}
-          <option value="{{ stop_at }}" selected>[STOPAT] {{ stop_at_label }}</option>
-          {% endif %}
-          {% for pt in recovery_points %}
-          <option value="{{ pt.timestamp_rfc3339 }}"{% if pt.selected %} selected{% endif %}>{{ pt.display_label }}</option>
-          {% endfor %}
-        </select>
-      </div>
-    </div>
-
-    {% if !timeline_points.is_empty() %}
-    <div class="sub-panel">
-      <div class="sub-panel-title">
-        <span>
-          {% if is_de %}Interaktiver Zeitstrahl (Klick wählt Zeitpunkt){% else %}Interactive Recovery Timeline (Click any point){% endif %}
-        </span>
-        <span class="small muted">
-          <span style="color:var(--accent);">●</span> FULL &nbsp;
-          <span style="color:var(--warn);">●</span> DIFF &nbsp;
-          <span style="color:var(--ok);">●</span> LOG
-        </span>
-      </div>
-      <div class="timeline-track">
-        <a class="tl-node {% if stop_at.is_empty() %}selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Neuesten vollständig wiederherstellbaren Stand wählen{% else %}Select latest intact recovery point{% endif %}">
-          {% if is_de %}★ Neuester Stand{% else %}★ Latest{% endif %}
-        </a>
-        {% for pt in timeline_points %}
-        <a class="tl-node {{ pt.kind_class }} {% if pt.selected %}selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&stop_at={{ pt.timestamp_url_encoded }}&lang={{ lang }}&theme={{ theme }}" data-tip="{{ pt.display_label }}">
-          <span class="tl-dot"></span>
-          <span>{{ pt.kind }}</span>
-          <span class="small">{{ pt.short_time }}</span>
-        </a>
+    <div class="field">
+      <label class="field-label" for="db">{% if is_de %}Datenbank{% else %}Database{% endif %}</label>
+      <select id="db" name="db" onchange="const opt=this.selectedOptions[0]; const ei=document.getElementById('engine_input'); if (ei) ei.value=(opt && opt.dataset.engine) || ''; this.form.submit();">
+        {% for opt in available_databases %}
+        <option value="{{ opt.name }}" data-engine="{{ opt.engine }}"{% if opt.selected %} selected{% endif %}>
+          {{ opt.name }} ({{ opt.engine }} · {% if opt.backup_count > 0 %}{{ opt.backup_count }} {% if is_de %}Backups, bis{% else %}backups, until{% endif %} {{ opt.recoverable_until }}{% else %}{% if is_de %}noch keine Backups{% else %}no backups yet{% endif %}{% endif %})
+        </option>
         {% endfor %}
-      </div>
+      </select>
     </div>
-    {% endif %}
+    <noscript><button type="submit">{% if is_de %}Anzeigen{% else %}Show{% endif %}</button></noscript>
+  </form>
 
-    {% if (!is_postgres || has_pg_pitr) && has_backups %}
-    <details style="margin-top:12px;"{% if has_custom_stop_at %} open{% endif %}>
-      <summary class="small muted" style="cursor:pointer; font-weight:600;">
-        {% if is_de %}Erweitert: Sekundengenauer STOPAT-/PITR-Zeitpunkt innerhalb des LOG-/WAL-Fensters (optional){% else %}Advanced: Exact-second STOPAT / PITR timestamp within the LOG / WAL window (optional){% endif %}
-      </summary>
-      <div class="sub-panel">
-        <div class="field-grid-2">
-          <div class="field">
-            <label class="field-label" for="stop_at_custom">
-              {% if is_de %}Genauer Zeitpunkt ({{ time_zone }}){% else %}Exact Point in Time ({{ time_zone }}){% endif %}
-              <span class="help-tip" tabindex="0" data-tip="{% if is_de %}Für sekundengenaue Point-in-Time Recovery zwischen zwei MS-SQL-Transaktionsprotokollen oder PostgreSQL-WAL-Segmenten (z. B. 1 Minute vor versehentlichem DELETE).{% else %}For second-accurate Point-in-Time Recovery between two MS SQL transaction logs or PostgreSQL physical PITR WAL segments (e.g., 1 minute before an accidental DELETE).{% endif %}">?</span>
-            </label>
-            <input id="stop_at_custom" type="{% if stop_at_input.is_empty() && !stop_at.is_empty() %}text{% else %}datetime-local{% endif %}" step="any" value="{% if stop_at_input.is_empty() %}{{ stop_at }}{% else %}{{ stop_at_input }}{% endif %}" placeholder="2026-12-17 14:42" />
-          </div>
-          <div class="field" style="justify-content:flex-end;">
-            <button type="button" class="btn-secondary" onclick="applyCustomStopAt()">
-              {% if is_de %}Mit diesem Zeitpunkt berechnen{% else %}Calculate with exact timestamp{% endif %}
-            </button>
-          </div>
-        </div>
-      </div>
+  {% if let Some(problem) = plan_problem %}
+  <div class="restore-result is-problem" id="restore-problem" role="alert">
+    <div class="restore-result-title">
+      <span class="badge badge-err">{% if is_de %}Nicht möglich{% else %}Not possible{% endif %}</span>
+      <strong>{{ problem.title }}</strong>
+    </div>
+    {% if !problem.help.is_empty() %}<p>{{ problem.help }}</p>{% endif %}
+    {% if let Some(best) = problem.instead %}
+    <a class="btn" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&stop_at={{ best.stop_at }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Stattdessen den Stand von {{ best.label }} nehmen{% else %}Use the state of {{ best.label }} instead{% endif %}</a>
+    {% endif %}
+    {% if !problem.details.is_empty() %}
+    <details class="advanced">
+      <summary>{% if is_de %}Technische Einzelheiten{% else %}Technical details{% endif %}</summary>
+      <p class="small mono">{{ problem.details }}</p>
     </details>
     {% endif %}
-
-    <div class="btn-row">
-      <button type="submit" data-tip="{% if is_de %}Berechnet die minimale, lückenlose Backup-Kette und generiert das Wiederherstellungsskript{% else %}Computes the verified minimal backup chain and renders the restore script{% endif %}">{{ btn_calculate }}</button>
-    </div>
-  </form>
-  {% endif %}
-
-  {% if !plan_error.is_empty() %}
-    <div class="alert alert-err" style="margin-top:16px;">
-      <strong>{{ plan_error }}</strong>
-    </div>
+  </div>
   {% endif %}
 
   {% if !plan_steps.is_empty() %}
-  <div style="margin-top:20px;">
-    <div class="card-header">
-      <div>
-        <h3>{{ heading_chain }} ({{ plan_steps.len() }} {% if is_de %}Dateien, abgedeckt bis{% else %}files, covered until{% endif %} {{ covered_until }})</h3>
-      </div>
+  <div class="restore-result" id="restore-plan">
+    <div class="restore-result-title">
       <span class="badge badge-ok">{% if is_de %}Kette vollständig{% else %}Chain Intact{% endif %}</span>
+      <strong>{% if stop_at.is_empty() %}{% if is_de %}Neuester Stand{% else %}Latest state{% endif %}{% else %}{% if is_de %}Gewählter Stand{% else %}Chosen state{% endif %}{% endif %}: {% if stop_at.is_empty() %}{{ covered_until }}{% else %}{{ stop_at_label }}{% endif %}</strong>
     </div>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr>
-            <th>#</th>
-            <th>{% if is_de %}Typ{% else %}Type{% endif %}</th>
-            <th>Start</th>
-            <th>{% if is_de %}Ende{% else %}End{% endif %}</th>
-            <th>{% if is_de %}Format / Parität{% else %}Codec / Parity{% endif %}</th>
-            <th>{% if is_de %}Archivdatei{% else %}Archive{% endif %}</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for step in plan_steps %}
-          <tr>
-            <td class="cell-nowrap">{{ loop.index }}</td>
-            <td class="cell-nowrap"><span class="badge badge-info">{{ step.kind }}</span></td>
-            <td class="cell-nowrap">{{ step.started }}</td>
-            <td class="cell-nowrap">{% call cells::time_cell(step.finished) %}</td>
-            <td class="cell-nowrap"><span class="badge badge-ok">{{ step.codec_badge }}</span></td>
-            <td class="cell-mono">{{ step.archive }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-
-    <div class="btn-row" style="margin-top:16px;">
+    <p>{% if is_de %}Dafür nötig: {{ plan_contents }}.{% else %}This needs: {{ plan_contents }}.{% endif %}</p>
+    <div class="btn-row">
       <a class="btn" id="restore-guided" href="/setup?wizard=disaster&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Jetzt wiederherstellen →{% else %}Restore Now →{% endif %}</a>
-      <span class="small muted">{% if is_de %}Ein Assistent führt dich durch die Schritte und schreibt zuerst in eine neue Datenbank.{% else %}A wizard guides you and restores into a new database first.{% endif %}</span>
+      <span class="small muted">{% if is_de %}Ein Assistent führt dich durch die Schritte, fragt Datenbank und Zeitpunkt noch einmal ab und schreibt zuerst in eine neue Datenbank.{% else %}A wizard guides you, asks for the database and the time again and restores into a new database first.{% endif %}</span>
     </div>
+    <details class="advanced" id="restore-files">
+      <summary>{% if is_de %}Dateien ansehen ({{ plan_steps.len() }}){% else %}Show the files ({{ plan_steps.len() }}){% endif %}</summary>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>{% if is_de %}Typ{% else %}Type{% endif %}</th>
+              <th>Start</th>
+              <th>{% if is_de %}Ende{% else %}End{% endif %}</th>
+              <th>{% if is_de %}Format / Parität{% else %}Codec / Parity{% endif %}</th>
+              <th>{% if is_de %}Archivdatei{% else %}Archive{% endif %}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for step in plan_steps %}
+            <tr>
+              <td class="cell-nowrap">{{ loop.index }}</td>
+              <td class="cell-nowrap"><span class="badge badge-info">{{ step.kind }}</span></td>
+              <td class="cell-nowrap">{{ step.started }}</td>
+              <td class="cell-nowrap">{% call cells::time_cell(step.finished) %}</td>
+              <td class="cell-nowrap"><span class="badge badge-ok">{{ step.codec_badge }}</span></td>
+              <td class="cell-mono">{{ step.archive }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </details>
     <details class="advanced">
       <summary>{% if is_de %}Erweitert: Skript zum Selbstausführen{% else %}Advanced: script to run yourself{% endif %}</summary>
       <button type="button" class="btn btn-secondary btn-sm" onclick="copyRestoreScript(this)" data-tip="{% if is_de %}Generiertes Skript in die Zwischenablage kopieren{% else %}Copy generated restore script to clipboard{% endif %}">
@@ -178,6 +143,38 @@
       <pre id="restore-script-preview">{{ sql_preview }}</pre>
     </details>
   </div>
+  {% endif %}
+
+  {% if !chains.is_empty() %}
+  <h3 class="restore-choose">{% if is_de %}Anderen Stand wählen{% else %}Choose another state{% endif %}</h3>
+  <div class="restore-chains" id="restore-chains">
+    <a class="restore-row{% if stop_at.is_empty() %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if stop_at.is_empty() %} aria-current="true"{% endif %}>
+      <span class="restore-row-main"><strong>{% if is_de %}Neuester Stand{% else %}Latest state{% endif %}</strong> <span class="muted">{% if is_de %}empfohlen{% else %}recommended{% endif %}</span></span>
+      <span class="restore-row-until">{{ latest_utc }}</span>
+    </a>
+    {% for chain in chains %}{% call restore_chain(chain) %}{% endfor %}
+  </div>
+  {% if !older_chains.is_empty() %}
+  <details class="advanced"{% for chain in older_chains %}{% if chain.is_open %} open{% endif %}{% endfor %}>
+    <summary>{% if is_de %}Ältere Vollsicherungen ({{ older_chains.len() }}){% else %}Older full backups ({{ older_chains.len() }}){% endif %}</summary>
+    <div class="restore-chains">{% for chain in older_chains %}{% call restore_chain(chain) %}{% endfor %}</div>
+  </details>
+  {% endif %}
+  {% if (!is_postgres || has_pg_pitr) && has_logs %}
+  <form method="get" action="/restore" class="restore-exact">
+    <input type="hidden" name="lang" value="{{ lang }}" />
+    <input type="hidden" name="theme" value="{{ theme }}" />
+    <input type="hidden" name="engine" value="{{ selected_engine }}" />
+    <input type="hidden" name="db" value="{{ selected_db }}" />
+    <div class="field">
+      <label class="field-label" for="stop_at_custom">{% if is_de %}Oder ein genauer Zeitpunkt ({{ time_zone }}){% else %}Or an exact time ({{ time_zone }}){% endif %}</label>
+      <input id="stop_at_custom" name="stop_at" type="{% if stop_at_input.is_empty() && !stop_at.is_empty() %}text{% else %}datetime-local{% endif %}" step="any" required value="{% if stop_at_input.is_empty() %}{{ stop_at }}{% else %}{{ stop_at_input }}{% endif %}" placeholder="2026-12-17 14:42" />
+      <span class="field-hint">{% if is_de %}Mit LOG-Sicherungen geht jede Sekunde, zum Beispiel eine Minute vor einem versehentlichen Löschen.{% else %}With LOG backups every second is possible, for example one minute before an accidental delete.{% endif %}</span>
+    </div>
+    <button type="submit" class="btn-secondary">{% if is_de %}Diesen Zeitpunkt prüfen{% else %}Check this time{% endif %}</button>
+  </form>
+  {% endif %}
+  {% endif %}
   {% endif %}
 </div>
 
@@ -244,21 +241,6 @@
 {% endif %}
 
 <script>
-  function applyCustomStopAt() {
-    const db = document.getElementById('db')?.value || '';
-    const engine = document.getElementById('engine_input')?.value || '';
-    const custom = (document.getElementById('stop_at_custom')?.value || '').trim();
-    const url = new URL(window.location.origin + '/restore');
-    url.searchParams.set('db', db);
-    if (engine) url.searchParams.set('engine', engine);
-    if (custom) url.searchParams.set('stop_at', custom);
-    url.searchParams.set('lang', '{{ lang }}');
-    const curTheme = typeof window.db2wormActiveTheme === 'function'
-      ? window.db2wormActiveTheme()
-      : (document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light');
-    url.searchParams.set('theme', curTheme);
-    window.location.href = url.toString();
-  }
   function copyRestoreScript(btn) {
     const text = document.getElementById('restore-script-preview')?.textContent || '';
     if (typeof window.db2wormCopyText === 'function') {

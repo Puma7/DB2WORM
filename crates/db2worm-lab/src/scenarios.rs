@@ -2993,18 +2993,30 @@ fn seed_runs(
         ("sql_backup", 0, 1_500_000),
         ("compressing", 1_500_000, 2_400_000),
         ("uploading", 2_400_000, 2_820_000),
+        ("local_copy", 2_400_000, 2_550_000),
     ];
     let restore = [
         ("downloading", 0, 420_000),
         ("restore_full", 420_000, 900_000),
     ];
-    for (action, kind, name, started, steps) in [
+    // The day before, the drive of the second copy was full.
+    let copy_error = "There is not enough space on the disk. (os error 112)";
+    for (action, kind, name, started, steps, copy_error) in [
         (
             "full_regular",
             "backup",
             job.name.as_str(),
             now - SEEDED_FULL_AGE,
             &backup[..],
+            None,
+        ),
+        (
+            "full_regular",
+            "backup",
+            job.name.as_str(),
+            now - SEEDED_FULL_AGE - Duration::days(1),
+            &backup[..],
+            Some(copy_error),
         ),
         (
             "restore_test",
@@ -3012,17 +3024,22 @@ fn seed_runs(
             "Disaster Restore (eazybusiness)",
             now - Duration::hours(30),
             &restore[..],
+            None,
         ),
     ] {
         let load = serde_json::json!({
             "measured_ms": 0, "cpu_ms": 0.0, "cpu_max": 0.0, "mem_max": 0,
             "disk_read_bytes": 0, "disk_write_bytes": 0, "net_in_bytes": 0, "net_out_bytes": 0
         });
+        let duration_ms = steps.iter().map(|(_, _, end)| *end).max();
         let steps: Vec<_> = steps
             .iter()
             .map(|(phase, start, end)| {
+                let error = copy_error.filter(|_| *phase == "local_copy");
+                let is_stored = matches!(*phase, "uploading" | "local_copy") && error.is_none();
                 serde_json::json!({
-                    "phase": phase, "database": "eazybusiness", "start_ms": start, "end_ms": end
+                    "phase": phase, "database": "eazybusiness", "start_ms": start, "end_ms": end,
+                    "bytes": is_stored.then_some(38 * GIB), "error": error
                 })
             })
             .collect();
@@ -3032,8 +3049,8 @@ fn seed_runs(
             "job_id": (kind == "backup").then_some(&job.id),
             "job_name": name,
             "started_at_utc": started,
-            "duration_ms": steps[steps.len() - 1]["end_ms"],
-            "state": "completed",
+            "duration_ms": duration_ms,
+            "state": if copy_error.is_some() { "failed" } else { "completed" },
             "encrypted": true,
             "memory_total": 64 * GIB,
             "load": load,

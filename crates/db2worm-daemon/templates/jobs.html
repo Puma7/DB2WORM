@@ -99,7 +99,8 @@
           <td>{% call cells::last_run_cell(j.last_run, is_de) %}</td>
           <td class="cell-wrap">
             <div class="small">{{ j.schedule_label }}</div>
-            <div class="small muted">{% if is_de %}Nächster:{% else %}Next:{% endif %} {{ j.next_run_label }}</div>
+            {% if !j.next_any_label.is_empty() %}<div class="small muted">{% if is_de %}Nächste Sicherung:{% else %}Next backup:{% endif %} {{ j.next_any_label }}</div>{% endif %}
+            <div class="small muted">{% if is_de %}Nächste Vollsicherung:{% else %}Next full backup:{% endif %} {{ j.next_run_label }}</div>
           </td>
           <td class="cell-wrap">
             <span class="badge badge-info">{{ j.compression_label }}</span>

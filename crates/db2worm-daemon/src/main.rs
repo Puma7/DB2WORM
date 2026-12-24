@@ -2975,7 +2975,7 @@ mod tests {
             .unwrap();
         assert!(removed.contains("entfernt (op="));
 
-        // Default GET /restore auto-selects first DB with backups and renders dropdown + interactive timeline!
+        // Default GET /restore auto-selects first DB with backups and lists its full backups.
         let auto_restore = client
             .get(format!("{base}/restore"))
             .send()
@@ -2985,8 +2985,8 @@ mod tests {
             .await
             .unwrap();
         assert!(auto_restore.contains(r#"id="db""#));
-        assert!(auto_restore.contains(r#"id="stop_at_select""#));
-        assert!(auto_restore.contains("tl-node"));
+        assert!(auto_restore.contains(r#"id="restore-chains""#));
+        assert!(auto_restore.contains(r#"id="restore-plan""#));
         assert!(auto_restore.contains("eazybusiness"));
 
         // POST /api/storage/test enforces CSRF, succeeds on local_path, and never leaks one-time SMB password!

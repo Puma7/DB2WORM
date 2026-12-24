@@ -8,7 +8,7 @@ use db2worm_catalog::{
     CatalogStore, ChainBreak, DatabaseSummary, PassedRestoreTest, RestoreTestRecord,
 };
 use db2worm_core::{
-    DatabaseEngine, Locale, NetworkProfile, WormProtectionLevel, is_system_database,
+    BackupKind, DatabaseEngine, Locale, NetworkProfile, WormProtectionLevel, is_system_database,
 };
 use db2worm_notify::{AlertState, Notifier};
 use db2worm_storage::NasVendorProfile;
@@ -288,7 +288,15 @@ pub fn judge_health(
     let reach = covered_until
         .map(|t| (true, t))
         .or(mirrored_until.map(|t| (false, t)));
-    let (headline, detail) = phrase(cfg, level, &findings, reach, now_utc, &clock, locale);
+    let (headline, detail) = phrase(
+        cfg,
+        level,
+        &findings,
+        reach,
+        latest_backup(facts.summaries),
+        now_utc,
+        locale,
+    );
     HealthVerdict {
         level,
         headline,
@@ -302,10 +310,11 @@ fn phrase(
     level: HealthLevel,
     findings: &[HealthFinding],
     reach: Option<(bool, DateTime<Utc>)>,
+    latest: Option<(BackupKind, DateTime<Utc>)>,
     now_utc: DateTime<Utc>,
-    clock: &DisplayClock,
     locale: Locale,
 ) -> (String, String) {
+    let clock = &cfg.display_clock(locale);
     let is_de = locale == Locale::De;
     let reach_text = reach.map(|(is_backup, t)| {
         let when = spoken_time(clock, t, now_utc, locale);
@@ -343,18 +352,40 @@ fn phrase(
             "Set up, waiting for the first backup".to_string()
         }
     });
-    let detail = compute_next_runs(cfg, now_utc)
-        .first()
-        .map(|run| {
-            let when = spoken_time(clock, run.next_run_utc, now_utc, locale);
-            if is_de {
-                format!("Nächste Sicherung: {when}.")
-            } else {
-                format!("Next backup: {when}.")
-            }
+    let last = latest.map(|(kind, t)| {
+        let when = spoken_time(clock, t, now_utc, locale);
+        let kind = kind.as_str();
+        if is_de {
+            format!("Letzte Sicherung: {kind}, {when}.")
+        } else {
+            format!("Last backup: {kind}, {when}.")
+        }
+    });
+    let next = compute_next_runs(cfg, now_utc).first().map(|run| {
+        let when = spoken_time(clock, run.next_run_utc, now_utc, locale);
+        if is_de {
+            format!("Nächste Sicherung: {when}.")
+        } else {
+            format!("Next backup: {when}.")
+        }
+    });
+    let detail: Vec<String> = last.into_iter().chain(next).collect();
+    (headline, detail.join(" "))
+}
+
+/// The newest backup of any database, so that a LOG shows up next to the last full backup.
+fn latest_backup(summaries: &[DatabaseSummary]) -> Option<(BackupKind, DateTime<Utc>)> {
+    summaries
+        .iter()
+        .flat_map(|s| {
+            [
+                (BackupKind::Full, s.latest_full_utc),
+                (BackupKind::Diff, s.latest_diff_utc),
+                (BackupKind::Log, s.latest_log_utc),
+            ]
         })
-        .unwrap_or_default();
-    (headline, detail)
+        .filter_map(|(kind, at)| Some((kind, at?)))
+        .max_by_key(|(_, at)| *at)
 }
 
 /// `06:12 Uhr`, `gestern, 22:05 Uhr` or `18.12.2026, 22:05 Uhr`.
@@ -1478,10 +1509,14 @@ mod tests {
         let verdict = fx.judge(&config(&["shop", "erp"]));
         assert_eq!(verdict.level, HealthLevel::Ok, "{verdict:?}");
         assert_eq!(verdict.headline, "Alles gesichert bis 11:45 Uhr");
-        assert!(verdict.detail.starts_with("Nächste Sicherung: "));
+        let (last, next) = verdict.detail.split_once(". ").unwrap();
+        assert_eq!(last, "Letzte Sicherung: LOG, 11:55 Uhr");
+        assert!(next.starts_with("Nächste Sicherung: "), "{next}");
         assert!(verdict.findings.is_empty());
         let en = judge_health(&config(&["shop", "erp"]), &fx.facts(), noon(), Locale::En);
         assert_eq!(en.headline, "Everything is backed up until 11:45 today");
+        assert!(en.detail.starts_with("Last backup: LOG, "), "{}", en.detail);
+        assert_eq!(latest_backup(&[]), None);
     }
 
     #[test]
