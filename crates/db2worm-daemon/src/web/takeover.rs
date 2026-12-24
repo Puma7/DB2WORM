@@ -212,6 +212,14 @@ fn check_view(db: &StandbyDbState, clock: &DisplayClock, locale: Locale) -> (&'s
                 "checked, no errors ({when})"
             ),
         ),
+        Some(false) if db.check_incomplete() => (
+            "badge-warn",
+            say!(
+                locale,
+                "Prüfung nicht beendet ({when})",
+                "check did not finish ({when})"
+            ),
+        ),
         Some(false) => (
             "badge-err",
             say!(

@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Fixed
+- **A Standby Server No Longer Asks to Switch to Production (`db2worm-daemon`):** A server with the role `hotspare` showed "Test mode" in the header and offered the switch to production, which then failed with "at least one enabled database target or backup job is required". The mode only controls own backups, and a standby server makes none. The header now says "Standby server", and the settings explain that nothing has to be switched. After a takeover the switch appears as soon as the server may make backups.
+- **An Interrupted Check Is Not Reported as Damage (`db2worm-daemon`):** If a check on the standby server could not run to the end, for example because SQL Server was restarted, alerts and pages called it a failed check with the code `E_CHECKDB_CORRUPTION`. They now say that the check did not finish and use `E_CHECKDB_INCOMPLETE`. Damage found by an earlier check stays reported until a check passes.
 - **No False LSN Gap When the Chain Only Ends Too Early (`db2worm-db-mssql`):** If the requested time was shortly after the newest log backup, the check reported a gap behind an older full backup, for example a test backup from before the switch to production. It now looks at the chain that reaches furthest and says up to when it covers. Real gaps are still reported.
 
 ## [1.0.0-rc.32] - 2026-12-24

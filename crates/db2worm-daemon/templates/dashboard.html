@@ -92,6 +92,7 @@
     </div>
     <div class="kpi-value">
       {% if hotspare_checkdb_state == "ok" %}{% if is_de %}Bestanden{% else %}Passed{% endif %}
+      {% else if hotspare_checkdb_state == "incomplete" %}{% if is_de %}Nicht beendet{% else %}Not finished{% endif %}
       {% else if hotspare_checkdb_state == "failed" %}{% if is_de %}Fehlgeschlagen{% else %}Failed{% endif %}
       {% else %}{% if is_de %}Noch nicht geprüft{% else %}Not yet verified{% endif %}{% endif %}
     </div>

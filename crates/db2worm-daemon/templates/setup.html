@@ -96,7 +96,7 @@
       </div>
     </div>
   </div>
-  {% if mode_label != "PRODUCTION" %}
+  {% if mode_label == "TEST" %}
   <div class="card next-step" id="hub-cutover">
     <div>
       <h2>{% if is_de %}Danach: vom Testbetrieb zum Produktivbetrieb{% else %}Next: from test to production{% endif %}</h2>

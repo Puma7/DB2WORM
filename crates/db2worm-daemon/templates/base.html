@@ -44,7 +44,13 @@
           <a class="version-link" id="app-version" href="/settings?lang={{ lang }}&theme={{ theme }}#section-updates"
              data-tip="{% if is_de %}Installierte Version. Klicken, um nach Updates zu suchen.{% else %}Installed version. Click to check for updates.{% endif %}">v{{ crate::web::APP_VERSION }}</a>
         </span>
-        {% if mode_label != "PRODUCTION" %}
+        {% if mode_label == "STANDBY" %}
+        <a class="badge mode-pill badge-info"
+           href="/standby?lang={{ lang }}&theme={{ theme }}"
+           data-tip="{% if is_de %}Dieser Server spielt die Sicherungen des Hauptservers ein und macht selbst keine. Klicken für den aktuellen Stand.{% else %}This server applies the backups of the main server and makes none itself. Click for its current state.{% endif %}">
+          {% if is_de %}Ersatzserver{% else %}Standby server{% endif %}
+        </a>
+        {% else if mode_label != "PRODUCTION" %}
         <a class="badge mode-pill badge-warn"
            href="/settings?lang={{ lang }}&theme={{ theme }}#section-cutover"
            data-tip="{% if is_de %}Sicherer Testbetrieb: nur Vollsicherungen, keine Störung anderer Backup-Programme. Klicken, um auf Produktivbetrieb umzuschalten.{% else %}Safe test mode: full backups only, no interference with other backup tools. Click to switch to production.{% endif %}">

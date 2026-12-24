@@ -1100,7 +1100,22 @@ pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Ve
             } else {
                 entries.iter().filter_map(|e| e.last_checkdb_utc).min()
             };
-            let (last_checkdb_badge_class, last_checkdb_label) = if any_checkdb_failed {
+            let only_incomplete = entries
+                .iter()
+                .all(|e| e.last_checkdb_passed != Some(false) || e.check_incomplete());
+            let (last_checkdb_badge_class, last_checkdb_label) = if any_checkdb_failed
+                && only_incomplete
+            {
+                let when = fmt_opt_time(&clock, last_checkdb_time);
+                (
+                    "badge-warn".to_string(),
+                    say!(
+                        locale,
+                        "CHECKDB nicht beendet ({when})",
+                        "CHECKDB did not finish ({when})"
+                    ),
+                )
+            } else if any_checkdb_failed {
                 (
                     "badge-err".to_string(),
                     match locale {

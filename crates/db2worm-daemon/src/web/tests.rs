@@ -4628,6 +4628,46 @@ async fn servers_page_shows_what_each_server_can_know() {
 }
 
 #[tokio::test]
+async fn a_standby_server_is_not_asked_to_switch_to_production() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let get = |path: &str| {
+        let url = format!("{base}{path}");
+        async move { reqwest::get(url).await.unwrap().text().await.unwrap() }
+    };
+    assert!(
+        get("/settings?lang=en")
+            .await
+            .contains("Activate Production Directly")
+    );
+    assert!(get("/setup?lang=en").await.contains("id=\"hub-cutover\""));
+
+    let mut cfg = state.config_snapshot();
+    cfg.server.role = ServerRole::Hotspare;
+    state.replace_config(cfg);
+    let settings = get("/settings?lang=en").await;
+    assert!(settings.contains("id=\"cutover-not-needed\""));
+    assert!(!settings.contains("Activate Production Directly"));
+    assert!(!settings.contains("Click to switch to production"));
+    assert!(!get("/setup?lang=en").await.contains("id=\"hub-cutover\""));
+
+    // A page opened earlier may still send the old form.
+    for (lang, expected) in [
+        ("en", "Nothing to switch here"),
+        ("de", "nichts umzuschalten"),
+    ] {
+        let refused = post_form(
+            &state,
+            format!("{base}/actions/cutover?lang={lang}"),
+            "direct_fresh_server=true&fresh_server_confirmed=true",
+        )
+        .await;
+        assert!(refused.contains(expected));
+    }
+    assert_eq!(state.config_snapshot().mode, OperatingMode::Test);
+    handle.abort();
+}
+
+#[tokio::test]
 async fn files_page_saves_runs_restores_and_deletes_a_job() {
     let (base, state, handle, dir) = spawn_test_web(None).await;
     let source = dir.path().join("images");

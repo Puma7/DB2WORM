@@ -4243,8 +4243,60 @@ async fn legacy_incremental_move_fallback_and_checkdb_recovery_clear_last_error(
         pg_after.last_error
     );
 
-    // Changing target DB invalidates inherited PG restore cursor even if attempt 1 fails (#65).
+    // Damage found earlier stays in the state and in the result, wherever the next check breaks off.
     *executor.inject_pg_err.lock().unwrap() = true;
+    let lost_dirs = HashMap::from([(pg_id, "DB2WORM/lost".to_string())]);
+    for (breaks_off, applied, dirs) in [
+        ("live restore", None, &pg_dirs),
+        ("isolated check", Some(pg_id.to_string()), &pg_dirs),
+        ("download", Some(pg_id.to_string()), &lost_dirs),
+    ] {
+        for (damage, code) in [
+            (
+                db2worm_db_postgres::AMCHECK_CORRUPTION,
+                "E_CHECKDB_CORRUPTION",
+            ),
+            ("connection closed", "E_CHECKDB_INCOMPLETE"),
+        ] {
+            let mut store = StandbyStateStore::default();
+            let mut prev = pg_after.clone();
+            prev.applied_backup_id = applied.clone();
+            prev.last_checkdb_passed = Some(false);
+            prev.last_checkdb_summary = Some(damage.to_string());
+            let run = execute_single_postgres_standby_db(
+                &pg_task,
+                std::slice::from_ref(&pg_m),
+                dirs,
+                "pgrec",
+                "pgrec",
+                "pgrec_sb",
+                Some(prev),
+                &mut store,
+                &data_dir,
+                &work_dir,
+                &backend,
+                None,
+                &catalog,
+                None,
+                &executor,
+                true,
+                Utc::now(),
+                OperationId::new(),
+            )
+            .await;
+            assert_eq!(run.checkdb_passed, Some(false), "{breaks_off}");
+            assert_eq!(run.failed_check_code(), code, "{breaks_off}: {run:?}");
+            assert!(!run.found_corruption(), "{breaks_off}");
+            let state = store.get("t-pgrec", "pgrec").unwrap();
+            assert_eq!(
+                state.check_incomplete(),
+                code == "E_CHECKDB_INCOMPLETE",
+                "{breaks_off}"
+            );
+        }
+    }
+
+    // Changing target DB invalidates inherited PG restore cursor even if attempt 1 fails (#65).
     let pg_rename_fail = execute_single_postgres_standby_db(
         &pg_task,
         std::slice::from_ref(&pg_m),
@@ -9130,4 +9182,62 @@ fn only_real_damage_counts_as_corruption() {
     assert!(result("pg_restore", None, Some(&postgres)).found_corruption());
     assert!(!result("waiting_to_retry", None, Some(&postgres)).found_corruption());
     assert!(!result("up_to_date", Some("disk full"), Some("disk full")).found_corruption());
+
+    let code = |text: &str| result("up_to_date", Some(text), Some(text)).failed_check_code();
+    assert_eq!(code(&mssql), "E_CHECKDB_CORRUPTION");
+    assert_eq!(code(&postgres), "E_CHECKDB_CORRUPTION");
+    assert_eq!(code("connection closed"), "E_CHECKDB_INCOMPLETE");
+}
+
+#[test]
+fn a_check_that_could_not_finish_says_nothing_about_damage() {
+    let mut state = StandbyDbState::empty("t", "erp", "erp", "erp", DatabaseEngine::MsSql);
+    assert!(!state.check_incomplete());
+    state.last_checkdb_passed = Some(false);
+    assert!(
+        !state.check_incomplete(),
+        "without a reason it stays failed"
+    );
+    let lost = super::executor::keep_known_damage(&state, "connection closed".to_string());
+    assert_eq!(lost, "connection closed");
+    state.last_checkdb_summary = Some(lost);
+    assert!(state.check_incomplete());
+
+    // Damage stays known until a check passes, however often one breaks off in between.
+    for damage in [
+        format!("{CORRUPTION_FOUND} on 'erp'"),
+        db2worm_db_postgres::AMCHECK_CORRUPTION.to_string(),
+        format!("{RESTORED_AND_CHECKED} 'erp' -> 'erp': 2 errors"),
+    ] {
+        state.last_checkdb_summary = Some(damage);
+        assert!(!state.check_incomplete());
+        for _ in 0..2 {
+            let text = super::executor::keep_known_damage(&state, "connection closed".to_string());
+            assert_eq!(text.matches(DAMAGE_STILL_OPEN).count(), 1);
+            state.last_checkdb_summary = Some(text);
+            assert!(!state.check_incomplete());
+        }
+    }
+    // It is no new finding, so it must not pause a mirror that the operator resumed.
+    let repeated = StandbyDbRunResult {
+        source_database: "erp".to_string(),
+        target_database: "erp".to_string(),
+        sync_action: "up_to_date".to_string(),
+        applied_steps: 0,
+        covered_until_utc: None,
+        checkdb_ran: true,
+        checkdb_passed: Some(false),
+        checkdb_summary: state.last_checkdb_summary.clone(),
+        error: None,
+    };
+    assert!(!repeated.found_corruption());
+    assert_eq!(repeated.failed_check_code(), "E_CHECKDB_CORRUPTION");
+
+    // The summary of a passed restore starts the same way as that of a failed one.
+    state.last_checkdb_summary = Some(format!("{RESTORED_AND_CHECKED} 'erp' -> 'erp': ok"));
+    state.last_checkdb_passed = Some(true);
+    assert_eq!(
+        super::executor::keep_known_damage(&state, "x".to_string()),
+        "x"
+    );
 }
