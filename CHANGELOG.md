@@ -5,6 +5,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **No False LSN Gap When the Chain Only Ends Too Early (`db2worm-db-mssql`):** If the requested time was shortly after the newest log backup, the check reported a gap behind an older full backup, for example a test backup from before the switch to production. It now looks at the chain that reaches furthest and says up to when it covers. Real gaps are still reported.
+
 ## [1.0.0-rc.32] - 2026-12-24
 
 ### Added
