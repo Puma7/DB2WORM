@@ -1213,6 +1213,57 @@ mod tests {
     }
 
     #[test]
+    fn reports_gap_of_newest_full_when_chains_reach_equally_far() {
+        let headers = vec![
+            hdr(
+                "old.bak",
+                BackupKind::Full,
+                100,
+                120,
+                utc(12, 0),
+                "g-old",
+                None,
+            ),
+            hdr(
+                "log1.trn",
+                BackupKind::Log,
+                120,
+                215,
+                utc(12, 10),
+                "g-l1",
+                None,
+            ),
+            hdr(
+                "new.bak",
+                BackupKind::Full,
+                210,
+                220,
+                utc(12, 10),
+                "g-new",
+                None,
+            ),
+            hdr(
+                "log3.trn",
+                BackupKind::Log,
+                270,
+                300,
+                utc(12, 20),
+                "g-l3",
+                None,
+            ),
+        ];
+
+        match resolve_restore_chain(&headers, None).unwrap_err() {
+            MsSqlError::LogGapDetected {
+                expected_lsn,
+                next_first_lsn,
+                ..
+            } => assert_eq!((expected_lsn, next_first_lsn), (220, 270)),
+            other => panic!("expected LogGapDetected, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn prefers_regular_full_over_copy_only_and_never_attaches_diff_to_copy_only() {
         let mut copy_only = hdr(
             "copy_only.bak",
