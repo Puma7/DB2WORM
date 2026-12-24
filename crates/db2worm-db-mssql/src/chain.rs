@@ -267,7 +267,7 @@ fn evaluate_candidate_chains<'a>(
     if fulls.is_empty() {
         return Err(MsSqlError::NoFullBackupFound);
     }
-    // Newest first so any reported gap comes from the newest FULL candidate.
+    // Newest first so the newest FULL wins when several chains reach equally far.
     fulls.sort_by_key(|a| std::cmp::Reverse(a.backup_finish_utc));
     for logs in logs_by_fork.values_mut() {
         logs.sort_by_key(|h| (h.first_lsn, h.last_lsn, h.backup_finish_utc));
@@ -312,7 +312,8 @@ fn evaluate_candidate_chains<'a>(
 /// - Evaluates both regular `FULL + DIFF` and `COPY_ONLY FULL` candidates so a newer `COPY_ONLY`
 ///   never discards an intact regular chain covering `target_utc` (#54).
 /// - Handles quiet-night empty transaction logs where `first_lsn == last_lsn == current_lsn`.
-/// - Explicitly fails with `MsSqlError::LogGapDetected` if no gap-free chain covers `target_utc` (or latest).
+/// - Fails with `MsSqlError::LogGapDetected` if a gap stops the chain that reaches furthest, and with
+///   `MsSqlError::TargetTimeNotCovered` if that chain is intact but ends before `target_utc`.
 pub fn resolve_restore_chain(
     headers: &[BackupHeaderInfo],
     target_utc: Option<DateTime<Utc>>,
@@ -342,16 +343,16 @@ pub fn resolve_restore_chain(
     };
 
     let mut best_intact: Option<ChainAttempt<'_>> = None;
-    let mut first_gap: Option<(u128, u128, String)> = None;
+    let mut furthest_gap: Option<(u128, u128, String)> = None;
     let mut best_covered = DateTime::<Utc>::MIN_UTC;
 
     evaluate_candidate_chains(candidates, limit, target_utc, |cand| {
-        if first_gap.is_none()
-            && let Some(ref g) = cand.gap
-        {
-            first_gap = Some(g.clone());
+        // Only the chain that reaches furthest explains why the target is out of reach. A gap behind an
+        // older FULL (e.g. a COPY_ONLY test backup) says nothing about the current chain.
+        if cand.covered_until_utc > best_covered {
+            best_covered = cand.covered_until_utc;
+            furthest_gap = cand.gap.clone();
         }
-        best_covered = best_covered.max(cand.covered_until_utc);
 
         if cand.gap.is_none() && target_utc.is_none_or(|req| cand.covered_until_utc >= req) {
             let better = match &best_intact {
@@ -387,8 +388,8 @@ pub fn resolve_restore_chain(
         return Ok(best.into_restore_plan());
     }
 
-    // No intact chain met the request: surface the most actionable failure from the newest candidate.
-    if let Some((expected_lsn, next_first_lsn, next_file)) = first_gap {
+    // No intact chain met the request: say what stops the chain that reaches furthest.
+    if let Some((expected_lsn, next_first_lsn, next_file)) = furthest_gap {
         return Err(MsSqlError::LogGapDetected {
             expected_lsn,
             next_first_lsn,
@@ -1122,6 +1123,93 @@ mod tests {
         let best_exact = resolve_best_reachable_chain(&headers, Some(utc(5, 0))).unwrap();
         assert!(best_exact.limitation.is_none());
         assert_eq!(best_exact.plan.stop_at_utc, Some(utc(5, 0)));
+    }
+
+    #[test]
+    fn gap_behind_older_copy_only_full_does_not_mask_intact_current_chain() {
+        // COPY_ONLY test backup, foreign LOG backups (LSN 120..200 unknown here), then the first
+        // regular FULL and its LOGs.
+        let mut test_full = hdr(
+            "test_full.bak",
+            BackupKind::Full,
+            100,
+            120,
+            utc(1, 0),
+            "g-test",
+            None,
+        );
+        test_full.is_copy_only = true;
+        let headers = vec![
+            test_full,
+            hdr(
+                "full.bak",
+                BackupKind::Full,
+                210,
+                220,
+                utc(12, 0),
+                "g-full",
+                None,
+            ),
+            hdr(
+                "log1.trn",
+                BackupKind::Log,
+                200,
+                260,
+                utc(12, 10),
+                "g-l1",
+                None,
+            ),
+            hdr(
+                "log2.trn",
+                BackupKind::Log,
+                260,
+                310,
+                utc(12, 20),
+                "g-l2",
+                None,
+            ),
+        ];
+
+        let latest = resolve_restore_chain(&headers, None).unwrap();
+        assert_eq!(latest.covered_until_utc, utc(12, 20));
+        assert_eq!(latest.steps.len(), 3);
+
+        // Just past the newest LOG: the chain is intact, it only ends too early.
+        match resolve_restore_chain(&headers, Some(utc(12, 21))).unwrap_err() {
+            MsSqlError::TargetTimeNotCovered {
+                covered_until,
+                requested,
+            } => {
+                assert_eq!(covered_until, utc(12, 20).to_rfc3339());
+                assert_eq!(requested, utc(12, 21).to_rfc3339());
+            }
+            other => panic!("expected TargetTimeNotCovered, got {other:?}"),
+        }
+
+        // Between the test backup and the regular FULL the gap is real and still reported.
+        match resolve_restore_chain(&headers, Some(utc(6, 0))).unwrap_err() {
+            MsSqlError::LogGapDetected {
+                expected_lsn,
+                next_first_lsn,
+                next_file,
+            } => {
+                assert_eq!((expected_lsn, next_first_lsn), (120, 200));
+                assert_eq!(next_file, "log1.trn");
+            }
+            other => panic!("expected LogGapDetected, got {other:?}"),
+        }
+
+        // A gap in the current chain is reported with its own LSNs, not those of the test backup.
+        let mut broken = headers;
+        broken[3].first_lsn = 270;
+        match resolve_restore_chain(&broken, Some(utc(12, 21))).unwrap_err() {
+            MsSqlError::LogGapDetected {
+                expected_lsn,
+                next_first_lsn,
+                ..
+            } => assert_eq!((expected_lsn, next_first_lsn), (260, 270)),
+            other => panic!("expected LogGapDetected, got {other:?}"),
+        }
     }
 
     #[test]
