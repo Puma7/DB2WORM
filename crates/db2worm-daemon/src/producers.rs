@@ -733,19 +733,16 @@ impl PostgresBackupProducer {
                 "DB2WORM_DB_PASSWORD",
             )
         };
-        let mut pg_cfg = PgConfig::new(
+        Ok(PgConfig::new(
             self.target.host.clone(),
             self.target.port.unwrap_or(DEFAULT_POSTGRES_PORT),
             user,
             pw,
-        );
-        if !self.options.encrypt_connection {
-            pg_cfg.ssl_mode = "disable".to_string();
-        } else if self.target.ca_cert_path.is_some() {
-            pg_cfg.ssl_mode = "verify-ca".to_string();
-        }
-        pg_cfg.ca_cert_path = self.target.ca_cert_path.clone();
-        Ok(pg_cfg)
+        )
+        .with_tls(
+            self.options.encrypt_connection,
+            self.target.ca_cert_path.clone(),
+        ))
     }
 }
 
@@ -851,7 +848,7 @@ impl BackupProducer for PostgresBackupProducer {
         }
 
         if is_physical {
-            let base_dir = staging_dir.join("basebackup");
+            let base_dir = staging_dir.join(crate::pipeline::PG_BASEBACKUP_DIR);
             std::fs::create_dir_all(&base_dir)?;
             run_basebackup_and_verify(&pg_cfg, &base_dir)
                 .await
@@ -2460,10 +2457,12 @@ mod tests {
             PgDatabaseInfo {
                 name: "app".to_string(),
                 size_bytes: 10 * GIB,
+                accepts_connections: true,
             },
             PgDatabaseInfo {
                 name: "analytics".to_string(),
                 size_bytes: 90 * GIB,
+                accepts_connections: true,
             },
         ];
         // Physical cluster label (`pg_cluster`) uses live cluster size even when not in `dbs`

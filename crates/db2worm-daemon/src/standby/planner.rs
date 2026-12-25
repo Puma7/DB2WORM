@@ -717,6 +717,13 @@ pub fn standby_task_is_due(
         return false;
     }
     let last_recorded_sync = entries.iter().filter_map(|e| e.last_sync_utc).max();
+    // Every run touches all databases it still finds backups of. An older entry belongs to a database
+    // that is gone, and no run would ever check it.
+    let is_left_behind = |e: &StandbyDbState| {
+        e.last_sync_utc
+            .zip(last_recorded_sync)
+            .is_some_and(|(own, newest)| newest - own > chrono::Duration::days(2))
+    };
     let effective_last_sync = match (last_dispatched_utc, last_recorded_sync) {
         (Some(a), Some(b)) => Some(a.max(b)),
         (Some(a), None) => Some(a),
@@ -743,6 +750,7 @@ pub fn standby_task_is_due(
             && (entries.is_empty()
                 || entries.iter().any(|e| {
                     e.promoted_at_utc.is_none()
+                        && !is_left_behind(e)
                         && e.last_attempted_checkdb_utc
                             .or(e.last_checkdb_utc)
                             .is_none_or(|t| !covers_checkdb_slot(clock.to_wall(t), slot))

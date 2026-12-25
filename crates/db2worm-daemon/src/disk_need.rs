@@ -118,6 +118,7 @@ fn databases_of_server(
         .into_iter()
         .filter(|s| {
             s.engine == server.engine
+                && !db2worm_core::is_system_database(s.engine, &s.database_name)
                 && s.source_id.as_deref().is_some_and(|source| {
                     source
                         .trim()
@@ -210,7 +211,6 @@ pub fn copy_folder_need(
     benchmarks: &[crate::CompressionBenchmarkRecord],
 ) -> Option<CopyFolderNeed> {
     let target = job
-        .options
         .local_copy_target()
         .filter(|target| !target.only_on_failure)?;
     let days = target.retention_days.filter(|d| *d > 0)?;
@@ -264,7 +264,7 @@ pub(crate) fn copied_databases(cfg: &DaemonConfig, job: &BackupJobConfig) -> Vec
         DatabaseSelectionMode::Selected => job.selected_databases.clone(),
         // The catalog does not know databases whose backups never reached the storage.
         DatabaseSelectionMode::AllNonSystem => {
-            let Some(target) = job.options.local_copy_target() else {
+            let Some(target) = job.local_copy_target() else {
                 return Vec::new();
             };
             let server = conn.to_database_target("", &job.options);
@@ -295,7 +295,7 @@ pub(crate) fn copied_databases(cfg: &DaemonConfig, job: &BackupJobConfig) -> Vec
 /// The cloud service that gets readable database contents, because the copy is not encrypted.
 #[must_use]
 pub fn unencrypted_cloud_copy(job: &BackupJobConfig) -> Option<&'static str> {
-    let target = job.options.local_copy_target()?;
+    let target = job.local_copy_target()?;
     (!job.compression.encrypt)
         .then(|| cloud_sync_service(&target.root.to_string_lossy()))
         .flatten()

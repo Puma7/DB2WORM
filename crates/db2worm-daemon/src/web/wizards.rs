@@ -5,6 +5,13 @@ pub(super) fn clean_opt(v: Option<String>) -> Option<String> {
     v.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// A typed password as it is: blanks at its ends belong to it.
+fn password_once(typed: Option<String>) -> Option<SecretString> {
+    typed
+        .filter(|s| !s.trim().is_empty())
+        .map(SecretString::new)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct WizardRecoveryPoint {
     /// Local time for the restore-time field.
@@ -465,6 +472,8 @@ pub(super) struct WizardDoctorRequest {
     pub(super) s3_region: Option<String>,
     pub(super) s3_bucket: Option<String>,
     pub(super) s3_ca_cert_path: Option<String>,
+    pub(super) s3_access_key_once: Option<String>,
+    pub(super) s3_secret_key_once: Option<String>,
     #[serde(flatten)]
     pub(super) sftp: sftp::SftpInput,
     pub(super) local_path: Option<String>,
@@ -614,20 +623,23 @@ pub(super) async fn wizard_doctor_handler(
     }
 
     // Anti-exfiltration guard (#92) for unsaved storage endpoints (SMB / S3).
-    let same_smb = draft
-        .storage
-        .smb_unc
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-    let same_s3 = draft
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    let same_way = crate::pipeline::keeps_transport_protection(&draft, &saved_cfg);
+    let same_smb = same_way
+        && draft
+            .storage
+            .smb_unc
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_s3 = same_way
+        && draft
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         && draft
             .storage
             .s3_bucket
@@ -649,28 +661,32 @@ pub(super) async fn wizard_doctor_handler(
             .as_deref()
             .is_some_and(|s| !s.trim().is_empty())
         {
+            let env_name = |configured: &Option<String>, default: &str| {
+                configured
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(default)
+                    .to_string()
+            };
+            let ak_env = env_name(&draft.storage.s3_access_key_env, "DB2WORM_S3_ACCESS_KEY");
+            let sk_env = env_name(&draft.storage.s3_secret_key_env, "DB2WORM_S3_SECRET_KEY");
+            let once = clean_opt(req.s3_access_key_once).zip(clean_opt(req.s3_secret_key_once));
             if !same_s3 {
-                let ak_env = draft
-                    .storage
-                    .s3_access_key_env
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("DB2WORM_S3_ACCESS_KEY")
-                    .to_string();
-                let sk_env = draft
-                    .storage
-                    .s3_secret_key_env
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or("DB2WORM_S3_SECRET_KEY")
-                    .to_string();
-                opts.blocked_stored_keys.insert(ak_env);
-                opts.blocked_stored_keys.insert(sk_env);
-                opts.storage_exfil_block_reason = Some(say!(
-                    ui_locale,
-                    "Das S3-Ziel ist noch nicht gespeichert. Speichere es zuerst, dann nutzt die Prüfung die gespeicherten Schlüssel (#92).",
-                    "S3 target differs from saved configuration — save storage settings first before testing with stored S3 keys (#92)."
-                ));
+                opts.blocked_stored_keys.insert(ak_env.clone());
+                opts.blocked_stored_keys.insert(sk_env.clone());
+                if once.is_none() {
+                    opts.storage_exfil_block_reason = Some(say!(
+                        ui_locale,
+                        "Das S3-Ziel ist noch nicht gespeichert. Gib in Schritt 3 Access Key und Secret Key ein und prüfe dann erneut (#92).",
+                        "S3 target differs from saved configuration — enter the access key and secret key in step 3, then check again (#92)."
+                    ));
+                }
+            }
+            if let Some((access_key, secret_key)) = once {
+                opts.secret_overrides
+                    .insert(ak_env, SecretString::new(access_key));
+                opts.secret_overrides
+                    .insert(sk_env, SecretString::new(secret_key));
             }
         } else if draft.storage.kind() == StorageKind::Sftp {
             if let Err(problem) =
@@ -1123,7 +1139,9 @@ pub(super) fn wizard_storage_matches_saved(
     candidate: &DaemonConfig,
     saved: &DaemonConfig,
 ) -> (bool, bool) {
-    let same_kind = |kind| saved.storage.kind() == kind && candidate.storage.kind() == kind;
+    let same_way = crate::pipeline::keeps_transport_protection(candidate, saved);
+    let same_kind =
+        |kind| same_way && saved.storage.kind() == kind && candidate.storage.kind() == kind;
     let same_smb = same_kind(StorageKind::Smb)
         && candidate
             .storage
@@ -1187,12 +1205,7 @@ pub(super) async fn wizard_reconstruct_handler(
     // Anti-exfiltration guard (#92): never send stored vault/env SMB or S3 credentials to an unsaved target!
     let (same_smb, same_s3) = wizard_storage_matches_saved(&scan_cfg, &saved_cfg);
 
-    let pw_once = req
-        .smb_password_once
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(SecretString::new);
+    let pw_once = password_once(req.smb_password_once);
     let s3_ak_once = clean_opt(req.s3_access_key_once).map(SecretString::new);
     let s3_sk_once = clean_opt(req.s3_secret_key_once).map(SecretString::new);
     let s3_keys_once = match (s3_ak_once.as_ref(), s3_sk_once.as_ref()) {
@@ -1402,7 +1415,10 @@ pub(super) async fn wizard_reconstruct_handler(
             .into_response()
         }
         Err(err) => {
-            let safe = redact_secret(&err.to_string(), smb_pw.as_ref());
+            let mut safe = sftp::redact_login(&err.to_string(), sftp_once.as_ref());
+            for secret in [&smb_pw, &s3_ak_once, &s3_sk_once] {
+                safe = redact_secret(&safe, secret.as_ref());
+            }
             Json(WizardReconstructResponse {
                 ok: false,
                 summary: say!(
@@ -2479,32 +2495,34 @@ pub(super) async fn wizard_apply_hotspare_handler(
     let poll_interval_minutes = req.poll_interval_minutes.unwrap_or(10).clamp(1, 1440);
     let checkdb_hour_utc = req.checkdb_hour_utc.map(|h| h.min(23));
     let task_id = wizard_hotspare_task_id(&candidate, &conn_id);
-    let new_task = RestoreMirrorTaskConfig {
-        id: task_id.clone(),
-        name: format!("Hotspare Mirror ({})", candidate.server.server_name),
-        enabled: true,
-        source_job_id: None,
-        source_worm_subdir: candidate.storage.subdir.clone(),
-        source_database,
-        target_connection_id: conn_id,
-        target_database_name,
-        restore_mode: mode,
-        relocate_data_dir: None,
-        overwrite_existing: true,
-        run_after_backup: candidate.server.role == ServerRole::Combined,
-        poll_interval_minutes,
-        verify_checkdb: true,
-        checkdb_hour_utc,
-        pause_on_corruption: false,
-    };
-    if let Some(slot) = candidate
+    let run_after_backup = candidate.server.role == ServerRole::Combined;
+    let source_worm_subdir = candidate.storage.subdir.clone();
+    let known = candidate
         .restore_tasks
-        .iter_mut()
-        .find(|t| t.id.eq_ignore_ascii_case(&task_id))
-    {
-        *slot = new_task;
-    } else {
-        candidate.restore_tasks.push(new_task);
+        .iter()
+        .position(|t| t.id.eq_ignore_ascii_case(&task_id));
+    let index = known.unwrap_or_else(|| {
+        candidate.restore_tasks.push(RestoreMirrorTaskConfig {
+            id: task_id.clone(),
+            name: format!("Hotspare Mirror ({})", candidate.server.server_name),
+            overwrite_existing: true,
+            verify_checkdb: true,
+            ..Default::default()
+        });
+        candidate.restore_tasks.len() - 1
+    });
+    // Whatever the wizard does not ask for stays as the operator set it on the standby page.
+    let task = &mut candidate.restore_tasks[index];
+    task.enabled = true;
+    task.source_worm_subdir = source_worm_subdir;
+    task.source_database = source_database;
+    task.target_connection_id = conn_id;
+    task.target_database_name = target_database_name;
+    task.restore_mode = mode;
+    task.run_after_backup = run_after_backup;
+    task.poll_interval_minutes = poll_interval_minutes;
+    if checkdb_hour_utc.is_some() || known.is_none() {
+        task.checkdb_hour_utc = checkdb_hour_utc;
     }
 
     if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
@@ -3483,7 +3501,7 @@ pub(super) async fn wizard_disaster_execute_handler(
         .into_response();
     }
 
-    let smb_once = clean_opt(req.smb_password_once).map(SecretString::new);
+    let smb_once = password_once(req.smb_password_once);
     let s3_ak_once = clean_opt(req.s3_access_key_once).map(SecretString::new);
     let s3_sk_once = clean_opt(req.s3_secret_key_once).map(SecretString::new);
     let s3_keys_once = match (s3_ak_once, s3_sk_once) {
@@ -3499,7 +3517,7 @@ pub(super) async fn wizard_disaster_execute_handler(
         }
         (None, None) => None,
     };
-    let arch_once = clean_opt(req.archive_password_once).map(SecretString::new);
+    let arch_once = password_once(req.archive_password_once);
 
     // Anti-exfiltration guard (#92): never send stored vault/env SMB or S3 credentials to an unsaved target!
     let (same_smb, same_s3) = wizard_storage_matches_saved(&exec_cfg, &cfg);

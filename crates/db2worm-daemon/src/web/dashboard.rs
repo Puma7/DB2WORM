@@ -25,6 +25,7 @@ pub(super) async fn dashboard_handler(
         worm_proj,
         host,
         sb_state,
+        sb_error,
         known_databases,
         lzl_health,
         connections,
@@ -43,7 +44,7 @@ pub(super) async fn dashboard_handler(
                     // Backups on an earlier target do not protect the databases on this one. The
                     // restore page still lists them.
                     st_bg.cached_database_summaries(&cat, target_scope),
-                    cat.list_forecast_samples_since(since_epoch)
+                    cat.list_forecast_samples_since(since_epoch, target_scope)
                         .unwrap_or_default(),
                     cat.active_storage_totals_for_target(target_scope)
                         .unwrap_or((0, 0)),
@@ -67,7 +68,10 @@ pub(super) async fn dashboard_handler(
                 )
             };
         let host = st_bg.cached_host_health_snapshot(&cfg_bg);
-        let sb_state = StandbyStateStore::load(&cfg_bg.data_dir);
+        let (sb_state, sb_error) = match StandbyStateStore::load_checked(&cfg_bg.data_dir) {
+            Ok(state) => (state, None),
+            Err(err) => (StandbyStateStore::default(), Some(err)),
+        };
         let known_databases = KnownDatabases::load(&cfg_bg.data_dir);
         let lzl_health = LzlHealth::load(&cfg_bg.data_dir);
         let connections = build_connection_views(&cfg_bg);
@@ -87,6 +91,7 @@ pub(super) async fn dashboard_handler(
             worm_proj,
             host,
             sb_state,
+            sb_error,
             known_databases,
             lzl_health,
             connections,
@@ -109,6 +114,7 @@ pub(super) async fn dashboard_handler(
             estimate_daemon_worm_locked_space(&cfg, None, None, &[]),
             state.cached_host_health_snapshot(&cfg),
             StandbyStateStore::default(),
+            None,
             KnownDatabases::default(),
             LzlHealth::default(),
             Vec::new(),
@@ -136,6 +142,7 @@ pub(super) async fn dashboard_handler(
             summaries: &summaries,
             alerts: &alerts,
             standby: &sb_state,
+            standby_state_error: sb_error.as_deref(),
             known_databases: &known_databases,
             lzl: &lzl_health,
             last_restore_test: last_test.as_ref(),
@@ -178,33 +185,42 @@ pub(super) async fn dashboard_handler(
             (key, s)
         })
         .collect();
-    for configured in cfg.databases.iter().filter(|d| d.enabled) {
-        let eng_key = format!("{:?}", configured.engine);
-        let db_key = db2worm_core::db_name_key(configured.engine, &configured.name);
-        if !summary_by_key
-            .keys()
-            .any(|(e, n, _)| e == &eng_key && n == &db_key)
-        {
-            summary_by_key.insert(
-                (eng_key, db_key, String::new()),
-                db2worm_catalog::DatabaseSummary {
-                    database_name: configured.name.clone(),
-                    engine: configured.engine,
-                    source_id: None,
-                    latest_full_utc: None,
-                    latest_diff_utc: None,
-                    latest_log_utc: None,
-                    latest_uploaded_utc: None,
-                    recoverable_until_utc: None,
-                    backup_count: 0,
-                    total_archive_bytes: 0,
-                    worm_level: WormProtectionLevel::Standard,
-                    worm_lock_until_utc: None,
-                    pg_physical_pitr: false,
-                    chain_break: None,
-                },
-            );
+    // Another server may have a database of the same name. Only old backups have no source.
+    let mut add_uncovered = |target: &DatabaseTargetConfig| {
+        let engine = target.engine;
+        let eng_key = format!("{engine:?}");
+        let db_key = db2worm_core::db_name_key(engine, &target.name);
+        let source = db2worm_core::source_id_key(
+            engine,
+            &crate::producers::build_source_id(target, &target.name),
+        );
+        if summary_by_key.keys().any(|(e, n, known)| {
+            e == &eng_key && n == &db_key && (known.is_empty() || known == &source)
+        }) {
+            return;
         }
+        summary_by_key.insert(
+            (eng_key, db_key, source),
+            db2worm_catalog::DatabaseSummary {
+                database_name: target.name.clone(),
+                engine,
+                source_id: None,
+                latest_full_utc: None,
+                latest_diff_utc: None,
+                latest_log_utc: None,
+                latest_uploaded_utc: None,
+                recoverable_until_utc: None,
+                backup_count: 0,
+                total_archive_bytes: 0,
+                worm_level: WormProtectionLevel::Standard,
+                worm_lock_until_utc: None,
+                pg_physical_pitr: false,
+                chain_break: None,
+            },
+        );
+    };
+    for configured in cfg.databases.iter().filter(|d| d.enabled) {
+        add_uncovered(configured);
     }
     // Also surface explicitly selected databases from enabled `[[jobs]]` so uncovered job DBs
     // are never hidden from the table (#40).
@@ -219,36 +235,9 @@ pub(super) async fn dashboard_handler(
         else {
             continue;
         };
-        let eng_key = format!("{:?}", conn.engine);
-        for db_name in &job.selected_databases {
-            let trimmed = db_name.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let db_key = db2worm_core::db_name_key(conn.engine, trimmed);
-            if !summary_by_key
-                .keys()
-                .any(|(e, n, _)| e == &eng_key && n == &db_key)
-            {
-                summary_by_key.insert(
-                    (eng_key.clone(), db_key, String::new()),
-                    db2worm_catalog::DatabaseSummary {
-                        database_name: trimmed.to_string(),
-                        engine: conn.engine,
-                        source_id: None,
-                        latest_full_utc: None,
-                        latest_diff_utc: None,
-                        latest_log_utc: None,
-                        latest_uploaded_utc: None,
-                        recoverable_until_utc: None,
-                        backup_count: 0,
-                        total_archive_bytes: 0,
-                        worm_level: WormProtectionLevel::Standard,
-                        worm_lock_until_utc: None,
-                        pg_physical_pitr: false,
-                        chain_break: None,
-                    },
-                );
+        for name in job.selected_databases.iter().map(|n| n.trim()) {
+            if !name.is_empty() {
+                add_uncovered(&conn.to_database_target(name, &job.options));
             }
         }
     }
@@ -296,6 +285,7 @@ pub(super) async fn dashboard_handler(
             DbRowView {
                 name_url: percent_encode_query_value(&s.database_name),
                 engine_url: eng_str,
+                source_url: percent_encode_query_value(s.source_id.as_deref().unwrap_or_default()),
                 name: display_name,
                 latest_full: time_cell(s.latest_full_utc),
                 latest_diff: time_cell(s.latest_diff_utc),
@@ -373,13 +363,7 @@ pub(super) async fn dashboard_handler(
     } else if cfg.jobs.iter().any(|j| j.enabled) {
         let mut earliest: Option<(chrono::DateTime<Utc>, String, RestoreTestTargetKind)> = None;
         for job in cfg.jobs.iter().filter(|j| j.enabled) {
-            if let Some(ts) = next_job_run(
-                &job.schedule,
-                cfg.mode,
-                ScheduledAction::RestoreTest,
-                cfg.schedule_clock(),
-                now_utc,
-            ) {
+            if let Some(ts) = job.next_run(&cfg, ScheduledAction::RestoreTest, now_utc) {
                 let target_kind = describe_restore_test_target(&cfg, Some(job));
                 if earliest.as_ref().is_none_or(|(prev, _, _)| ts < *prev) {
                     earliest = Some((ts, job.name.clone(), target_kind));
@@ -1330,7 +1314,7 @@ async fn export_recovery_sheet_inner(
     let rendered_res = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let cat = st.catalog.lock().unwrap_or_else(|p| p.into_inner());
         let doc = generate_recovery_sheet(&cfg, &st.config_path, Some(&cat), now, locale);
-        if let Some(err) = doc.catalog_error {
+        if let Some(err) = doc.catalog_error.as_ref().or(doc.vault_error.as_ref()) {
             return Err(format!(
                 "Refusing to export incomplete recovery sheet: {err}"
             ));

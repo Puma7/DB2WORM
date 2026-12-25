@@ -1186,8 +1186,20 @@ impl CommandRun {
         kind: run_profile::RunKind,
         name: Option<String>,
     ) -> Self {
-        let recorder = RunRecorder::start(action, kind, None, name.clone());
-        let mut status = BackgroundJobStatus::new_queued(op_id, action, None, name, false);
+        Self::start_job(op_id, action, kind, None, name)
+    }
+
+    /// Like [`Self::start`], for a backup job: its pages find the run by the ID.
+    #[must_use]
+    pub fn start_job(
+        op_id: OperationId,
+        action: ScheduledAction,
+        kind: run_profile::RunKind,
+        id: Option<String>,
+        name: Option<String>,
+    ) -> Self {
+        let recorder = RunRecorder::start(action, kind, id.clone(), name.clone());
+        let mut status = BackgroundJobStatus::new_queued(op_id, action, id, name, false);
         status.recorder = Some(Arc::clone(&recorder));
         Self {
             jobs: Arc::new(Mutex::new(HashMap::from([(op_id.to_string(), status)]))),
@@ -1365,7 +1377,8 @@ struct RunningCountGuard {
     queued_keys: Arc<Mutex<HashMap<String, OperationId>>>,
     active_non_overlap_keys: Arc<Mutex<HashMap<String, OperationId>>>,
     cancel_handles: Arc<Mutex<HashMap<String, JobCancelHandle>>>,
-    active_standby_tasks: Arc<Mutex<HashSet<String>>>,
+    /// A sync and a manual check of the same mirror can wait or run at the same time.
+    active_standby_tasks: Arc<Mutex<HashSet<(String, OperationId)>>>,
     op_id: OperationId,
     dedup_key: String,
     non_overlap_key: Option<String>,
@@ -1405,7 +1418,7 @@ impl Drop for RunningCountGuard {
             self.active_standby_tasks
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .remove(sb_key);
+                .remove(&(sb_key.clone(), self.op_id));
         }
         if !self.completed {
             let mut g = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
@@ -1484,7 +1497,8 @@ pub struct JobCoordinator {
     queued_keys: Arc<Mutex<HashMap<String, OperationId>>>,
     active_non_overlap_keys: Arc<Mutex<HashMap<String, OperationId>>>,
     cancel_handles: Arc<Mutex<HashMap<String, JobCancelHandle>>>,
-    active_standby_tasks: Arc<Mutex<HashSet<String>>>,
+    /// A sync and a manual check of the same mirror can wait or run at the same time.
+    active_standby_tasks: Arc<Mutex<HashSet<(String, OperationId)>>>,
     last_standby_dispatched: Arc<Mutex<HashMap<String, DateTime<Utc>>>>,
     last_tick_utc: Mutex<Option<DateTime<Utc>>>,
     running_count: Arc<AtomicUsize>,
@@ -1567,7 +1581,8 @@ impl JobCoordinator {
         self.active_standby_tasks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .contains(&key)
+            .iter()
+            .any(|(active, _)| *active == key)
     }
 
     pub fn record_standby_dispatch(&self, task_id: &str, now: DateTime<Utc>) {
@@ -1891,7 +1906,7 @@ impl JobCoordinator {
             self.active_standby_tasks
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(sb_key.clone());
+                .insert((sb_key.clone(), op_id));
         }
         RunningCountGuard {
             counter: Arc::clone(&self.running_count),
@@ -1979,7 +1994,15 @@ impl JobCoordinator {
         }
     }
 
-    fn mark_running(&self, op_id: OperationId, dedup_key: &str, catalog: &Mutex<CatalogStore>) {
+    /// Returns `false` when the job was cancelled while it left the queue. It must not run then: its
+    /// overlap protection is already released.
+    #[must_use]
+    fn mark_running(
+        &self,
+        op_id: OperationId,
+        dedup_key: &str,
+        catalog: &Mutex<CatalogStore>,
+    ) -> bool {
         {
             let mut q = self.queued_keys.lock().unwrap_or_else(|p| p.into_inner());
             if q.get(dedup_key).copied() == Some(op_id) {
@@ -1989,6 +2012,9 @@ impl JobCoordinator {
         let started_detail = {
             let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(entry) = jobs.get_mut(&op_id.to_string()) {
+                if entry.finished_at_utc.is_some() {
+                    return false;
+                }
                 let now = Utc::now();
                 entry.state = "running".to_string();
                 // Until here it was the time at which the job began to wait.
@@ -2027,6 +2053,7 @@ impl JobCoordinator {
                 format!("{label} ({action:?}) started"),
             ));
         }
+        true
     }
 
     fn mark_cancelled_before_start(&self, op_id: OperationId, action: ScheduledAction) {
@@ -2234,9 +2261,13 @@ impl JobCoordinator {
                 run_guard.mark_completed();
                 return;
             }
-            state
+            if !state
                 .coordinator
-                .mark_running(op_id, &dedup_key, &state.catalog);
+                .mark_running(op_id, &dedup_key, &state.catalog)
+            {
+                run_guard.mark_completed();
+                return;
+            }
             let cfg_snap = state.config_snapshot();
             let opts = JobExecutionOptions {
                 operation_id: Some(op_id),
@@ -2370,9 +2401,13 @@ impl JobCoordinator {
                 run_guard.mark_completed();
                 return;
             }
-            state
+            if !state
                 .coordinator
-                .mark_running(op_id, &dedup_key, &state.catalog);
+                .mark_running(op_id, &dedup_key, &state.catalog)
+            {
+                run_guard.mark_completed();
+                return;
+            }
             let cfg_snap = state.config_snapshot();
             let real_sample = matches!(
                 action,
@@ -2532,9 +2567,13 @@ impl JobCoordinator {
                 run_guard.mark_completed();
                 return;
             }
-            state
+            if !state
                 .coordinator
-                .mark_running(op_id, &dedup_key, &state.catalog);
+                .mark_running(op_id, &dedup_key, &state.catalog)
+            {
+                run_guard.mark_completed();
+                return;
+            }
             progress.set_phase("reconstructing", Some(req.target_database.clone()));
             progress.set_current_db(Some(req.target_database.clone()), 0, 1);
             let mut cfg_snap = state.config_snapshot();
@@ -2560,6 +2599,7 @@ impl JobCoordinator {
                                 .map(str::trim)
                                 .zip(cfg_snap.storage.s3_bucket.as_deref().map(str::trim))
                                 .is_some_and(|(a, b)| !a.is_empty() && a == b)
+                            && ov.storage.s3_ca_cert_path == cfg_snap.storage.s3_ca_cert_path
                     } else {
                         ov.storage
                             .smb_unc
@@ -2710,9 +2750,13 @@ impl JobCoordinator {
                 run_guard.mark_completed();
                 return;
             }
-            state
+            if !state
                 .coordinator
-                .mark_running(op_id, &dedup_key, &state.catalog);
+                .mark_running(op_id, &dedup_key, &state.catalog)
+            {
+                run_guard.mark_completed();
+                return;
+            }
             progress.set_phase("reconstructing", None);
             let cfg_snap = state.config_snapshot();
             let sb_summary = execute_standby_mirror_task_with_progress(
@@ -2827,10 +2871,10 @@ impl JobCoordinator {
                 state.coordinator.mark_aborted_on_shutdown(op_id, action);
             } else if cancel_handle.is_cancelled() {
                 state.coordinator.mark_cancelled_before_start(op_id, action);
-            } else {
-                state
-                    .coordinator
-                    .mark_running(op_id, &dedup_key, &state.catalog);
+            } else if state
+                .coordinator
+                .mark_running(op_id, &dedup_key, &state.catalog)
+            {
                 let summary = task_fn(Arc::clone(&state), op_id, progress).await;
                 state
                     .coordinator
@@ -2888,9 +2932,13 @@ impl JobCoordinator {
                 run_guard.mark_completed();
                 return;
             }
-            state
+            if !state
                 .coordinator
-                .mark_running(op_id, &dedup_key, &state.catalog);
+                .mark_running(op_id, &dedup_key, &state.catalog)
+            {
+                run_guard.mark_completed();
+                return;
+            }
             match RunKind::of(action, &dedup_key) {
                 RunKind::Benchmark => progress.set_phase(run_profile::PHASE_BENCHMARK, None),
                 RunKind::Catalog => progress.set_phase("reconstructing", None),
@@ -2997,9 +3045,13 @@ impl JobCoordinator {
                 run_guard.mark_completed();
                 return;
             }
-            state
+            if !state
                 .coordinator
-                .mark_running(op_id, &dedup_key, &state.catalog);
+                .mark_running(op_id, &dedup_key, &state.catalog)
+            {
+                run_guard.mark_completed();
+                return;
+            }
             let summary = task_fn(Arc::clone(&state), op_id, progress).await;
             state
                 .coordinator
@@ -3098,7 +3150,8 @@ pub fn validate_bind_addr_for_profile(
 }
 
 const SCHEDULER_WATERMARK_FILE: &str = "scheduler_watermark.json";
-const SCHEDULER_CATCHUP_MAX_HOURS: i64 = 24;
+/// The schedule itself decides how far back each kind of backup is made up.
+const SCHEDULER_CATCHUP_MAX_DAYS: i64 = jobs::MISSED_FULL_DAYS;
 
 /// A smaller backward clock step pauses the scheduler until the clock has caught up, which avoids
 /// duplicate runs. After a larger one, a few repeated backups are better than hours without any.
@@ -3270,7 +3323,7 @@ pub(crate) fn load_scheduler_watermark(
             return None;
         }
     };
-    let min_allowed = now - chrono::Duration::hours(SCHEDULER_CATCHUP_MAX_HOURS);
+    let min_allowed = now - chrono::Duration::days(SCHEDULER_CATCHUP_MAX_DAYS);
     if parsed.last_evaluated_utc <= now {
         Some(parsed.last_evaluated_utc.max(min_allowed))
     } else {
@@ -3460,6 +3513,8 @@ pub async fn run_daemon_server_with_ready(
     let prune_state = Arc::clone(&state);
     tokio::spawn(async move {
         let _exec_guard = prune_state.coordinator.lanes().exclusive().await;
+        // A failover catches up outside the lanes and keeps its files in the same folders.
+        let _standby_guard = standby::STANDBY_LOCK.lock().await;
         let prune_state_blocking = Arc::clone(&prune_state);
         let _ = tokio::task::spawn_blocking(move || {
             let cleaned = cleanup_stale_staging_dirs(&cleanup_data_dir, &custom_staging_roots);
@@ -3589,6 +3644,11 @@ pub async fn run_daemon_server_with_ready(
                         for job in cfg_snap.jobs.iter().filter(|j| j.enabled) {
                             let job_actions = due_job_runs(&job.schedule, cfg_snap.mode, clock, last_evaluated, now);
                             for action in job_actions {
+                                if matches!(action, ScheduledAction::Diff | ScheduledAction::Log)
+                                    && !job.takes_diff_and_log(&cfg_snap)
+                                {
+                                    continue;
+                                }
                                 info!(job_id = %job.id, job_name = %job.name, ?action, "Dispatching scheduled named backup job via JobCoordinator");
                                 dispatch_scheduled_run(
                                     &sched_state,
@@ -3811,11 +3871,10 @@ mod watermark_tests {
         let loaded = load_scheduler_watermark(dir.path(), now).unwrap();
         assert_eq!(loaded, two_hours_ago);
 
-        // Downtime longer than 24h must cap catch-up lookback to now - 24h (#67).
-        let five_days_ago = now - chrono::Duration::days(5);
-        save_scheduler_watermark(dir.path(), five_days_ago).unwrap();
+        // A long pause counts for a month at most (#67).
+        save_scheduler_watermark(dir.path(), now - chrono::Duration::days(90)).unwrap();
         let capped = load_scheduler_watermark(dir.path(), now).unwrap();
-        assert_eq!(capped, now - chrono::Duration::hours(24));
+        assert_eq!(capped, now - chrono::Duration::days(31));
 
         // Corrupt JSON recovers safely to None.
         std::fs::write(dir.path().join(SCHEDULER_WATERMARK_FILE), b"{corrupt").unwrap();
@@ -3940,6 +3999,39 @@ mod watermark_tests {
     }
 
     #[test]
+    fn a_job_cancelled_while_it_leaves_the_queue_does_not_start() {
+        let coord = JobCoordinator::new();
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        let op_id = OperationId::new();
+        let action = ScheduledAction::FullRegular;
+        coord.record_job_entry(
+            op_id,
+            BackgroundJobStatus::new_queued(op_id, action, None, None, true),
+        );
+        let _guard =
+            coord.make_run_guard(op_id, "x".to_string(), None, None, JobCancelHandle::new());
+        let outcome = coord.cancel_job(&op_id.to_string(), &catalog);
+        assert_eq!(outcome, CancelJobOutcome::CancelledImmediately);
+        assert!(!coord.mark_running(op_id, "x", &catalog));
+        assert_eq!(coord.list_jobs_snapshot(1).jobs[0].state, "cancelled");
+    }
+
+    #[test]
+    fn a_mirror_stays_active_until_its_last_run_ends() {
+        let coord = JobCoordinator::new();
+        let start = |key: &str| {
+            let task = Some("mirror".to_string());
+            let handle = JobCancelHandle::new();
+            coord.make_run_guard(OperationId::new(), key.to_string(), None, task, handle)
+        };
+        let (sync, check) = (start("sync"), start("check"));
+        drop(sync);
+        assert!(coord.is_standby_task_active("Mirror"));
+        drop(check);
+        assert!(!coord.is_standby_task_active("Mirror"));
+    }
+
+    #[test]
     fn only_the_newest_sync_without_news_stays_in_the_list() {
         let coord = JobCoordinator::new();
         let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
@@ -3954,7 +4046,7 @@ mod watermark_tests {
                 true,
             );
             coord.record_job_entry(op_id, entry);
-            coord.mark_running(op_id, dedup_key, &catalog);
+            assert!(coord.mark_running(op_id, dedup_key, &catalog));
             let progress = coord.make_progress_handle(op_id, JobCancelHandle::new());
             progress.set_phase(phase, None);
             let summary = ActionRunSummary {

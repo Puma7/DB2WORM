@@ -16,6 +16,67 @@ const fn default_pending_lzlab_zstd_level() -> u8 {
     LZLAB_DEFAULT_ZSTD_LEVEL
 }
 
+/// Whether the upload failed because another object holds one of the final names of this backup.
+fn is_name_taken(
+    err: &StorageError,
+    names: &[&str],
+    target_dir: &str,
+    manifest: &BackupManifest,
+) -> bool {
+    let (StorageError::AlreadyExists(path)
+    | StorageError::RemoteSizeMismatch { path, .. }
+    | StorageError::RemoteChecksumMismatch { path, .. }
+    | StorageError::RemoteManifestInvalid { path, .. }) = err
+    else {
+        return false;
+    };
+    names.contains(&path.as_str())
+        || manifest
+            .recovery_sidecar
+            .as_ref()
+            .is_some_and(|sc| *path == db2worm_storage::join_rel(target_dir, &sc.file_name))
+}
+
+/// Gives a pending backup new names on the storage. Its final names hold other content, and on
+/// WORM storage nobody can remove that before the lock ends, so every retry would fail the same
+/// way and hold up all later backups. The staged files keep their names.
+fn rename_rejected_upload(
+    data_dir: &Path,
+    rec: &mut PendingUploadRecord,
+    mut manifest: BackupManifest,
+    err: &StorageError,
+    op_id: OperationId,
+) -> Result<(), PipelineError> {
+    let old_name = manifest.archive_file_name.clone();
+    let id = op_id.to_string();
+    let suffix = id.get(18..26).unwrap_or(&id);
+    let (stem, ext) = old_name
+        .rsplit_once('.')
+        .map_or((old_name.as_str(), String::new()), |(stem, ext)| {
+            (stem, format!(".{ext}"))
+        });
+    manifest.archive_file_name = format!("{stem}_{suffix}{ext}");
+    if let Some(sc) = manifest.recovery_sidecar.as_mut() {
+        sc.file_name = match sc.file_name.strip_prefix(old_name.as_str()) {
+            Some(tail) => format!("{}{tail}", manifest.archive_file_name),
+            None => match sc.file_name.rsplit_once('.') {
+                Some((sc_stem, sc_ext)) => format!("{sc_stem}_{suffix}.{sc_ext}"),
+                None => format!("{}_{suffix}", sc.file_name),
+            },
+        };
+    }
+    warn!(
+        operation_id = %op_id,
+        db = %manifest.database_name,
+        old_name = %old_name,
+        new_name = %manifest.archive_file_name,
+        error = %err,
+        "The storage holds other content under the name of a pending backup; uploading it under a new name"
+    );
+    rec.manifest = Some(manifest);
+    save_pending_record(data_dir, rec)
+}
+
 /// Durable journal entry persisted after a native regular `LOG` backup succeeds so an interrupted
 /// compression or upload can be retried before the next `LOG` is taken without losing transactions (#20, #115).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -624,7 +685,10 @@ pub async fn replay_pending_uploads_filtered(
     let mut replayed = 0usize;
     let honest_worm = cfg.storage.vendor_profile.clamp_level(observed_worm_level);
 
-    for mut rec in pending {
+    // The flag tells whether the backup already got a new name in this run.
+    let mut queue: VecDeque<(PendingUploadRecord, bool)> =
+        pending.into_iter().map(|rec| (rec, false)).collect();
+    while let Some((mut rec, is_renamed)) = queue.pop_front() {
         let op_id = OperationId::new();
         // If `encrypt_archives` is now active while a pending segment was created under an
         // unencrypted format (`None`), safely upgrade it to encrypted `SevenZip`
@@ -1363,13 +1427,19 @@ pub async fn replay_pending_uploads_filtered(
         {
             let (remote_sha, _) = backend.compute_remote_sha256(&archive_rel).await?;
             if !remote_sha.eq_ignore_ascii_case(&manifest.archive_sha256) {
-                return Err(PipelineError::Storage(
-                    StorageError::RemoteChecksumMismatch {
-                        path: archive_rel,
-                        expected: manifest.archive_sha256,
-                        actual: remote_sha,
-                    },
-                ));
+                let err = StorageError::RemoteChecksumMismatch {
+                    path: archive_rel,
+                    expected: manifest.archive_sha256.clone(),
+                    actual: remote_sha,
+                };
+                if is_renamed {
+                    return Err(PipelineError::Storage(err));
+                }
+                rec.local_archive_path = Some(local_archive_path);
+                rec.local_recovery_sidecar_path = local_sidecar_path;
+                rename_rejected_upload(&cfg.data_dir, &mut rec, manifest, &err, op_id)?;
+                queue.push_front((rec, true));
+                continue;
             }
             let verified_status = backend
                 .verify_artifact_lock_status(&archive_rel)
@@ -1513,7 +1583,24 @@ pub async fn replay_pending_uploads_filtered(
                     Err(ref err) => p.fail_step(UPLOAD_PHASES, &err.to_string()),
                 }
             }
-            let uploaded = upload_res?;
+            let uploaded = match upload_res {
+                Err(err)
+                    if !is_renamed
+                        && is_name_taken(
+                            &err,
+                            &[&archive_rel, &manifest_rel],
+                            &target_dir,
+                            &manifest,
+                        ) =>
+                {
+                    rec.local_archive_path = Some(local_archive_path);
+                    rec.local_recovery_sidecar_path = local_sidecar_path;
+                    rename_rejected_upload(&cfg.data_dir, &mut rec, manifest, &err, op_id)?;
+                    queue.push_front((rec, true));
+                    continue;
+                }
+                other => other?,
+            };
             manifest.worm_lock_until_utc = uploaded.published_worm_lock_until_utc;
             let upload_elapsed = upload_started.elapsed();
             let throughput =

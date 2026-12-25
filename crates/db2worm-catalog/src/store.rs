@@ -300,7 +300,7 @@ impl CatalogStore {
             PathBuf::from(name)
         };
         // SQLite would replay a left-over journal into the new file.
-        for part in ["-wal", "-shm", ""] {
+        for part in ["-wal", "-shm", "-journal", ""] {
             let from = with_suffix(part);
             if let Err(source) = std::fs::rename(&from, with_suffix(&format!("{suffix}{part}")))
                 && source.kind() != std::io::ErrorKind::NotFound
@@ -685,15 +685,17 @@ impl CatalogStore {
     pub fn list_forecast_samples_since(
         &self,
         since_epoch: i64,
+        target_id: Option<&str>,
     ) -> Result<Vec<(i64, u64)>, CatalogError> {
         let mut stmt = self.conn.prepare(
             "SELECT created_at_epoch, archive_size_bytes, sidecar_size_bytes
              FROM backups
              WHERE lifecycle_state = 'active'
                AND created_at_epoch >= ?1
+               AND (?2 IS NULL OR LOWER(target_id) = LOWER(?2))
              ORDER BY created_at_epoch DESC",
         )?;
-        let rows = stmt.query_map(params![since_epoch], |row| {
+        let rows = stmt.query_map(params![since_epoch, target_id], |row| {
             let epoch: i64 = row.get(0)?;
             let arch_bytes: i64 = row.get(1)?;
             let sidecar_bytes: i64 = row.get(2)?;
@@ -1284,11 +1286,13 @@ impl CatalogStore {
                 .filter(|g| !g.is_empty())
             {
                 if m.backup_kind == BackupKind::Diff {
-                    // Useless without its FULL, so it only counts once that one is found.
-                    if let Some(base) = m
-                        .mssql_lsn
-                        .as_ref()
-                        .and_then(|l| l.differential_base_guid.as_deref())
+                    // Useless without its FULL, so it only counts once that one is found. Behind a
+                    // LOG it would be the older anchor.
+                    if newest_other.is_none()
+                        && let Some(base) = m
+                            .mssql_lsn
+                            .as_ref()
+                            .and_then(|l| l.differential_base_guid.as_deref())
                     {
                         diffs.push((guid.to_string(), base.trim().to_string()));
                     }
@@ -1943,6 +1947,8 @@ impl CatalogStore {
         let mut collected: Vec<(String, BackupManifest)> = Vec::new();
 
         for db_entry in db_dirs {
+            // `_files` is not skipped: older versions stored a database of that name there. File
+            // backups are one level deeper, in `_files/<job>/FULL|DIFF`, and are not read here.
             if !db_entry.is_dir || is_internal_storage_dir(&db_entry.name) {
                 continue;
             }
@@ -2834,6 +2840,14 @@ mod store_tests {
         let all = [full.clone(), log.clone(), good, orphan.clone()];
         assert_eq!(anchor(&all).as_deref(), Some("guid-2"));
         assert_eq!(anchor(&[full, log, orphan]).as_deref(), Some("guid-1"));
+        // An orphan DIFF does not make an older DIFF count more than the LOG after it.
+        let chain = [
+            mssql_backup(Full, 0, (100, 110), None),
+            mssql_backup(Diff, 1, (200, 210), Some("guid-0")),
+            mssql_backup(Log, 2, (90, 300), None),
+            mssql_backup(Diff, 3, (400, 410), Some("unknown")),
+        ];
+        assert_eq!(anchor(&chain).as_deref(), Some("guid-2"));
     }
 
     #[test]

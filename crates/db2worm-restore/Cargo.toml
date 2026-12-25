@@ -21,6 +21,7 @@ db2worm-core.workspace = true
 db2worm-db-mssql.workspace = true
 db2worm-db-postgres.workspace = true
 db2worm-storage.workspace = true
+db2worm-tailscale.workspace = true
 futures-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true

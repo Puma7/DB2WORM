@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use chrono::{DateTime, Duration, Timelike, Utc};
+use chrono::{DateTime, Datelike, Duration, Timelike, Utc};
 use db2worm_core::{
     BackupKind, BackupManifest, DatabaseEngine, MANIFEST_FILE_SUFFIX, OperationId,
     PART_FILE_SUFFIX, is_internal_storage_dir, sha256_file_with_cancel,
@@ -135,16 +135,39 @@ impl WatchConfig {
 
     /// Whether a file on the NAS must be locked now. With a minimum, the lock may end once both the
     /// minimum and the date in the manifest have passed. Without one, a file must stay locked for as
-    /// long as it exists.
-    fn must_be_locked_on_nas(&self, manifest: &BackupManifest, now_utc: DateTime<Utc>) -> bool {
+    /// long as it exists. `stored_at` is when the file system of the NAS created the manifest: the
+    /// backup server writes the date in it and could move it in either direction.
+    fn must_be_locked_on_nas(
+        &self,
+        manifest: &BackupManifest,
+        stored_at: Option<DateTime<Utc>>,
+        now_utc: DateTime<Utc>,
+    ) -> bool {
+        let created = manifest.created_at_utc;
+        let stored = stored_at.unwrap_or(created);
         self.checks_worm_locks()
-            && now_utc - manifest.created_at_utc > Duration::minutes(self.worm_lock_grace_minutes)
+            && is_past_worm_grace(now_utc, created.min(stored), self.worm_lock_grace_minutes)
             && self
-                .min_worm_lock_until(manifest.created_at_utc)
+                .min_worm_lock_until(created.max(stored))
                 .is_none_or(|min_until| {
                     now_utc < min_until.max(manifest.worm_lock_until_utc.unwrap_or(min_until))
                 })
     }
+}
+
+pub(crate) fn is_past_worm_grace(
+    now_utc: DateTime<Utc>,
+    created_at_utc: DateTime<Utc>,
+    grace_minutes: i64,
+) -> bool {
+    grace_minutes <= 0 || (now_utc - created_at_utc) > Duration::minutes(grace_minutes)
+}
+
+/// Creation time of a file, as recorded by the file system itself. `None` where it has none.
+fn stored_at(meta: &std::fs::Metadata) -> Option<DateTime<Utc>> {
+    let created: DateTime<Utc> = meta.created().ok()?.into();
+    // Some file systems report 1970 or 1980 for "unknown".
+    (created.year() > 2000).then_some(created)
 }
 
 /// Cached SHA-256 computation keyed by relative manifest path; stores the actual computed digest
@@ -173,6 +196,9 @@ struct VerifiedCache {
     entries: HashMap<String, CachedArchiveDigest>,
     #[serde(default)]
     check_ages: CheckAges,
+    /// Manifests found locked, with their `ctime`, which changes when the lock is removed.
+    #[serde(default)]
+    locked_manifests: HashMap<String, i128>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -371,6 +397,8 @@ fn parse_engine_token(token: &str) -> Option<DatabaseEngine> {
         Some(DatabaseEngine::MsSql)
     } else if token.eq_ignore_ascii_case("postgres") || token.eq_ignore_ascii_case("postgresql") {
         Some(DatabaseEngine::PostgreSql)
+    } else if token.eq_ignore_ascii_case("files") {
+        Some(DatabaseEngine::Files)
     } else {
         None
     }
@@ -389,6 +417,10 @@ struct DbExpectation {
 /// `cache_db:mssql:full+diff`, or plain `eazybusiness`, #123).
 fn looks_like_source_id(s: &str) -> bool {
     let parts: Vec<&str> = s.split(':').collect();
+    // `files:<server>:<job>`
+    if parts.len() == 3 && parts[0].eq_ignore_ascii_case("files") {
+        return !parts[1].trim().is_empty() && !parts[2].trim().is_empty();
+    }
     parts.len() == 5
         && parse_engine_token(parts[0]).is_some()
         && (parts[2] == "-" || parts[2].parse::<u16>().is_ok())
@@ -564,7 +596,11 @@ pub fn run_nas_audit_planned_with_cancel(
     // Never checked first, then the oldest check, so that a time limit reaches every archive.
     files.sort_by_cached_key(|path| {
         let key = relative_key(&cfg.backup_root, path);
-        let checked = cache.entries.get(&key).map(|e| e.verified_at_epoch);
+        let checked = cache
+            .entries
+            .get(&key)
+            .filter(|_| !cache.check_ages.is_waiting(&format!("{key}::sidecar")))
+            .map(|e| e.verified_at_epoch);
         (checked, key)
     });
 
@@ -674,7 +710,30 @@ pub fn run_nas_audit_planned_with_cancel(
             manifest_referenced_archives.insert(sidecar_path);
         }
 
-        let arch_meta = match std::fs::metadata(&archive_path) {
+        let must_be_locked = cfg.must_be_locked_on_nas(&manifest, stored_at(&meta), now_utc);
+        if must_be_locked {
+            // The manifest holds the checksum and the end of the lock, so it needs the lock as well.
+            let ctime_ns = metadata_ctime_ns(&meta);
+            let is_known = cache.locked_manifests.get(&rel_key) == Some(&ctime_ns);
+            let is_locked = if cfg!(unix) {
+                is_known || detect_linux_immutable_flag(path)
+            } else {
+                meta.permissions().readonly()
+            };
+            if !is_locked {
+                problems.push(format!(
+                    "Manifest '{}' is NOT WORM-locked after {} min grace period",
+                    manifest.manifest_file_name(),
+                    cfg.worm_lock_grace_minutes
+                ));
+            } else if cfg!(unix) && !is_known {
+                cache.locked_manifests.insert(rel_key.clone(), ctime_ns);
+                cache_dirty = true;
+            }
+        }
+
+        // A link could lead to any locked file outside the backups, so it does not count as one.
+        let arch_meta = match std::fs::symlink_metadata(&archive_path) {
             Ok(m) if m.is_file() => m,
             _ => {
                 problems.push(format!(
@@ -744,7 +803,7 @@ pub fn run_nas_audit_planned_with_cancel(
         } else {
             is_immutable || is_readonly
         };
-        if cfg.must_be_locked_on_nas(&manifest, now_utc) && !is_worm_locked {
+        if must_be_locked && !is_worm_locked {
             problems.push(format!(
                 "Archive '{}' is NOT WORM-locked after {} min grace period",
                 manifest.archive_file_name, cfg.worm_lock_grace_minutes
@@ -863,7 +922,7 @@ pub fn run_nas_audit_planned_with_cancel(
             seen_manifest_keys.insert(sidecar_cache_key.clone());
             let mut sidecar_degraded = false;
 
-            match std::fs::metadata(&sidecar_path) {
+            match std::fs::symlink_metadata(&sidecar_path) {
                 Ok(sc_meta) if sc_meta.is_file() => {
                     let sc_mtime_ns = sc_meta
                         .modified()
@@ -903,7 +962,7 @@ pub fn run_nas_audit_planned_with_cancel(
                     } else {
                         sc_is_immutable || sc_meta.permissions().readonly()
                     };
-                    if cfg.must_be_locked_on_nas(&manifest, now_utc) && !sc_worm_locked {
+                    if must_be_locked && !sc_worm_locked {
                         sidecar_degraded = true;
                         problems.push(format!(
                             "Degraded parity protection for '{}': recovery sidecar '{}' is NOT WORM-locked after {} min grace period",
@@ -920,6 +979,9 @@ pub fn run_nas_audit_planned_with_cancel(
                             sc.size_bytes,
                             sc_meta.len()
                         ));
+                        if cache.entries.remove(&sidecar_cache_key).is_some() {
+                            cache_dirty = true;
+                        }
                     } else {
                         checkable_files.push(CheckableFile {
                             key: sidecar_cache_key.clone(),
@@ -942,6 +1004,12 @@ pub fn run_nas_audit_planned_with_cancel(
                             Some(sha)
                         } else if !sc_scrub_now {
                             scrub_pending += 1;
+                            if let Some(old) = cache.entries.remove(&sidecar_cache_key) {
+                                cache
+                                    .check_ages
+                                    .invalidated(&sidecar_cache_key, old.verified_at_epoch);
+                                cache_dirty = true;
+                            }
                             None
                         } else {
                             let started = std::time::Instant::now();
@@ -1060,6 +1128,9 @@ pub fn run_nas_audit_planned_with_cancel(
     // Prune deleted manifests from local verification cache and persist atomically ONLY when modified (#123).
     let before_retain = cache.entries.len();
     cache.entries.retain(|k, _| seen_manifest_keys.contains(k));
+    cache
+        .locked_manifests
+        .retain(|k, _| seen_manifest_keys.contains(k));
     if cache.entries.len() != before_retain {
         cache_dirty = true;
     }
@@ -1159,11 +1230,8 @@ pub(crate) fn evaluate_inventory_and_plan(
             }
             targets
         } else {
-            // Each file backup job has its own schedule, unknown here. So its age counts only if the
-            // job is listed as required.
             by_db
                 .values()
-                .filter(|bucket| bucket.engine != DatabaseEngine::Files)
                 .map(|bucket| {
                     let exp = DbExpectation {
                         name: bucket.display_name.clone(),
@@ -1199,7 +1267,10 @@ pub(crate) fn evaluate_inventory_and_plan(
         let db_manifests = &bucket.manifests;
         // A retired database gets no new backups, but the existing ones must stay restorable. So
         // only the age limits are skipped below, never the chain checks.
-        let retired = is_retired(bucket);
+        // Each file backup job has its own schedule, unknown here. So its age counts only if the job
+        // is listed as required.
+        let retired = is_retired(bucket)
+            || (cfg.required_databases.is_empty() && bucket.engine == DatabaseEngine::Files);
 
         let engine = exp
             .engine_override
@@ -1214,10 +1285,21 @@ pub(crate) fn evaluate_inventory_and_plan(
                 ts.to_rfc3339()
             ));
         }
-        let dated_manifests: Vec<&BackupManifest> = db_manifests
+        let dated_manifests: Vec<BackupManifest> = db_manifests
             .iter()
             .filter(|m| !is_future_dated(m, now_utc))
+            .cloned()
             .collect();
+        // A locked backup with a wrong date would otherwise count as the newest for years. Only
+        // while there is no other FULL, the chain may start with it.
+        let chain_manifests = if dated_manifests
+            .iter()
+            .any(|m| m.backup_kind == BackupKind::Full)
+        {
+            &dated_manifests
+        } else {
+            db_manifests
+        };
 
         let latest_full = dated_manifests
             .iter()
@@ -1285,7 +1367,7 @@ pub(crate) fn evaluate_inventory_and_plan(
         // LOG / WAL freshness check (#10): check MS SQL LOGs and actively physical PostgreSQL
         // WAL-PITR timelines, while never falsely demanding LOGs from logical dump-only DBs OR
         // PostgreSQL DBs that have switched from physical PITR back to newer logical dumps!
-        let latest_logical_pg_full = db_manifests
+        let latest_logical_pg_full = chain_manifests
             .iter()
             .filter(|m| {
                 m.engine == DatabaseEngine::PostgreSql
@@ -1294,7 +1376,7 @@ pub(crate) fn evaluate_inventory_and_plan(
             })
             .map(|m| m.created_at_utc)
             .max();
-        let latest_physical_pg_ts = db_manifests
+        let latest_physical_pg_ts = chain_manifests
             .iter()
             .filter(|m| m.engine == DatabaseEngine::PostgreSql && m.pg_pitr.is_some())
             .map(|m| {
@@ -1338,7 +1420,7 @@ pub(crate) fn evaluate_inventory_and_plan(
         }
 
         // Validate MS SQL LSN continuity if manifests carry LSN headers!
-        let headers: Vec<BackupHeaderInfo> = db_manifests
+        let headers: Vec<BackupHeaderInfo> = chain_manifests
             .iter()
             .filter_map(manifest_to_mssql_header)
             .collect();
@@ -1373,7 +1455,7 @@ pub(crate) fn evaluate_inventory_and_plan(
 
         // Validate PostgreSQL physical PITR (`pg_basebackup` + contiguous WAL segments) on BOTH
         // NAS and S3 when physical PITR is the active recovery strategy for this bucket!
-        if active_pg_pitr && let Some(pitr_res) = validate_pg_pitr_bucket(db_manifests) {
+        if active_pg_pitr && let Some(pitr_res) = validate_pg_pitr_bucket(chain_manifests) {
             match pitr_res {
                 Ok(plan) => {
                     if !retired
@@ -1403,7 +1485,7 @@ pub(crate) fn evaluate_inventory_and_plan(
                     ));
                 }
             }
-            let (bases, wals, _) = extract_pg_pitr_chain_inputs(db_manifests);
+            let (bases, wals, _) = extract_pg_pitr_chain_inputs(chain_manifests);
             // No segment name here: it changes with every archived segment and would re-alert.
             if find_unanchored_pg_wal(&bases, &wals).is_some() {
                 problems.push(format!(
@@ -1700,6 +1782,13 @@ mod parse_tests {
         assert_eq!(ms_full.engine_override, None);
         assert_eq!(ms_full.expect_diff, None);
         assert_eq!(ms_full.expect_log, None);
+
+        let files = parse_db_expectation("files:srv-a:full");
+        assert_eq!(files.name, "files:srv-a:full");
+        assert_eq!(files.expect_diff, None);
+        let files = parse_db_expectation("files:srv-a:images:full+diff");
+        assert_eq!(files.name, "files:srv-a:images");
+        assert_eq!(files.expect_diff, Some(true));
 
         let ms_log = parse_db_expectation("mssql:srv-a:1433:-:log");
         assert_eq!(ms_log.name, "mssql:srv-a:1433:-:log");

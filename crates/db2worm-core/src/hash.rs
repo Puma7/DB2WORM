@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,30 +74,34 @@ pub fn sha256_file_until(
     path: &Path,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Option<(String, u64)>, CoreError> {
-    let file = File::open(path).map_err(|source| CoreError::Io {
+    let mut file = File::open(path).map_err(|source| CoreError::Io {
         path: path.display().to_string(),
         source,
     })?;
 
-    let mut reader = BufReader::with_capacity(HASH_BUFFER_SIZE_BYTES, file);
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_BUFFER_SIZE_BYTES];
+    let mut buf = Vec::with_capacity(HASH_BUFFER_SIZE_BYTES);
     let mut total_bytes: u64 = 0;
 
     loop {
         if is_cancelled() {
             return Ok(None);
         }
-        let read = reader.read(&mut buf).map_err(|source| CoreError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let Some(chunk_len) = NonZeroUsize::new(read) else {
+        buf.clear();
+        // `read_to_end` tries again by itself after a signal, for example on a network drive.
+        let read = file
+            .by_ref()
+            .take(HASH_BUFFER_SIZE_BYTES as u64)
+            .read_to_end(&mut buf)
+            .map_err(|source| CoreError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        let Some(read) = NonZeroUsize::new(read) else {
             break;
         };
-        let n = chunk_len.get();
-        hasher.update(&buf[..n]);
-        total_bytes = total_bytes.saturating_add(n as u64);
+        hasher.update(&buf);
+        total_bytes = total_bytes.saturating_add(read.get() as u64);
     }
 
     let digest = hex::encode(hasher.finalize());

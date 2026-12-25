@@ -92,6 +92,8 @@ pub struct JobExecutionOptions {
     pub recovery_parity_k: Option<u8>,
     /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
     pub override_stuck_part_breaker: bool,
+    /// See [`PipelineExecutionOptions::full_max_age_hours`].
+    pub full_max_age_hours: i64,
 }
 
 impl Default for JobExecutionOptions {
@@ -130,6 +132,7 @@ impl Default for JobExecutionOptions {
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
             recovery_parity_k: None,
             override_stuck_part_breaker: false,
+            full_max_age_hours: db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS,
         }
     }
 }
@@ -587,6 +590,9 @@ pub async fn execute_scheduled_action_with_job_options(
                 .await;
             }
         }
+    } else if action == ScheduledAction::RestoreTest {
+        // Backups from before the encryption was switched off still need it.
+        crate::secrets::resolve_secret(&cfg.data_dir, pw_env_name)
     } else {
         None
     };
@@ -1156,10 +1162,9 @@ pub async fn execute_scheduled_action_with_job_options(
                             backend = Box::new(OfflineStorage::new(err.to_string()));
                             is_storage_offline = true;
                         } else {
-                            failed_dbs.push((
-                                db.name.clone(),
-                                describe_pending_replay_failure(&cfg.data_dir, &err),
-                            ));
+                            let detail = describe_pending_replay_failure(&cfg.data_dir, &err);
+                            record_backup_failure(catalog, op_id, code, &db.name, &detail);
+                            failed_dbs.push((db.name.clone(), detail));
                             problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
                             continue;
                         }
@@ -1217,10 +1222,9 @@ pub async fn execute_scheduled_action_with_job_options(
                             is_storage_offline = true;
                         } else {
                             error!(operation_id = %op_id, db = %db.name, error = %err, "Failed to replay pending non-LOG upload segment");
-                            failed_dbs.push((
-                                db.name.clone(),
-                                describe_pending_replay_failure(&cfg.data_dir, &err),
-                            ));
+                            let detail = describe_pending_replay_failure(&cfg.data_dir, &err);
+                            record_backup_failure(catalog, op_id, code, &db.name, &detail);
+                            failed_dbs.push((db.name.clone(), detail));
                             problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
                             continue;
                         }
@@ -1250,6 +1254,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         is_storage_offline = true;
                     } else if kind == BackupKind::Full && !pending_failure_affects_new_uploads(&err)
                     {
+                        record_backup_failure(catalog, op_id, code, &db.name, &detail);
                         // A new FULL does not depend on the broken segment and is what restarts
                         // the chain, so it still runs. The broken segment keeps its own alert.
                         failed_dbs.push((
@@ -1258,6 +1263,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         ));
                         problem_keys.push(ProblemKey::new(&db.name, "pending_upload_replay", code));
                     } else {
+                        record_backup_failure(catalog, op_id, code, &db.name, &detail);
                         failed_dbs.push((db.name.clone(), detail));
                         problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
                         continue;
@@ -1284,6 +1290,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     // The backup itself still runs: the log must not grow without limit, and the
                     // segment is needed if the missing FULL turns up again.
                     error!(operation_id = %op_id, db = %db.name, "{detail}");
+                    record_backup_failure(catalog, op_id, "E_BASE_FULL_MISSING", &db.name, &detail);
                     failed_dbs.push((format!("{}:base_full", db.name), detail));
                     problem_keys.push(ProblemKey::new(
                         &db.name,
@@ -1350,6 +1357,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     lzlab: lzlab_archiver.clone(),
                     override_stuck_part_breaker: job_opts.override_stuck_part_breaker,
                     network_path_label: network_path_label.clone(),
+                    full_max_age_hours: job_opts.full_max_age_hours,
                 };
                 let result = Box::pin(execute_backup_pipeline_with_options(
                     cfg,
@@ -1419,6 +1427,13 @@ pub async fn execute_scheduled_action_with_job_options(
                                 broken_chain_detail(cfg, catalog, &db.name, &source_id, kind)
                         {
                             error!(operation_id = %op_id, db = %db.name, "{detail}");
+                            record_backup_failure(
+                                catalog,
+                                op_id,
+                                "E_BACKUP_CHAIN_BROKEN",
+                                &db.name,
+                                &detail,
+                            );
                             failed_dbs.push((format!("{}:chain", db.name), detail));
                             problem_keys.push(ProblemKey::new(
                                 &db.name,
@@ -1467,14 +1482,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     Err(err) => {
                         error!(operation_id = %op_id, db = %db.name, error = %err, "Scheduled backup failed");
                         let code = pipeline_error_code(&err);
-                        if let Ok(cat) = catalog.lock() {
-                            let _ = cat.record_audit_event(&AuditEvent::failure(
-                                op_id,
-                                "backup.failed",
-                                code,
-                                format!("{}: {err}", db.name),
-                            ));
-                        }
+                        record_backup_failure(catalog, op_id, code, &db.name, &err.to_string());
                         failed_dbs.push((db.name.clone(), err.to_string()));
                         problem_keys.push(ProblemKey::new(&db.name, &action_scope, code));
                     }
@@ -2091,12 +2099,11 @@ pub async fn execute_named_backup_job_with_override(
         .await;
     };
 
+    // The override of the Guided Cutover only lifts the block of Test mode. A job that is set to
+    // COPY_ONLY stays that way: another tool owns the backup chain of its databases.
     // Compute `effective_action` BEFORE any early-exit alert scope so `copy_only` jobs never leave
     // stale `FullRegular` incidents stuck alongside `FullCopyOnly` (#118)!
-    let effective_action = if job.options.copy_only
-        && action == ScheduledAction::FullRegular
-        && !allow_cutover_override
-    {
+    let effective_action = if job.options.copy_only && action == ScheduledAction::FullRegular {
         ScheduledAction::FullCopyOnly
     } else {
         action
@@ -2164,10 +2171,11 @@ pub async fn execute_named_backup_job_with_override(
         .await;
     };
 
-    // PostgreSQL uses full pg_dump + WAL/basebackup; skip inapplicable MS SQL Diff/Log ticks
+    // PostgreSQL uses full pg_dump + WAL/basebackup, and SQL Server system databases take only FULL
+    // backups; skip inapplicable MS SQL Diff/Log ticks
     // BEFORE running pre-backup scripts, discovery, or touching AlertState (#67).
     // Self-heal any previously stuck `job:<id>:Diff`/`Log` scope left by older daemons.
-    if conn.engine == DatabaseEngine::PostgreSql
+    if !job.takes_diff_and_log(cfg)
         && matches!(
             effective_action,
             ScheduledAction::Diff | ScheduledAction::Log
@@ -2346,13 +2354,14 @@ pub async fn execute_named_backup_job_with_override(
         host_label: Some(conn.host.clone()),
         archive_password_env: job.compression.password_env.clone(),
         staging_root_override: job.options.temp_staging_dir.clone(),
-        local_copy: job.options.local_copy_target(),
+        local_copy: job.local_copy_target(),
+        full_max_age_hours: job.schedule.full_max_age_hours(),
         subfolder_per_database: job.options.subfolder_per_database,
         encrypt_connection: conn.encrypt_connection,
         mssql_checksum: job.options.checksum,
         mssql_verify_after_backup: job.options.verify_after_backup,
         mssql_sql_compression: Some(job.options.sql_compression),
-        force_copy_only: job.options.copy_only && !allow_cutover_override,
+        force_copy_only: job.options.copy_only,
         ignore_offline_databases: job.options.ignore_offline_databases,
         broken_chain_behavior: job.options.broken_chain_behavior,
         before_backup_sql: if job.scripts.enabled {
@@ -2999,13 +3008,16 @@ async fn finalize_standby_alerts(
     let base_scope = format!("standby:{}", summary.task_id.trim().to_ascii_lowercase());
     let sync_scope = format!("{base_scope}:sync");
     let standby_state = crate::standby::StandbyStateStore::load_checked(&cfg.data_dir).ok();
-    let promoted: Vec<String> = standby_state
+    let promoted_entries: Vec<&crate::standby::StandbyDbState> = standby_state
         .iter()
         .flat_map(|store| store.entries_for_task(&summary.task_id))
         .filter(|e| e.promoted_at_utc.is_some())
+        .collect();
+    skip_promoted_mirrors(&mut summary, &promoted_entries);
+    let promoted: Vec<String> = promoted_entries
+        .iter()
         .map(|e| e.target_database.trim().to_string())
         .collect();
-    skip_promoted_mirrors(&mut summary, &promoted);
 
     // Split sync vs per-database CHECKDB scopes so skipped cooldown polls — including mixed
     // wildcard runs where DB B runs CHECKDB while DB A is in cooldown — never emit a false
@@ -3375,12 +3387,15 @@ async fn finalize_standby_alerts(
 
 /// A database that took over after a failover is refused on purpose, so it is no failed sync. The
 /// other databases of a `*` task keep their mirrors and their alerts.
-fn skip_promoted_mirrors(summary: &mut StandbyTaskRunSummary, promoted: &[String]) {
+fn skip_promoted_mirrors(
+    summary: &mut StandbyTaskRunSummary,
+    promoted: &[&crate::standby::StandbyDbState],
+) {
     for r in &mut summary.results {
         if r.sync_action != "refused_promoted"
-            || !promoted
-                .iter()
-                .any(|target| target.eq_ignore_ascii_case(r.target_database.trim()))
+            || !promoted.iter().any(|e| {
+                db2worm_core::db_names_match(e.engine, &e.target_database, &r.target_database)
+            })
         {
             continue;
         }
@@ -4302,18 +4317,16 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         Err(PipelineError::Cancelled) => return make_cancelled(),
         Err(err) => {
             let mut safe = err.to_string();
-            if let Some(pw) = smb_pw.as_ref()
-                && !pw.expose().is_empty()
-            {
-                safe = safe.replace(pw.expose(), "***");
-            }
-            if let Some((ak, sk)) = s3_keys_override {
-                if !ak.expose().is_empty() {
-                    safe = safe.replace(ak.expose(), "***");
-                }
-                if !sk.expose().is_empty() {
-                    safe = safe.replace(sk.expose(), "***");
-                }
+            let sftp_once = cfg.storage.sftp_login_once.as_ref();
+            let secrets = [
+                smb_pw.as_ref(),
+                s3_keys_override.map(|(access_key, _)| access_key),
+                s3_keys_override.map(|(_, secret_key)| secret_key),
+                sftp_once.and_then(|login| login.password.as_ref()),
+                sftp_once.and_then(|login| login.private_key.as_ref()),
+            ];
+            for secret in secrets.into_iter().flatten().filter(|s| !s.is_empty()) {
+                safe = safe.replace(secret.expose(), "***");
             }
             return make_err(format!(
                 "WORM storage connection failed for disaster restore: {safe}"
@@ -4584,16 +4597,46 @@ pub(crate) fn is_transient_storage_connect_error(err: &PipelineError) -> bool {
     }
 }
 
+/// Puts a failed step of a backup run into the history, where the operator looks for the cause.
+fn record_backup_failure(
+    catalog: &Mutex<CatalogStore>,
+    op_id: OperationId,
+    code: &str,
+    database_name: &str,
+    detail: &str,
+) {
+    if let Ok(cat) = catalog.lock() {
+        let _ = cat.record_audit_event(&AuditEvent::failure(
+            op_id,
+            "backup.failed",
+            code,
+            format!("{database_name}: {detail}"),
+        ));
+    }
+}
+
 /// `true` when a failed replay of a pending upload points at the storage, the encryption setup or
 /// the operator, so a new backup would fail the same way. Otherwise only the pending item is broken.
 fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
+    // These concern one object on the storage, not the storage itself.
+    if matches!(
+        err,
+        PipelineError::RemoteVerificationFailed(_)
+            | PipelineError::Storage(
+                StorageError::AlreadyExists(_)
+                    | StorageError::RemoteSizeMismatch { .. }
+                    | StorageError::RemoteChecksumMismatch { .. }
+                    | StorageError::RemoteManifestInvalid { .. }
+            )
+    ) {
+        return false;
+    }
     matches!(
         err,
         PipelineError::Storage(_)
             | PipelineError::PreflightBlocked(_)
             | PipelineError::Tailscale(_)
             | PipelineError::InvalidStorageConfig(_)
-            | PipelineError::RemoteVerificationFailed(_)
             | PipelineError::MissingArchivePassword
             | PipelineError::InsufficientStagingDisk { .. }
             | PipelineError::Cancelled

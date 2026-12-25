@@ -187,31 +187,53 @@ fn scrub_hours(cli: &Cli, is_s3: bool) -> Result<(i64, i64), String> {
 fn parse_smtp_tls_mode(raw: &str) -> SmtpTlsMode {
     match raw.trim().to_ascii_lowercase().as_str() {
         "implicit" | "implicit_tls" | "smtps" => SmtpTlsMode::ImplicitTls,
-        "starttls" => SmtpTlsMode::StartTls,
+        "starttls" | "start_tls" => SmtpTlsMode::StartTls,
         "none" | "plain" => SmtpTlsMode::None,
         _ => SmtpTlsMode::Auto,
     }
 }
 
-fn build_smtp_config(cli: &Cli) -> Option<SmtpConfig> {
-    let host = cli.smtp_host.as_deref()?.trim();
-    let from = cli.smtp_from.as_deref()?.trim();
-    if host.is_empty() || from.is_empty() || cli.smtp_to.is_empty() {
-        return None;
+/// `None` without any mail server. An incomplete setup is an error: otherwise nobody would notice
+/// that no alert is ever sent.
+fn build_smtp_config(cli: &Cli) -> Result<Option<SmtpConfig>, String> {
+    let given = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    let Some(host) = given(&cli.smtp_host) else {
+        return Ok(None);
+    };
+    let from = given(&cli.smtp_from).ok_or(
+        "--smtp-host is set, but the sender is missing, so no alert could be sent. Next step: set --smtp-from (or DB2WORM_SMTP_FROM)",
+    )?;
+    let to: Vec<String> = cli
+        .smtp_to
+        .iter()
+        .map(|to| to.trim().to_string())
+        .filter(|to| !to.is_empty())
+        .collect();
+    if to.is_empty() {
+        return Err(
+            "--smtp-host is set, but no recipient, so no alert could be sent. Next step: set --smtp-to (or DB2WORM_SMTP_TO)"
+                .to_string(),
+        );
     }
     let password = std::env::var(&cli.smtp_password_env)
         .ok()
         .filter(|p| !p.is_empty())
         .map(SecretString::new);
-    Some(SmtpConfig {
-        host: host.to_string(),
+    Ok(Some(SmtpConfig {
+        host,
         port: cli.smtp_port,
         username: cli.smtp_user.clone().unwrap_or_default(),
         password,
-        from: from.to_string(),
-        to: cli.smtp_to.clone(),
+        from,
+        to,
         tls_mode: parse_smtp_tls_mode(&cli.smtp_tls_mode),
-    })
+    }))
 }
 
 fn read_trimmed_secret_file(path: &std::path::Path) -> Result<SecretString, String> {
@@ -526,10 +548,11 @@ async fn main() -> ExitCode {
     let cli = Cli::parse();
     let locale = Locale::parse_or_default(&cli.lang);
     let interval_secs = cli.interval_secs;
-    let smtp = build_smtp_config(&cli);
-    let config = build_s3_config(&cli)
-        .and_then(|s3_cfg| scrub_hours(&cli, s3_cfg.is_some()).map(|hours| (s3_cfg, hours)));
-    let (s3_cfg, (scrub_ttl_hours, scrub_max_age_hours)) = match config {
+    let config = build_s3_config(&cli).and_then(|s3_cfg| {
+        let hours = scrub_hours(&cli, s3_cfg.is_some())?;
+        Ok((s3_cfg, hours, build_smtp_config(&cli)?))
+    });
+    let (s3_cfg, (scrub_ttl_hours, scrub_max_age_hours), smtp) = match config {
         Ok(config) => config,
         Err(detail) => {
             let op_id = OperationId::new();
@@ -770,15 +793,19 @@ mod tests {
         assert!(!run_nas_audit(&cfg, now).unwrap().healthy);
 
         std::fs::remove_dir_all(nas.join("_files/images/FULL")).unwrap();
-        let report = run_nas_audit(&cfg, now).unwrap();
-        assert!(
-            report
-                .problems
-                .iter()
-                .any(|p| p.contains("builds on is missing")),
-            "{:?}",
-            report.problems
-        );
+        // Also without a list of required databases.
+        for required in [cfg.required_databases.clone(), Vec::new()] {
+            cfg.required_databases = required;
+            let report = run_nas_audit(&cfg, now).unwrap();
+            assert!(
+                report
+                    .problems
+                    .iter()
+                    .any(|p| p.contains("builds on is missing")),
+                "{:?}",
+                report.problems
+            );
+        }
     }
 
     #[test]
@@ -1191,7 +1218,7 @@ mod tests {
         assert!(snap.contains("Backup server free space"));
 
         let cli_no_smtp = Cli::try_parse_from(["db2worm-watch"]).unwrap();
-        assert!(build_smtp_config(&cli_no_smtp).is_none());
+        assert!(build_smtp_config(&cli_no_smtp).unwrap().is_none());
         let cli_smtp = Cli::try_parse_from([
             "db2worm-watch",
             "--smtp-host",
@@ -1214,7 +1241,12 @@ mod tests {
         .unwrap();
         assert_eq!(cli_smtp.interval_secs, 300);
         assert!(cli_smtp.check_diffs && cli_smtp.check_logs);
-        let smtp_cfg = build_smtp_config(&cli_smtp).unwrap();
+        for missing in ["--smtp-to=a@example.com", "--smtp-from=a@example.com"] {
+            let args = ["db2worm-watch", "--smtp-host=mail.example.com", missing];
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(build_smtp_config(&cli).is_err(), "{missing}");
+        }
+        let smtp_cfg = build_smtp_config(&cli_smtp).unwrap().unwrap();
         assert_eq!(smtp_cfg.host, "mail.example.com");
         assert_eq!(smtp_cfg.port, 465);
         assert_eq!(smtp_cfg.to.len(), 2);
@@ -2049,6 +2081,73 @@ mod tests {
         write("pg_new.7z", pg, "shop", now, None);
         let fixed = run_nas_audit(&cfg, now).unwrap();
         assert!(fixed.healthy, "{:?}", fixed.problems);
+    }
+
+    #[test]
+    fn a_wrong_date_in_the_manifest_does_not_replace_the_lock() {
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let now = Utc::now();
+        let write = |db: &str, days: i64| {
+            write_backup_engine(
+                &nas,
+                db,
+                DatabaseEngine::PostgreSql,
+                BackupKind::Full,
+                &format!("{db}.7z"),
+                b"x",
+                now + chrono::Duration::days(days),
+                None,
+            )
+        };
+        write("backdated", -31);
+        write("future", 400);
+        let cfg = WatchConfig {
+            backup_root: nas.clone(),
+            state_dir: tmp.path().join("state"),
+            min_worm_lock_days: 30,
+            ..Default::default()
+        };
+        let report = run_nas_audit(&cfg, now + chrono::Duration::hours(1)).unwrap();
+        for subject in [
+            "Archive 'backdated",
+            "Manifest 'backdated",
+            "Archive 'future",
+        ] {
+            assert!(
+                report
+                    .problems
+                    .iter()
+                    .any(|p| p.starts_with(subject) && p.contains("NOT WORM-locked")),
+                "{subject}: {:?}",
+                report.problems
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_does_not_count_as_a_stored_archive() {
+        let tmp = tempdir().unwrap();
+        let nas = tmp.path().join("nas");
+        let archive = write_backup(&nas, "shop", BackupKind::Full, "s.7z", b"db", None);
+        let elsewhere = tmp.path().join("other.7z");
+        std::fs::rename(&archive, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &archive).unwrap();
+        let cfg = WatchConfig {
+            backup_root: nas,
+            state_dir: tmp.path().join("state"),
+            ..Default::default()
+        };
+        let report = run_nas_audit(&cfg, Utc::now()).unwrap();
+        assert!(
+            report
+                .problems
+                .iter()
+                .any(|p| p.starts_with("Missing backup archive")),
+            "{:?}",
+            report.problems
+        );
     }
 
     #[test]

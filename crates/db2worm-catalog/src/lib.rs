@@ -281,6 +281,19 @@ mod tests {
                 .deletable
                 .is_empty()
         );
+
+        // A DIFF names its full backup, which is not always the one right before it.
+        let mut manifests = vec![
+            file_backup(BackupKind::Full, 120),
+            file_backup(BackupKind::Full, 60),
+            file_backup(BackupKind::Diff, 5),
+            file_backup(BackupKind::Full, 0),
+        ];
+        manifests[2].original_file_name =
+            db2worm_core::file_index::tar_file_name("images", Some(manifests[0].backup_id));
+        let plan = plan_retention(&manifests, &policy, now);
+        let deletable: Vec<_> = plan.deletable.iter().map(|m| m.backup_id).collect();
+        assert_eq!(deletable, [manifests[1].backup_id]);
     }
 
     #[test]
@@ -2094,7 +2107,10 @@ mod tests {
 
         // Lightweight SQL forecast samples, single-transaction batch insert & pruning (#104)
         let samples = store
-            .list_forecast_samples_since((now - Duration::days(FORECAST_WINDOW_DAYS)).timestamp())
+            .list_forecast_samples_since(
+                (now - Duration::days(FORECAST_WINDOW_DAYS)).timestamp(),
+                None,
+            )
             .unwrap();
         assert_eq!(samples.len(), 42);
         let f_sql = compute_storage_forecast_from_samples(&samples, 15 * GIB, 100 * GIB, 35, now);
@@ -2402,6 +2418,40 @@ mod tests {
         assert_ne!(
             s1.3, s4.3,
             "WORM level upgrade must invalidate summaries_cache stamp (#40)"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconstruct_finds_an_old_database_named_files_but_no_file_backups() {
+        let dir = tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path()).unwrap();
+        let write = |database: &str, tier: &str| {
+            let tier = dir.path().join(tier);
+            std::fs::create_dir_all(&tier).unwrap();
+            let mut manifest =
+                mk_manifest_at(database, BackupKind::Full, Utc::now(), 10 * GIB, false);
+            manifest.archive_size_bytes = 7;
+            manifest.original_size_bytes = 7;
+            std::fs::write(tier.join(&manifest.archive_file_name), b"content").unwrap();
+            std::fs::write(
+                tier.join(manifest.manifest_file_name()),
+                manifest.to_pretty_json().unwrap(),
+            )
+            .unwrap();
+        };
+        write("_files", "root/_files/FULL");
+        write("photos", "root/_files/photos/FULL");
+        write("full", "root/_files/FULL/FULL");
+
+        let store = CatalogStore::open_in_memory().unwrap();
+        let imported = store
+            .reconstruct_from_storage("nas", &backend, "root")
+            .await
+            .unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(
+            store.database_summaries().unwrap()[0].database_name,
+            "_files"
         );
     }
 
@@ -3324,7 +3374,7 @@ mod tests {
         let (_, _, stamp_bytes) = store.active_catalog_stamp().unwrap();
         assert_eq!(stamp_bytes, 1250);
         let samples = store
-            .list_forecast_samples_since((now - Duration::days(1)).timestamp())
+            .list_forecast_samples_since((now - Duration::days(1)).timestamp(), None)
             .unwrap();
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].1, 1250);

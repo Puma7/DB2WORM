@@ -308,7 +308,7 @@ fn copy_folder_notes(
     op_id: OperationId,
 ) -> Vec<ServerSpaceNote> {
     let note = |text: String, is_warning: bool| ServerSpaceNote { text, is_warning };
-    let Some(target) = job.options.local_copy_target() else {
+    let Some(target) = job.local_copy_target() else {
         let text = say!(
             locale,
             "Bitte zuerst einen Ordner eintragen (op={op_id}).",
@@ -700,9 +700,10 @@ pub(super) async fn worm_estimate_api_handler(
 /// 4 Stunden · Protokoll alle 10 Minuten`.
 pub(super) fn describe_job_schedule(
     cfg: &DaemonConfig,
-    schedule: &JobScheduleConfig,
+    job: &BackupJobConfig,
     locale: Locale,
 ) -> String {
+    let schedule = &job.schedule;
     let is_de = locale == Locale::De;
     let time = format!(
         "{:02}:{:02}",
@@ -725,7 +726,7 @@ pub(super) fn describe_job_schedule(
         (h, _, true) => format!("Vollsicherung alle {h} Stunden ab {time}"),
         (h, _, false) => format!("Full backup every {h} hours from {time}"),
     }];
-    if cfg.mode == OperatingMode::Test {
+    if cfg.mode == OperatingMode::Test || !job.takes_diff_and_log(cfg) {
         return parts.remove(0);
     }
     if schedule.diff_enabled {
@@ -802,8 +803,8 @@ pub(super) fn build_job_summary_views(
                 };
                 dest.push_str(&format!(" + {}{when}", local_cp.display()));
             }
-            let schedule_label = describe_job_schedule(cfg, &j.schedule, locale);
-            let next_of = |act| next_job_run(&j.schedule, cfg.mode, act, cfg.schedule_clock(), now);
+            let schedule_label = describe_job_schedule(cfg, j, locale);
+            let next_of = |act| j.next_run(cfg, act, now);
             let next_full = next_of(full_act);
             let next_run_label = next_full.map_or_else(|| "—".to_string(), |t| clock.minute(t));
             let next_any_label = [
@@ -1710,7 +1711,7 @@ pub(super) async fn save_backup_job_handler(
         }
     }
 
-    if let Some(target) = job.options.local_copy_target()
+    if let Some(target) = job.local_copy_target()
         && let Some(reason) = local_copy_folder_conflict(
             &current,
             job.options.temp_staging_dir.as_deref(),
@@ -1816,10 +1817,8 @@ pub(super) async fn save_backup_job_handler(
                 Locale::De => format!("Backup-Job '{name}' gespeichert (op={op_id})."),
                 Locale::En => format!("Saved backup job '{name}' (op={op_id})."),
             };
-            render_backup_jobs_page(
-                &candidate, &state, ui_locale, ui_theme, None, false, msg, false,
-            )
-            .into_response()
+            let flash_id = state.push_flash(msg, false);
+            build_prg_redirect("/backup-jobs", ui_locale, ui_theme, &flash_id, None)
         }
         Err(err) => render_backup_jobs_page_with_draft(
             &current,
@@ -1869,21 +1868,13 @@ pub(super) async fn delete_backup_job_handler(
                     format!("Deleted backup job '{id}'"),
                 ));
             }
-            render_backup_jobs_page(
-                &candidate,
-                &state,
+            let msg = say!(
                 ui_locale,
-                ui_theme,
-                None,
-                false,
-                say!(
-                    ui_locale,
-                    "Backup-Job '{id}' gelöscht (op={op_id}).",
-                    "Deleted backup job '{id}' (op={op_id})."
-                ),
-                false,
-            )
-            .into_response()
+                "Backup-Job '{id}' gelöscht (op={op_id}).",
+                "Deleted backup job '{id}' (op={op_id})."
+            );
+            let flash_id = state.push_flash(msg, false);
+            build_prg_redirect("/backup-jobs", ui_locale, ui_theme, &flash_id, None)
         }
         Err(err) => render_backup_jobs_page(
             &state.config_snapshot(),

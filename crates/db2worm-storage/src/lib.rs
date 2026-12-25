@@ -1664,9 +1664,11 @@ pub(crate) mod tests {
             <Version><Key>backups/other.7z</Key><VersionId>v9</VersionId></Version>
         </ListVersionsResult>"#;
         let versions = parse_list_object_versions_xml(versions_xml, "backups/a.7z").unwrap();
-        assert_eq!(versions.len(), 2);
+        // `null` holds data as well: it is from before versioning was switched on.
+        assert_eq!(versions.len(), 3);
         assert!(!versions[0].is_delete_marker && versions[0].version_id == "v1");
-        assert!(versions[1].is_delete_marker && versions[1].version_id == "dm2");
+        assert!(!versions[1].is_delete_marker && versions[1].version_id == "null");
+        assert!(versions[2].is_delete_marker && versions[2].version_id == "dm2");
 
         // NextVersionIdMarker == "null" MUST be preserved verbatim for pagination (#31).
         let null_marker_xml = r#"<ListVersionsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">

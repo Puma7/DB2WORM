@@ -53,7 +53,15 @@ pub(crate) fn spawn_file_restore(state: &Arc<AppState>, restore: FileRestore) ->
         Lane::Emergency,
         Arc::clone(state),
         ScheduledAction::RestoreTest,
-        format!("file-restore:{}", restore.target_dir.display()),
+        // Without `.` and doubled separators, so that the same folder is always the same key.
+        format!(
+            "file-restore:{}",
+            restore
+                .target_dir
+                .components()
+                .collect::<PathBuf>()
+                .display()
+        ),
         true,
         restore.job_name.clone(),
         true,
@@ -200,7 +208,15 @@ async fn unpack(
     let lzlab = crate::config::resolve_verified_lzlab_for_restore(cfg)
         .await
         .map_err(|err| Failure::new("E_LZLAB", err))?;
-    let archive_password = crate::secrets::resolve_secret(&cfg.data_dir, "DB2WORM_7Z_PASSWORD");
+    let archive_password =
+        crate::secrets::resolve_secret_checked(&cfg.data_dir, "DB2WORM_7Z_PASSWORD").map_err(
+            |err| {
+                Failure::new(
+                    "E_VAULT_ACCESS",
+                    crate::secrets::format_vault_access_hint(&cfg.data_dir, &err),
+                )
+            },
+        )?;
     let previous_passwords = crate::secrets::previous_archive_passwords(&cfg.data_dir);
     progress.set_staging_dir(Some(work_dir.to_path_buf()));
 

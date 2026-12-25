@@ -23,6 +23,7 @@ use crate::benchmark::{
 use crate::jobs::{ArchiveFormat, CompressionOptions, CompressionPriority};
 use crate::pipeline::UPLOAD_BENCHMARK_TMP_PREFIX;
 use crate::run_profile::RunProfile;
+use crate::secrets::create_private_dir_all;
 
 /// The waiting measurement inside `<data_dir>/`; it survives a restart of the service.
 const REQUEST_FILE: &str = "benchmark_request.json";
@@ -173,7 +174,7 @@ impl RealSample {
         floor_bytes: u64,
     ) -> Result<Self, String> {
         let root = data_dir.join("benchmark_tmp");
-        std::fs::create_dir_all(&root).map_err(|e| format!("create the sample folder: {e}"))?;
+        create_private_dir_all(&root).map_err(|e| format!("create the sample folder: {e}"))?;
         // The packed copies of the benchmark need room as well.
         let needed = max_bytes
             .min(backup.size_bytes)
@@ -192,7 +193,7 @@ impl RealSample {
             UPLOAD_BENCHMARK_TMP_PREFIX.as_str(),
             OperationId::new()
         ));
-        create_private_dir(&dir).map_err(|e| format!("create the sample folder: {e}"))?;
+        create_private_dir_all(&dir).map_err(|e| format!("create the sample folder: {e}"))?;
         let sample = Self {
             path: dir.join("sample.bak"),
             dir,
@@ -200,18 +201,6 @@ impl RealSample {
         };
         copy_sample_slice(backup_file, &sample.path, max_bytes)?;
         Ok(sample)
-    }
-}
-
-fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        std::fs::DirBuilder::new().mode(0o700).create(dir)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(dir)
     }
 }
 

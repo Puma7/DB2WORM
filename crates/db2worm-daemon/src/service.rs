@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -191,9 +191,18 @@ fn read_service_log_tail_with_ring(
             sources.push("in_memory_ring_buffer".to_string());
             all_lines = ring.to_vec();
         }
-    } else if !ring.is_empty() && all_lines.last() != ring.last() {
-        sources.push("in_memory_ring_buffer".to_string());
-        all_lines.extend(ring.iter().cloned());
+    } else {
+        // The file usually has most of these lines already.
+        let known: HashSet<&str> = all_lines.iter().map(String::as_str).collect();
+        let new: Vec<String> = ring
+            .iter()
+            .filter(|line| !known.contains(line.as_str()))
+            .cloned()
+            .collect();
+        if !new.is_empty() {
+            sources.push("in_memory_ring_buffer".to_string());
+            all_lines.extend(new);
+        }
     }
 
     if all_lines.len() > max_lines {
@@ -531,10 +540,13 @@ WantedBy=multi-user.target
 }
 
 /// Returns clean copy/paste commands to install `db2wormd` as a Windows Service (`sc.exe` in elevated cmd.exe).
+///
+/// Without `failureflag`, Windows restarts the service only after a crash, not after it stopped
+/// with an error.
 #[must_use]
 pub fn render_windows_service_commands(binary_path: &Path, config_path: &Path) -> String {
     format!(
-        "sc.exe create {svc} binPath= \"\\\"{bin}\\\" run-service --config \\\"{cfg}\\\"\" start= delayed-auto DisplayName= \"DB2WORM Backup Service\"\nsc.exe failure {svc} reset= 86400 actions= restart/60000/restart/60000/restart/60000\nsc.exe start {svc}\n",
+        "sc.exe create {svc} binPath= \"\\\"{bin}\\\" run-service --config \\\"{cfg}\\\"\" start= delayed-auto DisplayName= \"DB2WORM Backup Service\"\nsc.exe failure {svc} reset= 86400 actions= restart/60000/restart/60000/restart/60000\nsc.exe failureflag {svc} 1\nsc.exe start {svc}\n",
         svc = WINDOWS_SERVICE_NAME,
         bin = binary_path.display(),
         cfg = config_path.display(),
@@ -1019,7 +1031,7 @@ mod tests {
         assert!(capped_trunc);
 
         // Ring buffer appends when live serve lines differ from stale disk log tail
-        let extra_ring = vec!["live-serve-line".to_string()];
+        let extra_ring = vec!["new-3".to_string(), "live-serve-line".to_string()];
         let (merged_sources, merged_lines, _) =
             read_service_log_tail_with_ring(&cfg_path, 64 * 1024, 100, &extra_ring);
         assert_eq!(
@@ -1030,10 +1042,7 @@ mod tests {
                 "in_memory_ring_buffer"
             ]
         );
-        assert_eq!(
-            merged_lines.last().map(String::as_str),
-            Some("live-serve-line")
-        );
+        assert_eq!(merged_lines[4..], ["new-3", "live-serve-line"]);
 
         // Global ring buffer fallback when no service log files exist on disk
         push_ring_log_bytes(b"2026-12-20T12:00:00Z INFO ring-fallback-marker\n");

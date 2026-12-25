@@ -223,6 +223,12 @@ pub(crate) fn is_source_ignored(cfg: &DaemonConfig, source_id: Option<&str>, nam
     })
 }
 
+/// Whether an enabled job backs up database `name` of `target`'s server.
+#[must_use]
+pub fn is_backed_up(cfg: &DaemonConfig, target: &DatabaseTargetConfig, name: &str) -> bool {
+    is_covered(cfg, target.engine, &target_key(target), name)
+}
+
 fn is_covered(cfg: &DaemonConfig, engine: DatabaseEngine, server: &str, name: &str) -> bool {
     let is_whole_cluster = |mode: PostgreSqlBackupMode| {
         engine == DatabaseEngine::PostgreSql && mode == PostgreSqlBackupMode::PhysicalBaseAndWal
@@ -313,7 +319,7 @@ pub(crate) async fn list_server_databases(
                 .into_iter()
                 .map(|d| ServerDatabase {
                     name: d.name,
-                    is_online: true,
+                    is_online: d.accepts_connections,
                 })
                 .collect())
         }
@@ -468,6 +474,12 @@ mod tests {
         assert_eq!(names(&cfg, &list), ["a/master", "a/msdb"]);
         cfg.jobs.push(job("a", &["master", "msdb"]));
         assert!(names(&cfg, &list).is_empty());
+
+        let server = cfg.connections[0].to_database_target("", &JobOptionsConfig::default());
+        assert!(is_backed_up(&cfg, &server, "Erp"));
+        let other =
+            connection("x", "db9", mssql).to_database_target("", &JobOptionsConfig::default());
+        assert!(!is_backed_up(&cfg, &other, "erp"));
 
         // A second connection to the same server is neither listed twice nor uncovered.
         cfg.connections.push(connection("b", "DB1", mssql));

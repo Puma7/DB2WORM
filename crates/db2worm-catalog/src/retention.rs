@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Duration, Utc};
+use db2worm_core::file_index::base_id_of_diff;
 use db2worm_core::{BackupId, BackupKind, BackupManifest, DatabaseEngine};
 use serde::{Deserialize, Serialize};
 
@@ -44,6 +45,11 @@ fn same_fork(a: &BackupManifest, b: &BackupManifest) -> bool {
 fn diff_matches_full(diff: &BackupManifest, full: &BackupManifest) -> bool {
     if !same_fork(diff, full) {
         return false;
+    }
+    if diff.engine == DatabaseEngine::Files
+        && let Some(base) = base_id_of_diff(diff)
+    {
+        return full.backup_id.to_string() == base;
     }
     match (&diff.mssql_lsn, &full.mssql_lsn) {
         (Some(ld), Some(lf)) => ld

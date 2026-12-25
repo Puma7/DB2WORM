@@ -1658,7 +1658,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <div class="sub-panel" style="margin-top:0;">
       <h4>{{ btn_backup_now }} <span class="badge badge-info">{{ backup_now_tier_label }}</span></h4>
       <p class="small muted" style="margin-bottom:12px;">
-        {% if is_de %}Startet sofort eine native <strong>{{ backup_now_tier_label }}</strong>-Vollsicherung für alle aktivierten Datenbanken/Jobs (Test: <code>COPY_ONLY FULL</code> ohne LOG-Ketten-Eingriff; Produktion: reguläres <code>FULL</code>).{% else %}Immediately runs a native <strong>{{ backup_now_tier_label }}</strong> backup for all enabled databases/jobs (Test: <code>COPY_ONLY FULL</code> without affecting foreign log chains; Production: regular <code>FULL</code>).{% endif %}
+        {% if is_de %}Startet sofort eine native <strong>{{ backup_now_tier_label }}</strong>-Vollsicherung für alle aktivierten Datenbanken/Jobs (Test: <code>COPY_ONLY FULL</code> ohne LOG-Ketten-Eingriff; Produktion: reguläres <code>FULL</code>). Aktive Datei-Backups laufen mit.{% else %}Immediately runs a native <strong>{{ backup_now_tier_label }}</strong> backup for all enabled databases/jobs (Test: <code>COPY_ONLY FULL</code> without affecting foreign log chains; Production: regular <code>FULL</code>). Enabled file backups run too.{% endif %}
       </p>
       <form method="post" action="/actions/backup-now">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
@@ -2325,6 +2325,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
+  var syncWormLockWeakenedGuard = function () {};
+
   function selectStorageType(kind) {
     document.getElementById('storage_type_input').value = kind;
     document.querySelectorAll('[data-storage-tab]').forEach(function (btn) {
@@ -2339,6 +2341,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     updateTopStorageBadge(kind);
     sftpSyncLockFields(document.getElementById('settings-form'), kind, 'worm_lock_days', 'vendor_profile');
     syncSmbTransportEncryptionGuard();
+    syncWormLockWeakenedGuard();
   }
 
   function syncSmbTestPw(val) {
@@ -2521,14 +2524,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           copyBtn.className = 'btn-secondary btn-sm';
           copyBtn.textContent = IS_DE ? 'Kopieren' : 'Copy';
           copyBtn.addEventListener('click', function () {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              navigator.clipboard.writeText(step.command).then(function () {
-                copyBtn.textContent = IS_DE ? '✓ Kopiert' : '✓ Copied';
-                setTimeout(function () {
-                  copyBtn.textContent = IS_DE ? 'Kopieren' : 'Copy';
-                }, 1800);
-              }).catch(function () {});
-            }
+            // Also works without HTTPS, where the browser has no clipboard access.
+            window.db2wormCopyText(step.command, copyBtn);
           });
           row.appendChild(copyBtn);
           card.appendChild(row);
@@ -3438,17 +3435,28 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     const box = document.getElementById('confirm_worm_lock_weakened');
     if (!days || !row || !box) return;
     const wasGovernance = !!lockMode?.querySelector('option[value="governance"]')?.defaultSelected;
+    const profile = document.getElementById('vendor_profile');
+    function locksFiles() {
+      const kind = document.getElementById('storage_type_input')?.value;
+      if (kind === 's3') return true;
+      if (kind === 'sftp') return false;
+      return ['synology_write_once', 'ubiquiti_unifi_enas', 's3_object_lock'].includes(profile?.value);
+    }
+    const lockedBefore = locksFiles();
     function update() {
       const isS3 = document.getElementById('storage_type_input')?.value === 's3';
       const weaker = (days.value !== '' && Number(days.value) < Number(days.defaultValue))
-        || (isS3 && !wasGovernance && lockMode?.value === 'governance');
+        || (isS3 && !wasGovernance && lockMode?.value === 'governance')
+        || (lockedBefore && !locksFiles());
       row.classList.toggle('hidden', !weaker);
       box.required = weaker;
       if (!weaker) box.checked = false;
     }
-    for (const el of [days, lockMode]) {
+    for (const el of [days, lockMode, profile]) {
       el?.addEventListener('input', update);
+      el?.addEventListener('change', update);
     }
+    syncWormLockWeakenedGuard = update;
     update();
   })();
   toggleEncryptControls();
@@ -4038,12 +4046,22 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       if (choice !== 'rollback' || !targetId) return;
       showInlineResult('config-rollback-result', null, IS_DE ? 'Führe validierten Rollback aus…' : 'Executing validated configuration rollback…', []);
       try {
-        const resp = await fetch('/api/config/rollback', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
-          body: JSON.stringify({ csrf_token: CSRF_TOKEN, id: targetId })
-        });
-        const data = await parseJsonResponse(resp);
+        const rollback = async function (confirmed) {
+          const resp = await fetch('/api/config/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+            body: JSON.stringify({ csrf_token: CSRF_TOKEN, id: targetId, confirm_worm_lock_weakened: confirmed })
+          });
+          return parseJsonResponse(resp);
+        };
+        let data = await rollback(false);
+        if (data.worm_lock_confirm_required && await db2wormConfirm({
+          title: IS_DE ? 'Schwächere Sperre übernehmen?' : 'Accept the weaker lock?',
+          message: data.summary,
+          confirmLabel: IS_DE ? 'Trotzdem zurücksetzen' : 'Roll back anyway'
+        })) {
+          data = await rollback(true);
+        }
         showInlineResult('config-rollback-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), ['op=' + (data.operation_id || '')]);
         if (data.ok) {
           setTimeout(function () { window.location.reload(); }, 900);

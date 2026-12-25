@@ -341,7 +341,13 @@ fn walk_pg_base_chain(
             break;
         }
         if covered_until == limit {
-            len_reaching_target.get_or_insert(chosen.len());
+            // Several segments can end with a commit at exactly this time; all of them count.
+            let is_new = chosen
+                .last()
+                .is_some_and(|seg| seg.last_commit_utc == Some(limit));
+            if is_new || len_reaching_target.is_none() {
+                len_reaching_target = Some(chosen.len());
+            }
         }
         if let Some(seg) = wal_by_coords.get(&next_cur) {
             chosen.push((*seg).clone());
@@ -368,10 +374,11 @@ fn walk_pg_base_chain(
     if covered_until == limit
         && let Some(len) = len_reaching_target
     {
-        post_gap = None;
         // Replaying everything is only exact when no unread segment can hide a later commit.
         // Otherwise the target stays: PostgreSQL then refuses to start rather than replay too much.
+        // A gap behind it is the reason why, so it stays as well.
         if chosen[..len].iter().all(|seg| seg.wal_commits_inspected) {
+            post_gap = None;
             chosen.truncate(len);
             recovery_target = None;
         }
@@ -399,19 +406,38 @@ pub fn resolve_pg_pitr_chain_with_segsize(
     wal_segsize_bytes: u64,
 ) -> Result<PgRestorePlan, PgError> {
     let limit = target_utc.unwrap_or(DateTime::<Utc>::MAX_UTC);
-
-    let base = base_backups
+    let mut bases: Vec<&PgBaseBackupInfo> = base_backups
         .iter()
         .filter(|b| b.verified && b.finished_at_utc <= limit)
-        .max_by_key(|b| b.finished_at_utc)
-        .ok_or(PgError::NoBaseBackupFound)?;
+        .collect();
+    bases.sort_by_key(|b| std::cmp::Reverse(b.finished_at_utc));
+    let sorted_wals = parse_sorted_wals(wal_segments)?;
 
-    let (plan, post_gap) = walk_pg_base_chain(
-        base,
-        &parse_sorted_wals(wal_segments)?,
-        target_utc,
-        wal_segsize_bytes,
-    )?;
+    // An older base backup can reach a given time as well when WAL of the newest one is missing.
+    // Without a time, the newest state is wanted: an older one must not be used silently.
+    if target_utc.is_none() {
+        bases.truncate(1);
+    }
+    let mut newest_error = None;
+    for base in bases {
+        match plan_from_base(base, &sorted_wals, target_utc, wal_segsize_bytes) {
+            Ok(plan) => return Ok(plan),
+            Err(err) => {
+                newest_error.get_or_insert(err);
+            }
+        }
+    }
+    Err(newest_error.unwrap_or(PgError::NoBaseBackupFound))
+}
+
+/// A plan from this base backup, or an error if it does not reach the requested time without a gap.
+fn plan_from_base(
+    base: &PgBaseBackupInfo,
+    sorted_wals: &[(WalCoords, &PgWalSegmentInfo)],
+    target_utc: Option<DateTime<Utc>>,
+    wal_segsize_bytes: u64,
+) -> Result<PgRestorePlan, PgError> {
+    let (plan, post_gap) = walk_pg_base_chain(base, sorted_wals, target_utc, wal_segsize_bytes)?;
 
     if let Some((expected, next_available)) = post_gap {
         return Err(PgError::WalGapDetected {

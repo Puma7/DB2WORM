@@ -92,6 +92,11 @@ pub enum RestoreError {
     #[error("{0}")]
     Files(String),
 
+    #[error(
+        "'{0}' already contains files of an earlier restore. They would be mixed into this one and could lead past the chosen time. Nothing was changed. Next step: choose a new or empty output folder"
+    )]
+    OutputNotEmpty(String),
+
     #[error("Restore operation cancelled by operator before database commit")]
     Cancelled,
 
@@ -1306,6 +1311,21 @@ pub fn generate_mssql_restore_script_with_options(
     let mut saw_primary_data = false;
     let mut next_file_idx: usize = 0;
 
+    // The time can lie inside a log that is followed by another one, because backups overlap. SQL
+    // Server then refuses the next log (error 4305 or 4338). So each log may already finish the restore,
+    // and what follows only runs while the database still waits for more.
+    let q_literal = quote_literal(target_db_name)?;
+    let finishes_at_time =
+        stop_at_local_str.is_some() && opts.recovery_clause == MsSqlRecoveryClause::Recovery;
+    let (while_restoring, log_recovery) = if finishes_at_time {
+        (
+            format!("IF DATABASEPROPERTYEX({q_literal}, 'Status') = 'RESTORING'\n    "),
+            "RECOVERY",
+        )
+    } else {
+        (String::new(), "NORECOVERY")
+    };
+
     let checksum_clause = if opts.use_checksum { ", CHECKSUM" } else { "" };
     for (idx, (kind, path)) in steps.iter().enumerate() {
         let q_path = quote_literal(path)?;
@@ -1366,7 +1386,7 @@ pub fn generate_mssql_restore_script_with_options(
             BackupKind::Log => {
                 if let Some(ref iso) = stop_at_local_str {
                     sql.push_str(&format!(
-                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}{move_suffix}, STOPAT = '{iso}';\n"
+                        "{while_restoring}RESTORE LOG {q_target} FROM DISK = {q_path} WITH {log_recovery}{checksum_clause}{move_suffix}, STOPAT = '{iso}';\n"
                     ));
                 } else {
                     sql.push_str(&format!(
@@ -1379,7 +1399,9 @@ pub fn generate_mssql_restore_script_with_options(
 
     match &opts.recovery_clause {
         MsSqlRecoveryClause::Recovery => {
-            sql.push_str(&format!("\nRESTORE DATABASE {q_target} WITH RECOVERY;\n"));
+            sql.push_str(&format!(
+                "\n{while_restoring}RESTORE DATABASE {q_target} WITH RECOVERY;\n"
+            ));
             sql.push_str(&format!(
                 "DBCC CHECKDB ({}) WITH NO_INFOMSGS, ALL_ERRORMSGS;\n",
                 quote_literal(target_db_name)?
@@ -1522,7 +1544,7 @@ pub fn select_postgres_best_reachable_strategy(
     match (physical, logical) {
         (Some(Ok(best)), Ok(logical_m)) => {
             if logical_m.created_at_utc > best.plan.covered_until_utc {
-                Ok((PgRestoreStrategy::LogicalDump(logical_m), None))
+                Ok((PgRestoreStrategy::LogicalDump(logical_m), best.limitation))
             } else {
                 Ok((PgRestoreStrategy::PhysicalPitr(best.plan), best.limitation))
             }
@@ -1695,6 +1717,12 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
     let archive_tmp = extract_dir.join("_archives");
     let base_dir = extract_dir.join("basebackup");
     let wal_dir = extract_dir.join("wal_archive");
+    // WAL or tablespaces of an earlier run would be replayed as well and lead past the chosen time.
+    for dir in [&base_dir, &wal_dir] {
+        if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+            return Err(RestoreError::OutputNotEmpty(dir.display().to_string()));
+        }
+    }
     create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
     create_dir_tracked(&base_dir, &mut cleanup_guard)?;
     create_dir_tracked(&wal_dir, &mut cleanup_guard)?;
@@ -2119,17 +2147,16 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
 }
 
 /// Validates a PostgreSQL restore target DB name (rejects leading `-`, control chars, unsafe chars, #48).
-fn validate_pg_target_db(
+pub fn validate_pg_target_db(
     target_db_name: &str,
     allow_overwrite: bool,
     skip_restore_test_suffix_guard: bool,
 ) -> Result<(), RestoreError> {
     if target_db_name.is_empty()
-        || target_db_name.starts_with('-')
         || !target_db_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
-        || target_db_name != target_db_name.trim()
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
+        || db2worm_db_postgres::validate_pg_database_name(target_db_name).is_err()
     {
         return Err(RestoreError::InvalidTargetName(target_db_name.to_string()));
     }
@@ -2523,6 +2550,32 @@ mod tests {
         .unwrap();
         assert!(script.contains("Legacy manifest lacks RESTORE FILELISTONLY"));
         assert!(!script.contains("MOVE N'PrimaryData'"));
+    }
+
+    #[test]
+    fn only_a_restore_to_a_time_that_ends_online_may_finish_early() {
+        let steps = vec![
+            (BackupKind::Full, "/b/f.bak".to_string()),
+            (BackupKind::Log, "/b/1.trn".to_string()),
+            (BackupKind::Log, "/b/2.trn".to_string()),
+        ];
+        let finishes_early = |stop_at_utc, recovery_clause| {
+            generate_mssql_restore_script_with_options(
+                "App_RestoreTest",
+                &steps,
+                &MsSqlRestoreScriptOptions {
+                    stop_at_utc,
+                    recovery_clause,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .contains("= 'RESTORING'")
+        };
+        let time = Some(Utc::now());
+        assert!(finishes_early(time, MsSqlRecoveryClause::Recovery));
+        assert!(!finishes_early(None, MsSqlRecoveryClause::Recovery));
+        assert!(!finishes_early(time, MsSqlRecoveryClause::NoRecovery));
     }
 
     #[tokio::test]
@@ -3838,6 +3891,11 @@ mod tests {
         let sql_stopat =
             generate_mssql_restore_script("erp_RestoreTest", false, &steps, Some(now)).unwrap();
         assert!(sql_stopat.contains("STOPAT ="));
+        // The time may already be reached by an earlier log; every later step then has to stay out.
+        assert!(sql_stopat.contains(
+            "IF DATABASEPROPERTYEX(N'erp_RestoreTest', 'Status') = 'RESTORING'\n    RESTORE LOG"
+        ));
+        assert!(sql_stopat.contains("= 'RESTORING'\n    RESTORE DATABASE"));
 
         // 3. Kill `generate_mssql_restore_script_with_options` `!full_has_logical && !opts.allow_overwrite` mutant.
         let sql_overwrite_legacy = generate_mssql_restore_script_with_options(
@@ -3886,6 +3944,12 @@ mod tests {
 
         // 4. Kill `validate_pg_target_db` `b == b'-'` -> `b != b'-'` mutant.
         assert!(validate_pg_target_db("my-app_RestoreTest", false, false).is_ok());
+        for name in ["erp.prod", "büro"] {
+            assert!(validate_pg_target_db(name, true, false).is_ok(), "{name}");
+        }
+        for name in ["-erp", " erp", "a;b", "a'b", ""] {
+            assert!(validate_pg_target_db(name, true, false).is_err(), "{name}");
+        }
         assert!(matches!(
             validate_pg_target_db("my$app_RestoreTest", false, false),
             Err(RestoreError::InvalidTargetName(_))
@@ -4536,6 +4600,19 @@ mod tests {
         )
         .await
         .unwrap();
+        let again = stage_and_decrypt_postgres_pitr_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            &tl.manifests,
+            Some(&tl.manifest_dirs),
+            &plan,
+            None,
+            None,
+            &out,
+            &RestoreStageHooks::default(),
+        )
+        .await;
+        assert!(matches!(again, Err(RestoreError::OutputNotEmpty(_))));
         assert_eq!(kit.wal_files_staged, 2);
         assert_eq!(kit.history_files_staged, 1);
         assert!(kit.tablespace_tars.is_empty());

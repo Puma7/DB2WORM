@@ -50,9 +50,11 @@
             Start="auto"
             ErrorControl="normal"
             Arguments='run-service --config "[DATAFOLDER]db2worm.toml"'>
-          <!-- Delayed auto-start avoids boot races with MSSQLSERVER and Tailscale (#100). -->
+          <!-- Delayed auto-start avoids boot races with MSSQLSERVER and Tailscale (#100).
+               FailureActionsWhen restarts the service also after it stopped with an error, not only after a crash. -->
           <ServiceConfig
               DelayedAutoStart="yes"
+              FailureActionsWhen="failedToStopOrReturnedError"
               OnInstall="yes"
               OnReinstall="yes" />
           <util:ServiceConfig
@@ -91,8 +93,11 @@
         <File Id="SevenZipDll" Source="$(var.DistDir)\7z.dll" />
       </Component>
 
+      <!-- lzlab.exe carries no version. Without DefaultVersion, Windows Installer keeps an old file whose dates
+           differ; with it, a file without a version always counts as older. The file must stay the key path:
+           with another one, removing the previous version at the end of an upgrade deletes lzlab.exe. -->
       <Component Id="LzLabBundled" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F0100A">
-        <File Id="LzLabExe" Source="$(var.DistDir)\lzlab.exe" KeyPath="yes" />
+        <File Id="LzLabExe" Source="$(var.DistDir)\lzlab.exe" DefaultVersion="1.0.0.0" KeyPath="yes" />
       </Component>
 
       <Component Id="LicenseDocs" Guid="A14C6D20-3F19-4C7A-B1B5-9B42E7F01009">

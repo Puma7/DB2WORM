@@ -1239,19 +1239,21 @@ async fn execute_single_mssql_standby_db_with_progress(
         StandbySyncDecision::ApplyIncremental { steps } => {
             sync_action = "incremental".to_string();
             let prefix_len = plan.steps.len().saturating_sub(steps.len());
-            let mut seeded_files: Vec<MsSqlLogicalFile> = Vec::new();
-            let mut seen_seed = std::collections::HashSet::new();
+            // What was really applied counts first: files that came with a LOG are not in the FULL.
+            let mut seeded_files: Vec<MsSqlLogicalFile> = prev_state
+                .as_ref()
+                .map(|prev| prev.applied_logical_files.clone())
+                .unwrap_or_default();
+            let mut seen_seed: std::collections::HashSet<String> = seeded_files
+                .iter()
+                .map(|lf| lf.logical_name.to_ascii_lowercase())
+                .collect();
             for prev_step in &plan.steps[..prefix_len] {
                 for lf in &prev_step.logical_files {
                     if seen_seed.insert(lf.logical_name.to_ascii_lowercase()) {
                         seeded_files.push(lf.clone());
                     }
                 }
-            }
-            if seeded_files.is_empty()
-                && let Some(ref prev) = prev_state
-            {
-                seeded_files = prev.applied_logical_files.clone();
             }
             let mut applied_lf = seeded_files.clone();
             let sub_plan = RestorePlan {
@@ -1340,15 +1342,26 @@ async fn execute_single_mssql_standby_db_with_progress(
                                 ) {
                                     Err(PreCommitError::Cancelled)
                                 } else {
-                                    let mut step_err: Option<String> = None;
-                                    if matches!(
-                                        db_state,
-                                        TargetDbState::Online | TargetDbState::Standby
-                                    ) && let Err(e) =
-                                        executor.disconnect_mssql_sessions(target_db).await
+                                    // The download can take long. Somebody may have brought the
+                                    // database online by hand in the meantime.
+                                    let mut step_err = match executor
+                                        .query_mssql_db_state(target_db)
+                                        .await
                                     {
-                                        step_err = Some(e);
-                                    }
+                                        Ok(now) if now != db_state => Some(format!(
+                                            "The state of '{target_db}' changed during the download from {db_state:?} to {now:?}; nothing was applied. Next step: if you brought it online on purpose, press Emergency Failover for this task"
+                                        )),
+                                        Ok(TargetDbState::Online | TargetDbState::Standby) => {
+                                            executor
+                                                .disconnect_mssql_sessions(target_db)
+                                                .await
+                                                .err()
+                                        }
+                                        Ok(_) => None,
+                                        Err(err) => Some(format!(
+                                            "Failed querying state of target DB '{target_db}': {err}"
+                                        )),
+                                    };
                                     if step_err.is_none() {
                                         for (idx, (kind, local_path)) in files.iter().enumerate() {
                                             let is_last = idx + 1 == files.len();
@@ -2354,8 +2367,10 @@ pub(super) async fn execute_single_postgres_standby_db_with_progress(
         };
     }
     let verify_prev = (!target_changed).then_some(prev_state.as_ref()).flatten();
-    let need_verify =
-        should_run_checkdb(task, verify_prev, &latest_id, force_verify, clock, now_utc);
+    // A failover that waits for the newest dump has no time for a check, and would cut it off.
+    let failover_waits = is_waiting_for(data_dir, &task.id, target_db);
+    let need_verify = !failover_waits
+        && should_run_checkdb(task, verify_prev, &latest_id, force_verify, clock, now_utc);
 
     if up_to_date && !need_verify {
         cur_state.last_sync_utc = Some(now_utc);
@@ -2431,6 +2446,7 @@ pub(super) async fn execute_single_postgres_standby_db_with_progress(
 
     if !up_to_date
         && !force_verify
+        && !failover_waits
         && let Some(last_error) = cur_state.last_error.clone()
         && seed_retry_not_before(cur_state.seed_failure.as_ref(), &latest_id)
             .is_some_and(|t| now_utc < t)
@@ -3014,8 +3030,17 @@ pub async fn promote_standby_task_with_executor(
         }
     }
 
-    if state_dirty {
-        save_standby_state_logged(&state_store, data_dir);
+    if state_dirty && let Err(err) = save_promotion_fence(&state_store, data_dir).await {
+        // Without this entry the next sync would take the database for a mirror.
+        for db in &summary.promoted_dbs {
+            summary.failed_dbs.push((
+                db.clone(),
+                format!(
+                    "'{db}' is online, but DB2WORM could not remember that it took over: {err}. Next step: keep the mirror '{}' switched off, free up space in the data folder, then press Emergency Failover once more",
+                    task.id
+                ),
+            ));
+        }
     }
     if target_conn.engine == DatabaseEngine::PostgreSql {
         for db in &summary.promoted_dbs {
@@ -3026,4 +3051,18 @@ pub async fn promote_standby_task_with_executor(
     }
 
     summary
+}
+
+/// Saves which databases took over. A short lock on the file, for example by a virus scanner, must
+/// not lose that.
+async fn save_promotion_fence(store: &StandbyStateStore, data_dir: &Path) -> Result<(), String> {
+    let mut result = store.save(data_dir);
+    for _ in 0..4 {
+        if result.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        result = store.save(data_dir);
+    }
+    result
 }

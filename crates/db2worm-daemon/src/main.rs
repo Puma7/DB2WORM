@@ -633,7 +633,7 @@ fn run_recovery_sheet_cmd(
         chrono::Utc::now(),
         locale,
     );
-    if let Some(ref err) = doc.catalog_error {
+    if let Some(err) = doc.catalog_error.as_ref().or(doc.vault_error.as_ref()) {
         return Err(format!("Refusing to export incomplete recovery sheet: {err}").into());
     }
     let rendered = match fmt {
@@ -957,7 +957,12 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
             let cat = std::sync::Mutex::new(db2worm_catalog::CatalogStore::open(
                 &cfg.data_dir.join("catalog.db"),
             )?);
-            let run = CommandRun::start(
+            let known_job = job.as_deref().and_then(|id| {
+                cfg.jobs
+                    .iter()
+                    .find(|j| j.id.eq_ignore_ascii_case(id.trim()))
+            });
+            let run = CommandRun::start_job(
                 op_id,
                 sched_action,
                 if sched_action == ScheduledAction::RestoreTest {
@@ -965,7 +970,8 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                 } else {
                     RunKind::Backup
                 },
-                job.clone(),
+                known_job.map(|j| j.id.clone()),
+                known_job.map(|j| j.name.clone()).or_else(|| job.clone()),
             );
             let summary = if let Some(job_id) = job.as_deref().filter(|s| !s.trim().is_empty()) {
                 Box::pin(execute_named_backup_job_with_override(

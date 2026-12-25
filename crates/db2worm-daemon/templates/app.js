@@ -536,6 +536,9 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
     '/backup-jobs': '/backup-jobs',
     '/restore': '/restore',
     '/standby': '/standby',
+    '/standby/takeover': '/standby/takeover',
+    '/servers': '/servers',
+    '/files': '/files',
     '/history': '/history',
     '/settings': '/settings',
     '/setup': '/setup'
@@ -545,8 +548,8 @@ document.querySelectorAll('input.js-time').forEach(function (picker) {
   const rawBodyPath = (document.body && document.body.getAttribute('data-path')) || '/';
   const currentPath = Object.prototype.hasOwnProperty.call(SAFE_UI_PATHS, rawBodyPath)
     ? SAFE_UI_PATHS[rawBodyPath]
-    : '/';
-  const SAFE_VIEW_PARAMS = ['db', 'engine', 'stop_at', 'q', 'outcome', 'sort', 'dir', 'edit', 'new', 'wizard', 'runs'];
+    : (/^\/history\/run\/[A-Za-z0-9_-]+$/.test(rawBodyPath) ? rawBodyPath : '/');
+  const SAFE_VIEW_PARAMS = ['db', 'engine', 'source', 'stop_at', 'task', 'op', 'q', 'outcome', 'sort', 'dir', 'edit', 'new', 'wizard', 'runs'];
 
   function activeTheme() {
     return document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';

@@ -20,7 +20,8 @@ use db2worm_archiver::{LzLabArchiver, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::{CatalogBackupRow, CatalogStore};
 use db2worm_core::file_index::{EntryKind, FileIndex, INDEX_VERSION, IndexEntry};
 use db2worm_core::{
-    AuditEvent, BackupId, BackupKind, DiskGuardConfig, FILE_BACKUP_DIR, OperationId, SecretString,
+    AuditEvent, BackupId, BackupKind, DiskGuardConfig, FILE_BACKUP_DIR, MANIFEST_FILE_SUFFIX,
+    OperationId, SecretString,
 };
 use db2worm_notify::ProblemKey;
 use db2worm_storage::{StorageBackend, join_rel};
@@ -94,22 +95,48 @@ impl BaseState {
         write_json_atomic(&dir, &Self::file_name(job_id), self)
     }
 
-    /// The server still has the same name, storage and folder, and the catalog knows no newer FULL.
-    /// Retention protects only the newest FULL before a DIFF.
+    /// The server still has the same name, storage and folder, and the catalog knows no newer FULL
+    /// of this server on this storage. An encrypted job never builds on an unencrypted FULL.
     fn is_current(&self, cfg: &DaemonConfig, source_id: &str, rows: &[CatalogBackupRow]) -> bool {
         let newest_full = rows
             .iter()
-            .filter(|r| r.manifest.backup_kind == BackupKind::Full)
+            .filter(|r| {
+                r.manifest.backup_kind == BackupKind::Full
+                    && r.target_id == self.target_id
+                    && r.manifest
+                        .source_id
+                        .as_deref()
+                        .is_none_or(|id| id == source_id)
+            })
             .max_by_key(|r| r.manifest.created_at_utc);
         self.source_id == source_id
             && self.target_id == cfg.storage.target_id
             && self.subdir == cfg.storage.subdir
-            && newest_full.is_some_and(|r| r.manifest.backup_id == self.backup_id)
+            && newest_full.is_some_and(|r| {
+                r.manifest.backup_id == self.backup_id
+                    && (r.manifest.encrypted || !cfg.encrypt_archives)
+            })
     }
 
     fn is_overdue(&self, full_every_days: u32, now: DateTime<Utc>) -> bool {
         now - self.created_at_utc >= Duration::days(i64::from(full_every_days)) - FULL_TOLERANCE
     }
+}
+
+/// Forgets the last FULL of a deleted job, so that a new job with the same name starts with its own.
+pub(crate) fn forget_base(data_dir: &Path, job_id: &str) {
+    let path = data_dir.join(BASE_DIR).join(BaseState::file_name(job_id));
+    if let Err(err) = std::fs::remove_file(&path)
+        && err.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(path = %path.display(), error = %err, "The file list of a deleted job could not be removed");
+    }
+}
+
+/// How old the newest FULL of a healthy job can get, before the cleanup of old backups stops: the
+/// next FULL can wait for the next chosen weekday, and may fail for two days.
+fn full_max_age_hours(job: &FileJobConfig) -> i64 {
+    (i64::from(job.full_every_days) + 7 + 2) * 24
 }
 
 /// Why a run failed, with the next step.
@@ -252,6 +279,8 @@ struct Stored {
     changed: usize,
     archive: String,
     problems: Vec<Problem>,
+    /// The next FULL is due, but would lose the folders that cannot be read.
+    is_full_waiting: bool,
 }
 
 async fn run_file_backup(
@@ -281,9 +310,14 @@ async fn run_file_backup(
                 Failure::new(
                     "E_FILES_MISSING",
                     format!(
-                        "The backup is stored, but {} file(s) or folder(s) are missing or in an older version. {}",
+                        "The backup is stored, but {} file(s) or folder(s) are missing or in an older version. {}{}",
                         stored.problems.len(),
-                        describe_problems(&stored.problems)
+                        describe_problems(&stored.problems),
+                        if stored.is_full_waiting {
+                            ". The next full backup is due, but waits until all folders can be read. Until then the backups keep growing and old ones are not removed"
+                        } else {
+                            ""
+                        }
                     ),
                 )
             })
@@ -422,6 +456,7 @@ async fn back_up(
         progress: Some(progress.clone()),
         lzlab,
         network_path_label,
+        full_max_age_hours: full_max_age_hours(job),
         ..PipelineExecutionOptions::default()
     };
     let stored = pack_and_store(
@@ -473,6 +508,9 @@ async fn pack_and_store(
         ));
     }
 
+    let is_full_waiting = base
+        .as_ref()
+        .is_some_and(|b| b.is_overdue(job.full_every_days, started_at));
     let kind = if base.is_some() {
         BackupKind::Diff
     } else {
@@ -556,6 +594,7 @@ async fn pack_and_store(
         changed: files(|e| !e.is_in_base),
         archive: outcome.remote_archive_path.clone(),
         problems: packed.problems,
+        is_full_waiting,
     };
     if kind == BackupKind::Full {
         let base = BaseState {
@@ -600,7 +639,11 @@ async fn usable_base(
         .file_size(&base.rel_path)
         .await
         .map_err(PipelineError::from)?;
-    if on_storage != Some(base.archive_bytes) {
+    let manifest = backend
+        .file_size(&format!("{}{MANIFEST_FILE_SUFFIX}", base.rel_path))
+        .await
+        .map_err(PipelineError::from)?;
+    if on_storage != Some(base.archive_bytes) || manifest.is_none() {
         warn!(job = %job.id, archive = %base.rel_path, "The last full file backup is missing or damaged on the storage; making a new one");
         return Ok(None);
     }

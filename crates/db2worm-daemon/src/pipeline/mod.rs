@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -549,6 +550,9 @@ fn is_recognized_legacy_non_anchor_artifact(file_name: &str) -> bool {
         || (lower.contains("_diff_") && (lower.ends_with(".7z") || lower.ends_with(".zip")))
 }
 
+/// Folder in the staging directory that `pg_basebackup` writes the cluster copy into.
+pub(crate) const PG_BASEBACKUP_DIR: &str = "basebackup";
+
 /// Fail-safe predicate: returns `true` ONLY when `dir` is definitely an orphaned disposable
 /// staging directory (`COPY_ONLY`, `DIFF`, PostgreSQL `pg_dump`, files and folders, or empty pre-backup dir) with
 /// zero `.trn` files, zero log-committed markers, zero symlinks, and zero potentially-committed
@@ -560,15 +564,20 @@ fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
     let mut marker: Option<StagingMarker> = None;
     let mut saw_marker_file = false;
     let mut other_files: Vec<String> = Vec::new();
+    let mut has_base_backup = false;
     for entry in entries.flatten() {
         let p = entry.path();
         let Ok(meta) = std::fs::symlink_metadata(&p) else {
             return false;
         };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if meta.is_dir() && name == PG_BASEBACKUP_DIR {
+            has_base_backup = true;
+            continue;
+        }
         if meta.file_type().is_symlink() || meta.is_dir() {
             return false;
         }
-        let name = entry.file_name().to_string_lossy().into_owned();
         if name.eq_ignore_ascii_case("ATTENTION_REQUIRED_LOG_COMMITTED.txt")
             || name.eq_ignore_ascii_case("ATTENTION_REQUIRED_FULL_BASE_COMMITTED.txt")
         {
@@ -589,6 +598,13 @@ fn is_safe_orphaned_non_log_staging_dir(dir: &Path) -> bool {
         } else {
             other_files.push(name);
         }
+    }
+    if has_base_backup
+        && !marker
+            .as_ref()
+            .is_some_and(|m| m.engine == Some(DatabaseEngine::PostgreSql))
+    {
+        return false;
     }
     if saw_marker_file {
         let Some(m) = marker else {
@@ -740,7 +756,7 @@ pub use self::benchmark::{
 use self::local_copy::write_local_copy;
 pub(crate) use self::local_copy::{
     CopyDatabase, OfflineStorage, check_copy_folder_writable, clean_copy_folder,
-    databases_in_copy_folder, preview_copy_cleanup,
+    databases_in_copy_folder, is_inside, preview_copy_cleanup,
 };
 pub use self::local_copy::{
     LocalCopyContent, LocalCopyTarget, cloud_sync_service, local_copy_folder_conflict,
@@ -761,7 +777,7 @@ pub use self::restore_test::{
 pub use self::storage::{
     ObservedTailscaleLinkState, TAILSCALE_LINK_STATE_FILE, check_network_gate,
     diagnose_configured_tailscale, effective_smb_require_encryption, extract_remote_storage_host,
-    format_transfer_throughput, format_transport_telemetry_badge,
+    format_transfer_throughput, format_transport_telemetry_badge, keeps_transport_protection,
     load_observed_tailscale_link_state, load_observed_tailscale_link_state_for_config,
     open_configured_storage, open_configured_storage_interactive,
     open_configured_storage_with_s3_override, save_observed_tailscale_link_state,

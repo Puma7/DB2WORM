@@ -336,6 +336,13 @@ pub(super) async fn save_settings_handler(
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if form.lzlab_binary_path.is_some() {
         candidate.lzlab.binary_path = clean_opt(form.lzlab_binary_path).map(PathBuf::from);
+        if let Some(path) = candidate.lzlab.configured_binary_path()
+            && let Some(problem) = crate::config::untrusted_lzlab_path(path, &current, ui_locale)
+        {
+            let msg = format!("{problem} (op={op_id})");
+            return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+                .into_response();
+        }
     }
     if form.lzlab_expected_sha256.is_some() {
         candidate.lzlab.expected_sha256 =
@@ -993,10 +1000,43 @@ pub(super) async fn verify_secret_fingerprint_handler(
             .into_response();
     }
 
-    let data_dir = cfg.data_dir.clone();
+    // Only archive passwords can be checked. Any other name would turn this into a way to test
+    // guesses for every secret and environment variable of the service.
+    let vault_dir = cfg.data_dir.clone();
+    let vault =
+        tokio::task::spawn_blocking(move || SecretVault::load(&vault_dir).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+    let is_archive_password = clean_key == "DB2WORM_7Z_PASSWORD"
+        || cfg
+            .jobs
+            .iter()
+            .any(|job| job.compression.password_env.trim() == clean_key)
+        || crate::secrets::previous_archive_password_keys(&vault).contains(&clean_key);
+    if !is_archive_password {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SecretVerifyFingerprintResponse {
+                ok: false,
+                configured: false,
+                matched: false,
+                key_name: clean_key,
+                source: "invalid".to_string(),
+                expected_fingerprint: None,
+                candidate_fingerprint: None,
+                summary: say!(
+                    ui_locale,
+                    "Hier lassen sich nur Archiv-Passwörter prüfen (op={op_id}).",
+                    "Only archive passwords can be checked here (op={op_id})."
+                ),
+                operation_id: op_id.to_string(),
+            }),
+        )
+            .into_response();
+    }
+
     let key_for_bg = clean_key.clone();
     let verify_res = tokio::task::spawn_blocking(move || {
-        let vault = SecretVault::load(&data_dir).unwrap_or_default();
         let (src, stored_opt) = vault.resolve_with_source(&key_for_bg, |k| std::env::var(k).ok());
         let cand_fp = compute_key_check_fingerprint(&candidate);
         match stored_opt {
@@ -1201,12 +1241,16 @@ pub(super) async fn config_history_diff_handler(
 pub(super) struct ConfigRollbackRequest {
     pub(super) csrf_token: Option<String>,
     pub(super) id: Option<String>,
+    #[serde(default)]
+    pub(super) confirm_worm_lock_weakened: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub(super) struct ConfigRollbackResponse {
     pub(super) ok: bool,
     pub(super) rolled_back_to_id: Option<String>,
+    /// The snapshot has a weaker WORM lock; nothing was changed until that is confirmed.
+    pub(super) worm_lock_confirm_required: bool,
     pub(super) summary: String,
     pub(super) operation_id: String,
 }
@@ -1227,6 +1271,32 @@ pub(super) async fn config_rollback_handler(
     let data_dir = current.data_dir.clone();
     let cfg_path = state.config_path.clone();
     let requested_id = req.id.clone();
+
+    if !req.confirm_worm_lock_weakened {
+        let (dir, id) = (data_dir.clone(), requested_id.clone());
+        let target = tokio::task::spawn_blocking(move || {
+            crate::config_history::load_rollback_target(&dir, id.as_deref())
+        })
+        .await;
+        // A snapshot that cannot be read is reported by the rollback itself.
+        if let Ok(Ok(target)) = target
+            && let Some(weakening) = WormLockWeakening::detect(&state, &current, &target)
+        {
+            let what = weakening.describe(ui_locale);
+            return Json(ConfigRollbackResponse {
+                ok: false,
+                rolled_back_to_id: None,
+                worm_lock_confirm_required: true,
+                summary: say!(
+                    ui_locale,
+                    "Nicht zurückgesetzt: {what}. Neue Backups wären dadurch schlechter geschützt. Bestätige das, um fortzufahren (op={op_id}).",
+                    "Not rolled back: {what}. New backups would be less protected. Confirm this to continue (op={op_id})."
+                ),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    }
 
     let res = tokio::task::spawn_blocking(move || {
         let mut outcome =
@@ -1290,6 +1360,7 @@ pub(super) async fn config_rollback_handler(
             Json(ConfigRollbackResponse {
                 ok: true,
                 rolled_back_to_id: Some(meta.id),
+                worm_lock_confirm_required: false,
                 summary,
                 operation_id: op_id.to_string(),
             })
@@ -1324,6 +1395,7 @@ pub(super) async fn config_rollback_handler(
                 Json(ConfigRollbackResponse {
                     ok: false,
                     rolled_back_to_id: None,
+                    worm_lock_confirm_required: false,
                     summary,
                     operation_id: op_id.to_string(),
                 }),
@@ -1340,6 +1412,7 @@ pub(super) async fn config_rollback_handler(
                 Json(ConfigRollbackResponse {
                     ok: false,
                     rolled_back_to_id: None,
+                    worm_lock_confirm_required: false,
                     summary,
                     operation_id: op_id.to_string(),
                 }),
@@ -1414,12 +1487,24 @@ pub(super) async fn apply_update_handler(
         return err.into_response();
     }
     let op_id = OperationId::new();
+    let (locale, _) = resolve_ui_prefs(&state.config_snapshot(), &headers, None);
+    let busy = |running: usize| {
+        say!(
+            locale,
+            "Kein Update möglich, solange noch {running} Sicherung(en) oder Wiederherstellung(en) laufen. Warte, bis sie fertig sind.",
+            "Cannot update while {running} backup or restore job(s) are running. Wait until they have finished."
+        )
+    };
     // Serialize manual updates against both concurrent apply requests and active backup jobs
     // (eliminates TOCTOU race where a scheduled backup starts mid-update, #117, #126).
     let Ok(_update_guard) = state.update_lock.try_lock() else {
         return Json(serde_json::json!({
             "ok": false,
-            "error": "Another software update apply operation is already in progress.",
+            "error": say!(
+                locale,
+                "Ein anderes Update läuft bereits. Warte, bis es fertig ist.",
+                "Another update is already running. Wait until it has finished."
+            ),
             "operation_id": op_id.to_string(),
         }))
         .into_response();
@@ -1427,10 +1512,7 @@ pub(super) async fn apply_update_handler(
     let Some(_exec_guard) = state.coordinator.lanes().try_exclusive() else {
         return Json(serde_json::json!({
             "ok": false,
-            "error": format!(
-                "Cannot apply update while {} backup/restore job(s) are running",
-                state.coordinator.running_jobs_count().max(1)
-            ),
+            "error": busy(state.coordinator.running_jobs_count().max(1)),
             "operation_id": op_id.to_string(),
         }))
         .into_response();
@@ -1439,7 +1521,7 @@ pub(super) async fn apply_update_handler(
     if running > 0 {
         return Json(serde_json::json!({
             "ok": false,
-            "error": format!("Cannot apply update while {running} backup/restore job(s) are running"),
+            "error": busy(running),
             "operation_id": op_id.to_string(),
         }))
         .into_response();
@@ -2013,20 +2095,23 @@ pub(super) async fn test_storage_connection_handler(
         test_cfg.tailscale_target_ip = extract_tailscale_ip_from_storage(&test_cfg.storage);
     }
 
-    let same_smb_target = test_cfg
-        .storage
-        .smb_unc
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-    let same_s3_target = test_cfg
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    let same_way = crate::pipeline::keeps_transport_protection(&test_cfg, &saved_cfg);
+    let same_smb_target = same_way
+        && test_cfg
+            .storage
+            .smb_unc
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_s3_target = same_way
+        && test_cfg
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         && test_cfg
             .storage
             .s3_bucket
@@ -2062,6 +2147,7 @@ pub(super) async fn test_storage_connection_handler(
             sftp_once.clone(),
             ui_locale,
         )?;
+        test_cfg.validate_smb_transport_policy()?;
         // Prevent sending stored daemon env credentials to arbitrary unsaved hosts (#92).
         let s3_keys_once = match (s3_ak_once.as_ref(), s3_sk_once.as_ref()) {
             (Some(ak), Some(sk)) => Some((ak, sk)),
@@ -2090,8 +2176,6 @@ pub(super) async fn test_storage_connection_handler(
                 say!(ui_locale, "Das NAS-Ziel ist noch nicht gespeichert. Gib das SMB-Passwort einmalig ein oder speichere zuerst, denn das gespeicherte Passwort geht nie an ein ungespeichertes Ziel (#92).", "SMB target differs from saved configuration; enter a one-time SMB password or save settings first so DB2WORM_SMB_PASSWORD is never sent to an unsaved host (#92)."),
             );
         }
-
-        test_cfg.validate_smb_transport_policy()?;
 
         let preflight = check_network_gate(&test_cfg)
             .await
@@ -3776,7 +3860,7 @@ pub(super) async fn test_database_connection_handler(
         .await,
         DatabaseEngine::PostgreSql | DatabaseEngine::Files => async {
             let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-            let mut pg_cfg = PgConfig::new(
+            let pg_cfg = PgConfig::new(
                 conn.host.clone(),
                 port,
                 conn.username
@@ -3784,11 +3868,8 @@ pub(super) async fn test_database_connection_handler(
                     .unwrap_or_else(|| "postgres".to_string()),
                 conn.password.clone(),
             )
-            .with_command_timeout_secs(10);
-            if !conn.encrypt_connection {
-                pg_cfg.ssl_mode = "disable".to_string();
-            }
-            pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
+            .with_command_timeout_secs(10)
+            .with_tls(conn.encrypt_connection, conn.ca_cert_path.clone());
             let mut details = Vec::new();
             match check_pg_tool_version(&pg_cfg, "pg_dump").await {
                 Ok(v) => details.push(format!("Client: {v}")),
@@ -3967,6 +4048,13 @@ async fn create_standby_login(
     login: &str,
     ui_locale: Locale,
 ) -> Result<(), String> {
+    if req.new_password.is_empty() || req.new_password.chars().any(char::is_control) {
+        return Err(say!(
+            ui_locale,
+            "Das neue Passwort ist leer oder enthält Steuerzeichen wie einen Zeilenumbruch. Bitte ein anderes eingeben.",
+            "The new password is empty or contains control characters such as a line break. Enter another one."
+        ));
+    }
     let script = db2worm_db_mssql::standby_login_script(login, Some(&req.new_password))
         .map_err(|_| {
             say!(
@@ -4047,21 +4135,25 @@ pub(super) async fn discover_databases_handler(
             .into_response();
         }
     };
-    let default_port = match conn.engine {
-        DatabaseEngine::MsSql => 1433,
-        DatabaseEngine::PostgreSql | DatabaseEngine::Files => DEFAULT_POSTGRES_PORT,
+    let server = DatabaseTargetConfig {
+        name: String::new(),
+        engine: conn.engine,
+        host: conn.host.clone(),
+        port: conn.port,
+        instance_name: conn.instance_name.clone(),
+        username: None,
+        password_env: None,
+        windows_auth: conn.windows_auth,
+        trust_server_certificate: conn.trust_server_certificate,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        msdb_cleanup_retention_days: None,
+        require_pg_globals: false,
+        pg_backup_mode: Default::default(),
+        sql_compress: true,
+        enabled: true,
     };
-    let req_port = conn.port.unwrap_or(default_port);
-    let configured_names: BTreeSet<String> = cfg
-        .databases
-        .iter()
-        .filter(|d| {
-            d.engine == conn.engine
-                && d.host.eq_ignore_ascii_case(&conn.host)
-                && d.port.unwrap_or(default_port) == req_port
-        })
-        .map(|d| db2worm_core::db_name_key(d.engine, &d.name))
-        .collect();
+    let is_backed_up = |name: &str| crate::coverage::is_backed_up(&cfg, &server, name);
 
     let result: Result<(String, Vec<DiscoveredDbItem>), String> = match conn.engine {
         DatabaseEngine::MsSql => {
@@ -4083,7 +4175,7 @@ pub(super) async fn discover_databases_handler(
                         let is_system =
                             matches!(lower.as_str(), "master" | "model" | "msdb" | "tempdb");
                         DiscoveredDbItem {
-                            already_configured: configured_names.contains(&lower),
+                            already_configured: is_backed_up(&d.name),
                             name: d.name,
                             engine: "mssql".to_string(),
                             recovery_model: d.recovery_model,
@@ -4100,7 +4192,7 @@ pub(super) async fn discover_databases_handler(
         DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             async {
                 let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-                let mut pg_cfg = PgConfig::new(
+                let pg_cfg = PgConfig::new(
                     conn.host.clone(),
                     port,
                     conn.username
@@ -4108,11 +4200,8 @@ pub(super) async fn discover_databases_handler(
                         .unwrap_or_else(|| "postgres".to_string()),
                     conn.password.clone(),
                 )
-                .with_command_timeout_secs(10);
-                if !conn.encrypt_connection {
-                    pg_cfg.ssl_mode = "disable".to_string();
-                }
-                pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
+                .with_command_timeout_secs(10)
+                .with_tls(conn.encrypt_connection, conn.ca_cert_path.clone());
                 let ver = check_pg_tool_version(&pg_cfg, "psql")
                     .await
                     .unwrap_or_else(|_| format!("PostgreSQL {}:{port}", conn.host));
@@ -4122,12 +4211,17 @@ pub(super) async fn discover_databases_handler(
                 let items = dbs
                     .into_iter()
                     .map(|d| DiscoveredDbItem {
-                        already_configured: configured_names.contains(&d.name),
+                        already_configured: is_backed_up(&d.name),
                         is_system: d.name == "postgres",
                         name: d.name,
                         engine: "postgresql".to_string(),
                         recovery_model: "DUMP/WAL".to_string(),
-                        state: "ONLINE".to_string(),
+                        state: if d.accepts_connections {
+                            "ONLINE"
+                        } else {
+                            "NO CONNECTIONS"
+                        }
+                        .to_string(),
                         size_mib: d.size_bytes / (1024 * 1024),
                     })
                     .collect();
@@ -4682,7 +4776,12 @@ pub(super) async fn backup_now_action_handler(
                 .to_string(),
         );
     }
-    if enabled_dbs || enabled_jobs.is_empty() {
+    if cfg.runs_file_jobs() {
+        for job in cfg.file_jobs.iter().filter(|j| j.enabled) {
+            op_ids.push(crate::file_backup::spawn_file_backup(&state, &job.id).to_string());
+        }
+    }
+    if enabled_dbs || op_ids.is_empty() {
         op_ids.push(
             state
                 .coordinator
@@ -4690,7 +4789,7 @@ pub(super) async fn backup_now_action_handler(
                 .to_string(),
         );
     }
-    let has_targets = enabled_dbs || !enabled_jobs.is_empty();
+    let has_targets = enabled_dbs || !enabled_jobs.is_empty() || cfg.runs_file_jobs();
     let first_op = op_ids.first().cloned().unwrap_or_default();
     let msg = if has_targets {
         if op_ids.len() == 1 {
@@ -4700,10 +4799,11 @@ pub(super) async fn backup_now_action_handler(
                 "Backup started in background (op={first_op}). Track live progress at /jobs/{first_op}."
             )
         } else {
-            format!(
-                "{} backup job(s) started in background (ops={}). Track live progress at /jobs/{first_op}.",
-                op_ids.len(),
-                op_ids.join(", ")
+            let (count, ops) = (op_ids.len(), op_ids.join(", "));
+            say!(
+                ui_locale,
+                "{count} Sicherungen laufen im Hintergrund. Den Fortschritt siehst du unter Backup-Jobs (ops={ops}).",
+                "{count} backups started in background (ops={ops}). Track live progress at /jobs/{first_op}."
             )
         }
     } else {
@@ -5231,9 +5331,8 @@ pub(super) async fn cutover_action_handler(
             "Guided 3-step cutover (regular FULL + first LOG) started in background (op={cutover_op_id}). Track live progress at /jobs/{cutover_op_id} or History."
         ),
     };
-    render_settings_page_async(current, Arc::clone(&state), ui_locale, ui_theme, msg, false)
-        .await
-        .into_response()
+    let flash_id = state.push_flash(msg, false);
+    build_prg_redirect("/settings", ui_locale, ui_theme, &flash_id, None)
 }
 
 /// Records the time and server load of a check or test that ran for one request.
@@ -5243,7 +5342,25 @@ fn start_check(op_id: OperationId, kind: RunKind, phase: &str) -> crate::Command
     run
 }
 
+/// Finishes a request even if the browser leaves the page, so that no test file and no open
+/// connection stays behind.
+async fn run_to_end(work: impl Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(work).await.unwrap_or_else(|err| {
+        tracing::error!(error = %err, "A request ended unexpectedly");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
 pub(super) async fn worm_probe_action_handler(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    params: Query<UiParams>,
+    body: String,
+) -> Response {
+    run_to_end(worm_probe_action(state, headers, params, body)).await
+}
+
+async fn worm_probe_action(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<UiParams>,
@@ -5432,6 +5549,15 @@ pub(super) async fn worm_probe_action_handler(
 }
 
 pub(super) async fn test_upload_action_handler(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    params: Query<UiParams>,
+    form: Form<TestUploadForm>,
+) -> Response {
+    run_to_end(test_upload_action(state, headers, params, form)).await
+}
+
+async fn test_upload_action(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<UiParams>,
@@ -5776,6 +5902,7 @@ pub(super) fn render_settings_page(
             && let Ok(raw) = std::fs::read_to_string(&cache_path)
             && let Ok(rep) = serde_json::from_str::<db2worm_archiver::LzLabSelfTestReport>(&raw)
             && rep.capabilities.validate_contract().is_ok()
+            && !crate::config::is_receipt_of_other_lzlab(&raw, &cfg.lzlab)
             && pin.is_none_or(|p| rep.binary_sha256.eq_ignore_ascii_case(p))
         {
             let short_sha: String = rep.binary_sha256.chars().take(12).collect();
@@ -6448,19 +6575,36 @@ pub(super) async fn save_connection_handler(
         .retain(|c| !c.id.eq_ignore_ascii_case(&id));
     candidate.connections.push(conn);
 
-    match save_config_async(candidate.clone(), state.config_path.clone()).await {
+    // The password goes first, so that no saved connection points to a password that is missing.
+    // Checked before, because a rejected connection must not replace a stored password.
+    let mut problem = candidate.validate().err().map(|e| e.to_string());
+    if problem.is_none()
+        && !windows_auth
+        && let (Some(key), Some(raw_pw)) = (password_env.clone(), vault_pw_raw.clone())
+    {
+        let dd = candidate.data_dir.clone();
+        let stored = tokio::task::spawn_blocking(move || save_secret(&dd, &key, &raw_pw)).await;
+        problem = match stored {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
+        }
+        .map(|e| {
+            say!(
+                ui_locale,
+                "Das Passwort konnte nicht im Tresor gespeichert werden: {e}",
+                "The password could not be stored in the vault: {e}"
+            )
+        });
+    }
+    let saved = match problem {
+        Some(problem) => Err(problem),
+        None => save_config_async(candidate.clone(), state.config_path.clone())
+            .await
+            .map_err(|e| e.to_string()),
+    };
+    match saved {
         Ok(()) => {
-            let mut vault_err: Option<String> = None;
-            if !windows_auth
-                && let (Some(key), Some(raw_pw)) = (password_env.clone(), vault_pw_raw.clone())
-            {
-                let dd = candidate.data_dir.clone();
-                match tokio::task::spawn_blocking(move || save_secret(&dd, &key, &raw_pw)).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => vault_err = Some(e.to_string()),
-                    Err(e) => vault_err = Some(e.to_string()),
-                }
-            }
             state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -6470,34 +6614,16 @@ pub(super) async fn save_connection_handler(
                     format!("Saved DBMS connection '{name}' (id={id})"),
                 ));
             }
-            let (msg, is_err) = if let Some(ve) = vault_err {
-                (
-                    match ui_locale {
-                        Locale::De => format!(
-                            "DBMS-Verbindung '{name}' gespeichert, aber Tresor-Speicherung des Passworts fehlgeschlagen: {ve} (op={op_id})"
-                        ),
-                        Locale::En => format!(
-                            "Saved DBMS connection '{name}', but storing password in Secret Vault failed: {ve} (op={op_id})"
-                        ),
-                    },
-                    true,
-                )
-            } else {
-                (
-                    match ui_locale {
-                        Locale::De => format!("DBMS-Verbindung '{name}' gespeichert (op={op_id})."),
-                        Locale::En => format!("Saved DBMS connection '{name}' (op={op_id})."),
-                    },
-                    false,
-                )
-            };
             render_settings_page_async(
                 candidate,
                 Arc::clone(&state),
                 ui_locale,
                 ui_theme,
-                msg,
-                is_err,
+                match ui_locale {
+                    Locale::De => format!("DBMS-Verbindung '{name}' gespeichert (op={op_id})."),
+                    Locale::En => format!("Saved DBMS connection '{name}' (op={op_id})."),
+                },
+                false,
             )
             .await
             .into_response()
@@ -6600,15 +6726,17 @@ pub(super) async fn test_lzlab_handler(
     let raw_draft_path = req.binary_path.as_deref().map(str::trim);
     let candidate_path = match raw_draft_path {
         Some(p) if !p.is_empty() => {
-            if p.chars().any(|c| c.is_control()) {
+            let path = PathBuf::from(p);
+            let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+            if let Some(problem) = crate::config::untrusted_lzlab_path(&path, &cfg, ui_locale) {
                 return Json(serde_json::json!({
                     "ok": false,
                     "operation_id": op_id.to_string(),
-                    "error": "LZLab binary path must not contain control characters."
+                    "error": problem
                 }))
                 .into_response();
             }
-            PathBuf::from(p)
+            path
         }
         _ => match cfg
             .lzlab
@@ -6632,20 +6760,6 @@ pub(super) async fn test_lzlab_handler(
             }
         },
     };
-
-    // Defense-in-depth: refuse to execute unrelated binaries from an unsaved HTTP draft field.
-    let stem_ok = candidate_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("lzlab"));
-    if !stem_ok {
-        return Json(serde_json::json!({
-            "ok": false,
-            "operation_id": op_id.to_string(),
-            "error": "Rejected binary path: executable filename must contain 'lzlab' (e.g. lzlab or lzlab.exe)."
-        }))
-        .into_response();
-    }
 
     let expected_sha = match req.expected_sha256.as_deref().map(str::trim) {
         Some("") => None,
@@ -6693,18 +6807,9 @@ pub(super) async fn test_lzlab_handler(
         Ok(report) => {
             let data_dir = cfg.data_dir.clone();
             let rep_for_cache = report.clone();
+            let program = archiver.config().binary_path.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::create_dir_all(&data_dir);
-                if let Ok(json) = serde_json::to_string_pretty(&rep_for_cache) {
-                    let cache_path = data_dir.join(LZLAB_SELFTEST_CACHE_FILE);
-                    let tmp = data_dir.join(format!(
-                        ".{LZLAB_SELFTEST_CACHE_FILE}.{}.tmp",
-                        OperationId::new()
-                    ));
-                    if std::fs::write(&tmp, json).is_ok() {
-                        let _ = db2worm_core::atomic_replace_file(&tmp, &cache_path);
-                    }
-                }
+                crate::config::save_lzlab_receipt(&data_dir, &program, &rep_for_cache);
             })
             .await;
             let simd = report.capabilities.simd_summary();

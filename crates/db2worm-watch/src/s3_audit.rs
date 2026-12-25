@@ -18,8 +18,8 @@ use crate::PlannedWatchAudit;
 use crate::audit::{
     AuditCounters, AuditedBucket, MAX_MANIFEST_BYTES, MAX_SCAN_DEPTH, SKIPPED_NAS_DIRS,
     ScrubBudget, WatchAuditReport, WatchConfig, WatchError, build_active_checks,
-    evaluate_inventory_and_plan, is_backup_archive_filename, manifest_bucket_key,
-    write_file_atomic,
+    evaluate_inventory_and_plan, is_backup_archive_filename, is_past_worm_grace,
+    manifest_bucket_key, write_file_atomic,
 };
 use crate::check_ages::{CheckAges, CheckableFile};
 
@@ -171,7 +171,7 @@ impl LockExpectation<'_> {
         if let S3LockOutcome::Unprotected { detail } = outcome {
             let past_grace = is_past_worm_grace(
                 self.now_utc,
-                self.created_at_utc,
+                uploaded_at.map_or(self.created_at_utc, |at| at.min(self.created_at_utc)),
                 self.cfg.worm_lock_grace_minutes,
             );
             let problem = past_grace.then(|| {
@@ -212,14 +212,6 @@ impl LockExpectation<'_> {
                 )
             })
     }
-}
-
-fn is_past_worm_grace(
-    now_utc: DateTime<Utc>,
-    created_at_utc: DateTime<Utc>,
-    grace_minutes: i64,
-) -> bool {
-    grace_minutes <= 0 || (now_utc - created_at_utc) > Duration::minutes(grace_minutes)
 }
 
 fn persist_cache_if_dirty(
@@ -400,7 +392,13 @@ pub async fn run_remote_audit_planned_with_cancel(
 
     let mut files = collect_remote_files(backend, &root_prefix, cancel).await?;
     // Never checked first, then the oldest check, so that a time limit reaches every archive.
-    files.sort_by_cached_key(|(rel, _)| cache.entries.get(rel).map(|e| e.verified_at_epoch));
+    files.sort_by_cached_key(|(rel, _)| {
+        cache
+            .entries
+            .get(rel)
+            .filter(|_| !cache.check_ages.is_waiting(&format!("{rel}::sidecar")))
+            .map(|e| e.verified_at_epoch)
+    });
     let file_index: HashMap<&str, &RemoteEntry> = files
         .iter()
         .map(|(rel, entry)| (rel.as_str(), entry))
@@ -798,6 +796,12 @@ pub async fn run_remote_audit_planned_with_cancel(
                             Some(sha)
                         } else if !scrub_allowed {
                             counters.scrub_pending += 1;
+                            if let Some(old) = cache.entries.remove(&sidecar_cache_key) {
+                                cache
+                                    .check_ages
+                                    .invalidated(&sidecar_cache_key, old.verified_at_epoch);
+                                cache_dirty = true;
+                            }
                             None
                         } else {
                             let started = std::time::Instant::now();

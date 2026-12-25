@@ -334,6 +334,8 @@ mod tests {
         FailsAfterCommit,
         /// The server is still writing when the daemon stops.
         NeverReturns,
+        /// The operator cancels while the server is still writing.
+        Cancelled,
     }
 
     /// A SQL Server that writes its LSN position into every file.
@@ -430,7 +432,7 @@ mod tests {
             let full = self.full_position.load(Ordering::SeqCst);
             std::fs::write(&path, format!("{} {position} {full}", kind.as_str()))?;
             let outcome = std::mem::replace(&mut *self.next.lock().unwrap(), Outcome::Works);
-            if outcome == Outcome::NeverReturns {
+            if matches!(outcome, Outcome::NeverReturns | Outcome::Cancelled) {
                 self.hangs.notify_one();
                 std::future::pending::<()>().await;
             }
@@ -503,6 +505,7 @@ mod tests {
                 log_reserve_bytes: 0,
                 ..Default::default()
             };
+            let cancel = crate::JobCancelHandle::new();
             let opts = PipelineExecutionOptions {
                 archive_format: ArchiveFormat::None,
                 preflight_already_verified: self.copies.is_some(),
@@ -511,6 +514,10 @@ mod tests {
                     subfolder_per_database: true,
                     retention_days: None,
                     ..Default::default()
+                }),
+                progress: (outcome == Outcome::Cancelled).then(|| {
+                    crate::JobCoordinator::new()
+                        .make_progress_handle(OperationId::new(), cancel.clone())
                 }),
                 ..Default::default()
             };
@@ -534,6 +541,13 @@ mod tests {
                     _ = run => panic!("the backup returned"),
                     () = self.server.hangs.notified() => return Ok(()),
                 }
+            }
+            if outcome == Outcome::Cancelled {
+                let (result, ()) = tokio::join!(run, async {
+                    self.server.hangs.notified().await;
+                    cancel.try_request_cancel().unwrap();
+                });
+                return result.map(|_| ());
             }
             run.await.map(|_| ())
         }
@@ -569,7 +583,103 @@ mod tests {
     }
 
     use BackupKind::{Diff, Full, Log};
-    use Outcome::{FailsAfterCommit, NeverReturns, Works};
+    use Outcome::{Cancelled, FailsAfterCommit, NeverReturns, Works};
+
+    #[tokio::test]
+    async fn a_cancelled_full_that_the_server_may_have_finished_is_kept() {
+        let fx = Fixture::new();
+        let err = fx.run(Full, false, Cancelled).await.unwrap_err();
+        assert!(matches!(err, PipelineError::Cancelled), "{err}");
+        assert_eq!(fx.staged(), ["shop_FULL.bak"]);
+        fx.works(Diff).await;
+        assert_eq!((fx.stored(), fx.chain_break()), (2, None));
+
+        assert!(fx.run(Full, true, Cancelled).await.is_err());
+        assert!(fx.staged().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_pending_log_gets_a_new_name_when_other_content_holds_its_own() {
+        for is_same_size in [true, false] {
+            let mut fx = Fixture::new();
+            fx.works(Full).await;
+            let online =
+                std::mem::replace(&mut fx.backend, Box::new(OfflineStorage::new("NAS off")));
+            assert!(fx.run(Log, false, Works).await.is_err());
+            fx.backend = online;
+            let pending = list_pending_uploads(&fx.cfg.data_dir, None);
+            let manifest = pending[0].manifest.clone().unwrap();
+            let dir = fx.dir.path().join("storage/DB2WORM/shop/LOG");
+            std::fs::create_dir_all(&dir).unwrap();
+            let taken = dir.join(&manifest.archive_file_name);
+            let size = manifest.archive_size_bytes as usize + usize::from(!is_same_size);
+            std::fs::write(&taken, vec![b'x'; size]).unwrap();
+
+            fx.works(Log).await;
+            assert_eq!((fx.stored(), fx.chain_break()), (3, None));
+            assert_eq!(std::fs::read(&taken).unwrap(), vec![b'x'; size]);
+            assert!(list_pending_uploads(&fx.cfg.data_dir, None).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_backup_stays_in_the_journal_until_the_catalog_knows_it() {
+        let mut fx = Fixture::new();
+        let path = fx.dir.path().join("catalog.db");
+        fx.catalog = Mutex::new(CatalogStore::open(&path).unwrap());
+        fx.works(Full).await;
+        let sql = rusqlite::Connection::open(&path).unwrap();
+        sql.execute_batch(
+            "CREATE TRIGGER disk_full BEFORE INSERT ON backups BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+        assert!(fx.run(Log, false, Works).await.is_err());
+        assert_eq!(list_pending_uploads(&fx.cfg.data_dir, None).len(), 1);
+
+        sql.execute_batch("DROP TRIGGER disk_full;").unwrap();
+        fx.works(Log).await;
+        assert_eq!((fx.stored(), fx.chain_break()), (3, None));
+    }
+
+    #[tokio::test]
+    async fn a_pending_backup_of_another_server_is_left_alone() {
+        let mut fx = Fixture::new();
+        let online = std::mem::replace(&mut fx.backend, Box::new(OfflineStorage::new("NAS off")));
+        assert!(fx.run(Log, false, Works).await.is_err());
+        fx.backend = online;
+        fx.server.source_id = "mssql:sql2:default:-:shop";
+        fx.works(Log).await;
+        assert_eq!(fx.stored(), 1);
+        assert_eq!(list_pending_uploads(&fx.cfg.data_dir, None).len(), 1);
+    }
+
+    #[test]
+    fn an_interrupted_cluster_copy_of_postgres_is_removed() {
+        for (engine, is_removed) in [
+            (DatabaseEngine::PostgreSql, true),
+            (DatabaseEngine::MsSql, false),
+        ] {
+            let dir = tempdir().unwrap();
+            let op = dir.path().join("staging").join(format!(
+                "{}_shop_{}",
+                OperationId::new(),
+                BackupId::new()
+            ));
+            std::fs::create_dir_all(op.join(PG_BASEBACKUP_DIR)).unwrap();
+            let marker = StagingMarker {
+                backup_kind: Full,
+                copy_only: false,
+                operation_id: OperationId::new(),
+                created_at_utc: Utc::now(),
+                engine: Some(engine),
+                owner: None,
+            };
+            let json = serde_json::to_string(&marker).unwrap();
+            std::fs::write(op.join(STAGING_MARKER_FILE), json).unwrap();
+            cleanup_stale_staging_dirs(dir.path(), &[]);
+            assert_eq!(!op.exists(), is_removed);
+        }
+    }
 
     #[tokio::test]
     async fn the_next_log_repairs_the_chain_after_a_failure_behind_the_commit() {

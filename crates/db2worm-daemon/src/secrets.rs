@@ -814,6 +814,23 @@ fn acquire_vault_file_lock(data_dir: &Path) -> Result<std::fs::File, VaultError>
     Ok(file)
 }
 
+/// Creates a folder that only the service account and administrators may enter, for copies of
+/// database contents. Missing parents are created as well; an existing folder is tightened.
+pub(crate) fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(windows)]
+    {
+        // New files inherit from the folder, so the grants have to be passed on.
+        restrict_windows_acl(dir, false).map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) fn restrict_windows_file_acl(path: &Path) -> Result<(), VaultError> {
     restrict_windows_acl(path, false)
@@ -881,15 +898,17 @@ pub(crate) fn restrict_windows_acl(path: &Path, reset_first: bool) -> Result<(),
             ))));
         }
     }
+    // Files created in a folder take over its rights.
+    let rights = if path.is_dir() { "(OI)(CI)(F)" } else { "(F)" };
     let mut cmd = std::process::Command::new(sys32.join("icacls.exe"));
     cmd.arg(path)
         .arg("/inheritance:r")
         .arg("/grant:r")
-        .arg("*S-1-5-18:(F)")
+        .arg(format!("*S-1-5-18:{rights}"))
         .arg("/grant:r")
-        .arg("*S-1-5-32-544:(F)");
+        .arg(format!("*S-1-5-32-544:{rights}"));
     if !user_sid.eq_ignore_ascii_case("S-1-5-18") {
-        cmd.arg("/grant:r").arg(format!("*{user_sid}:(F)"));
+        cmd.arg("/grant:r").arg(format!("*{user_sid}:{rights}"));
     }
     let out = cmd.output().map_err(|e| {
         VaultError::Io(std::io::Error::other(format!(
@@ -969,7 +988,10 @@ fn read_or_create_master_key(data_dir: &Path) -> Result<[u8; MASTER_KEY_LEN], Va
 
     let mut guard = TempFileGuard::new(key_path.clone());
     #[cfg(windows)]
-    restrict_windows_file_acl(&key_path)?;
+    if let Err(err) = restrict_windows_file_acl(&key_path) {
+        key.zeroize();
+        return Err(err);
+    }
     if let Err(e) = file.write_all(&key).and_then(|()| file.sync_all()) {
         drop(file);
         key.zeroize();

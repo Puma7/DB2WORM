@@ -8,6 +8,21 @@ pub(super) struct WormLockWeakening {
     days: Option<(u32, u32)>,
     /// The S3 lock could no longer be relied on against administrators of the bucket.
     leaves_compliance: bool,
+    /// The new target cannot lock files at all, the old one could.
+    loses_file_lock: bool,
+}
+
+/// `true` when the storage itself can lock single files. Snapshots do not count.
+fn locks_files(storage: &crate::config::StorageTargetConfig) -> bool {
+    let profile = match storage.kind() {
+        StorageKind::S3 => NasVendorProfile::S3ObjectLock,
+        StorageKind::Sftp => NasVendorProfile::Sftp,
+        StorageKind::Smb | StorageKind::Local => storage.vendor_profile,
+    };
+    matches!(
+        profile.clamp_level(WormProtectionLevel::Verified),
+        WormProtectionLevel::Verified | WormProtectionLevel::Configured
+    )
 }
 
 impl WormLockWeakening {
@@ -35,9 +50,11 @@ impl WormLockWeakening {
         let leaves_compliance = new.s3_endpoint.is_some()
             && is_governance(new.s3_object_lock_mode)
             && !is_governance(old.s3_object_lock_mode);
-        (days.is_some() || leaves_compliance).then_some(Self {
+        let loses_file_lock = locks_files(old) && !locks_files(new);
+        (days.is_some() || leaves_compliance || loses_file_lock).then_some(Self {
             days,
             leaves_compliance,
+            loses_file_lock,
         })
     }
 
@@ -53,6 +70,14 @@ impl WormLockWeakening {
             parts.push(match locale {
                 Locale::De => "S3 Object Lock von Compliance auf Governance gestellt".to_string(),
                 Locale::En => "S3 Object Lock changed from Compliance to Governance".to_string(),
+            });
+        }
+        if self.loses_file_lock {
+            parts.push(match locale {
+                Locale::De => {
+                    "Das neue Speicherziel kann einzelne Dateien nicht sperren".to_string()
+                }
+                Locale::En => "The new storage target cannot lock single files".to_string(),
             });
         }
         parts.join("; ")

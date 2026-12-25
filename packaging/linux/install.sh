@@ -90,7 +90,7 @@ if systemctl is-active --quiet db2worm.service 2>/dev/null; then
   if command -v curl >/dev/null 2>&1; then
     WAITED=0
     while true; do
-      HEALTH_JSON="$(curl -g -fsS --max-time 3 "${HEALTH_URL}" 2>/dev/null || true)"
+      HEALTH_JSON="$(curl -g -fsS --noproxy '*' --max-time 3 "${HEALTH_URL}" 2>/dev/null || true)"
       if [[ -n "${HEALTH_JSON}" ]] && [[ "${HEALTH_JSON}" == *'"running_jobs":0'* ]]; then
         break
       fi
@@ -285,7 +285,7 @@ INSTALLED_VER="$("${BIN_DIR}/db2wormd" --version | awk '{print $2}')"
 if command -v curl >/dev/null 2>&1; then
   LIVE_HEALTH=""
   for _ in 1 2 3 4 5 6 7 8 9 10; do
-    LIVE_HEALTH="$(curl -g -fsS --max-time 2 "${HEALTH_URL}" 2>/dev/null || true)"
+    LIVE_HEALTH="$(curl -g -fsS --noproxy '*' --max-time 2 "${HEALTH_URL}" 2>/dev/null || true)"
     if [[ -n "${LIVE_HEALTH}" ]]; then
       break
     fi

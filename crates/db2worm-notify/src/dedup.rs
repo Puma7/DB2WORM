@@ -115,14 +115,18 @@ impl AlertState {
             Some(parent) => parent.join(tmp_name),
             None => Path::new(&tmp_name).to_path_buf(),
         };
-        {
-            use std::io::Write;
-            let mut file = std::fs::File::create(&tmp_path)?;
-            file.write_all(json.as_bytes())?;
-            file.sync_all()?;
+        let written = std::fs::File::create(&tmp_path)
+            .and_then(|mut file| {
+                use std::io::Write;
+                file.write_all(json.as_bytes())?;
+                file.sync_all()
+            })
+            .map_err(NotifyError::from)
+            .and_then(|()| Ok(db2worm_core::atomic_replace_file(&tmp_path, path)?));
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp_path);
         }
-        db2worm_core::atomic_replace_file(&tmp_path, path)?;
-        Ok(())
+        written
     }
 }
 

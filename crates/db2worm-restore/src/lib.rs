@@ -19,5 +19,5 @@ pub use engine::{
     stage_and_decrypt_chain, stage_and_decrypt_chain_with_hooks,
     stage_and_decrypt_chain_with_options, stage_and_decrypt_postgres_dump,
     stage_and_decrypt_postgres_dump_with_hooks, stage_and_decrypt_postgres_dump_with_options,
-    stage_and_decrypt_postgres_pitr_chain_with_hooks,
+    stage_and_decrypt_postgres_pitr_chain_with_hooks, validate_pg_target_db,
 };

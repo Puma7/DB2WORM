@@ -10,7 +10,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
-use crate::config::{ConfigError, DaemonConfig};
+use crate::config::{ConfigError, DaemonConfig, OperatingMode};
 
 /// Subdirectory inside `data_dir` storing automatic timestamped `db2worm.toml` snapshots.
 pub const CONFIG_HISTORY_DIR_NAME: &str = "config_history";
@@ -63,7 +63,7 @@ pub struct ConfigRollbackOutcome {
     pub restored_config: DaemonConfig,
     pub pre_rollback_snapshot_saved: bool,
     /// Set when the snapshot carried a different operating mode and the live mode was kept.
-    pub mode_preserved: Option<crate::OperatingMode>,
+    pub mode_preserved: Option<OperatingMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -540,12 +540,49 @@ pub fn build_redacted_rollback_diff(
     current_cfg: &DaemonConfig,
     id: &str,
 ) -> Result<(ConfigSnapshotMeta, Vec<ConfigDiffLine>, bool), ConfigHistoryError> {
-    let (meta, _raw, target_cfg) = load_config_snapshot(data_dir, id)?;
+    let (meta, _raw, mut target_cfg) = load_config_snapshot(data_dir, id)?;
+    let _ = keep_operating_mode(current_cfg, &mut target_cfg);
     let current_redacted = redact_config_for_display(current_cfg);
     let target_redacted = redact_config_for_display(&target_cfg);
     let lines = diff_toml_texts(&current_redacted, &target_redacted);
     let has_changes = lines.iter().any(|l| l.kind != ConfigDiffKind::Context);
     Ok((meta, lines, has_changes))
+}
+
+/// A rollback keeps the operating mode, and with it the confirmation that the recovery key is saved:
+/// production needs it, and a snapshot from before the switch does not have it yet.
+fn keep_operating_mode(live: &DaemonConfig, restored: &mut DaemonConfig) -> Option<OperatingMode> {
+    if live.mode == restored.mode {
+        return None;
+    }
+    restored.mode = live.mode;
+    restored.recovery_key_confirmed |= live.recovery_key_confirmed;
+    Some(live.mode)
+}
+
+/// The chosen snapshot, or the newest one without an ID.
+fn rollback_target_id(data_dir: &Path, id: Option<&str>) -> Result<String, ConfigHistoryError> {
+    match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => validate_snapshot_id(explicit),
+        None => Ok(list_snapshots_unlocked(data_dir)?
+            .into_iter()
+            .next()
+            .ok_or(ConfigHistoryError::EmptyHistory)?
+            .id),
+    }
+}
+
+/// The configuration that [`rollback_config_to_snapshot`] would restore, without changing anything.
+pub fn load_rollback_target(
+    data_dir: &Path,
+    id: Option<&str>,
+) -> Result<DaemonConfig, ConfigHistoryError> {
+    let _guard = CONFIG_HISTORY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let target_id = rollback_target_id(data_dir, id)?;
+    let (_, _, config) = load_config_snapshot_unlocked(data_dir, &target_id)?;
+    Ok(config)
 }
 
 /// Validates snapshot `id` (or the latest snapshot if `None`), saves the current on-disk
@@ -563,17 +600,7 @@ pub fn rollback_config_to_snapshot(
     let _guard = CONFIG_HISTORY_IO_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let target_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(explicit) => validate_snapshot_id(explicit)?,
-        None => {
-            let snapshots = list_snapshots_unlocked(data_dir)?;
-            snapshots
-                .into_iter()
-                .next()
-                .ok_or(ConfigHistoryError::EmptyHistory)?
-                .id
-        }
-    };
+    let target_id = rollback_target_id(data_dir, id)?;
 
     // Load & semantically validate the target snapshot BEFORE touching the live `db2worm.toml`.
     let (meta, _raw, mut restored_cfg) = load_config_snapshot_unlocked(data_dir, &target_id)?;
@@ -581,11 +608,8 @@ pub fn rollback_config_to_snapshot(
     // and PRODUCTION -> TEST would silently stop DIFF/LOG backups. An unreadable live config
     // (emergency rescue) keeps the snapshot's mode.
     let mode_preserved = match DaemonConfig::load_unvalidated(config_path) {
-        Ok(live) if live.mode != restored_cfg.mode => {
-            restored_cfg.mode = live.mode;
-            Some(live.mode)
-        }
-        _ => None,
+        Ok(live) => keep_operating_mode(&live, &mut restored_cfg),
+        Err(_) => None,
     };
     restored_cfg.validate()?;
 
@@ -722,7 +746,6 @@ mod tests {
 
     #[test]
     fn rollback_never_switches_operating_mode_but_rescue_of_broken_config_does() {
-        use crate::OperatingMode;
         let dir = tempdir().unwrap();
         let data_dir = dir.path().join("data");
         let cfg_path = dir.path().join("db2worm.toml");

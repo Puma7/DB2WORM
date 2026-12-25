@@ -279,7 +279,13 @@ pub async fn upload_backup_atomic_with_progress(
         let verify_started = Instant::now();
         let remote_manifest = read_remote_manifest_checked(backend, &manifest_rel)
             .await
-            .map_err(|_| StorageError::AlreadyExists(manifest_rel.clone()))?;
+            .map_err(|err| match err {
+                StorageError::RemoteManifestInvalid { .. } => {
+                    StorageError::AlreadyExists(manifest_rel.clone())
+                }
+                // An outage says nothing about the file, so the next run tries again.
+                err => err,
+            })?;
         if !manifests_match_identity(&remote_manifest, manifest) {
             return Err(StorageError::AlreadyExists(manifest_rel));
         }

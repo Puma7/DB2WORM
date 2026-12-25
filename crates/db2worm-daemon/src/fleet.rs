@@ -207,7 +207,7 @@ pub struct WatcherView {
 /// Where the report is expected. `None` without a watcher: no path is set and the default file does
 /// not exist. Deleting the default file is how a watcher is retired.
 fn expected_watcher_report(cfg: &DaemonConfig) -> Option<PathBuf> {
-    cfg.watcher_status_path.clone().or_else(|| {
+    cfg.watcher_report_path().or_else(|| {
         let path = cfg.data_dir.join(WATCHER_STATUS_FILENAME);
         path.is_file().then_some(path)
     })

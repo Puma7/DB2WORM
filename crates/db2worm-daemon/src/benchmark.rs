@@ -1742,8 +1742,16 @@ pub async fn run_compression_benchmark_with_control(
     let data_dir = cfg.data_dir.as_path();
     validate_benchmark_request(req, MAX_SAMPLE_MIB)?;
     let op_id = OperationId::new();
-    let work_dir = data_dir.join("benchmark_tmp").join(op_id.to_string());
-    fs::create_dir_all(&work_dir).map_err(|e| format!("create benchmark work dir: {e}"))?;
+    // The sample can hold real, unencrypted data.
+    let work_root = data_dir.join("benchmark_tmp");
+    let work_dir = work_root.join(format!(
+        "{}{op_id}",
+        crate::pipeline::UPLOAD_BENCHMARK_TMP_PREFIX.as_str()
+    ));
+    for dir in [&work_root, &work_dir] {
+        crate::secrets::create_private_dir_all(dir)
+            .map_err(|e| format!("create benchmark work dir: {e}"))?;
+    }
     let _cleanup = TempDirGuard(work_dir.clone());
     // The sample, its archive, and room for a second archive while a result is checked.
     let needed_bytes = req.sample_mib.saturating_mul(3 * MIB);

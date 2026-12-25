@@ -24,6 +24,7 @@ use db2worm_restore::{
     select_pg_timeline_history_manifests, select_postgres_best_reachable_strategy,
     select_postgres_restore_strategy, stage_and_decrypt_chain_with_hooks,
     stage_and_decrypt_postgres_dump_with_hooks, stage_and_decrypt_postgres_pitr_chain_with_hooks,
+    validate_pg_target_db,
 };
 #[cfg(test)]
 use db2worm_restore::{
@@ -55,6 +56,10 @@ struct Cli {
     /// File containing SMB password (or set env `DB2WORM_SMB_PASSWORD`; plaintext CLI flag removed for security, #48).
     #[arg(long, global = true)]
     smb_password_file: Option<PathBuf>,
+    /// Connect to a share without SMB3 encryption. Only for a Tailscale address (100.64.0.0/10 or
+    /// fd7a:115c:a1e0::/48) in --smb-unc, where Tailscale already encrypts the connection.
+    #[arg(long, global = true)]
+    smb_allow_unencrypted_in_tailscale: bool,
     #[arg(long, global = true)]
     s3_endpoint: Option<String>,
     #[arg(long, global = true, default_value = "us-east-1")]
@@ -400,7 +405,14 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             .ok_or("--smb-user is required with --smb-unc")?;
         let pass = load_secret(cli.smb_password_file.as_ref(), "DB2WORM_SMB_PASSWORD")?
             .ok_or("DB2WORM_SMB_PASSWORD env var or --smb-password-file is required")?;
-        Box::new(Smb3StorageBackend::connect(&Smb3Config::new(unc, user, pass)).await?)
+        let mut config = Smb3Config::new(unc, user, pass);
+        if cli.smb_allow_unencrypted_in_tailscale {
+            if !is_tailscale_unc(&config.unc_share) {
+                return Err("--smb-allow-unencrypted-in-tailscale needs the Tailscale IP address of the NAS in --smb-unc, for example \\\\100.64.0.10\\share".into());
+            }
+            config.require_encryption = false;
+        }
+        Box::new(Smb3StorageBackend::connect(&config).await?)
     } else {
         return Err("Specify --local-dir, --s3-endpoint, --sftp-host, or --smb-unc".into());
     };
@@ -702,7 +714,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         let mut written_scripts: Vec<String> = Vec::new();
                         if cfg!(windows) {
                             let ps_script = ps_res?;
-                            std::fs::write(&ps_path, &ps_script)?;
+                            write_windows_script(&ps_path, &ps_script)?;
                             written_scripts.push(ps_path.display().to_string());
                             match sh_res {
                                 Ok(sh_script) => {
@@ -723,7 +735,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                             written_scripts.push(sh_path.display().to_string());
                             match ps_res {
                                 Ok(ps_script) => {
-                                    std::fs::write(&ps_path, &ps_script)?;
+                                    write_windows_script(&ps_path, &ps_script)?;
                                     written_scripts.push(ps_path.display().to_string());
                                 }
                                 Err(err) => {
@@ -754,6 +766,8 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         print_covered_until(plan.target_utc.unwrap_or(plan.covered_until_utc));
                     }
                     PgRestoreStrategy::LogicalDump(manifest) => {
+                        // Before the download, which can take hours.
+                        validate_pg_target_db(&dest_db, allow_overwrite, renamed_safe_target)?;
                         let needs_7z = manifest.effective_codec() != ArchiveCodec::LzLabV1
                             && !is_raw_unarchived_manifest(manifest);
                         let archiver = if !needs_7z {
@@ -793,7 +807,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         let sh_path = output_dir.join("restore.sh");
                         let ps_path = output_dir.join("restore.ps1");
                         std::fs::write(&sh_path, &sh_script)?;
-                        std::fs::write(&ps_path, &ps_script)?;
+                        write_windows_script(&ps_path, &ps_script)?;
                         info!(operation_id = %op_id, sh = %sh_path.display(), ps1 = %ps_path.display(), "PostgreSQL restore kit prepared");
                         println!(
                             "Restore scripts written to: {} and {}",
@@ -899,7 +913,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     );
                 }
                 let script_path = output_dir.join("restore.sql");
-                std::fs::write(&script_path, &script)?;
+                write_windows_script(&script_path, &script)?;
                 info!(operation_id = %op_id, script = %script_path.display(), "Restore kit prepared");
                 println!("Restore script written to: {}", script_path.display());
                 print_covered_until(effective_stop.unwrap_or(plan.covered_until_utc));
@@ -917,6 +931,16 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
         Commands::Repair { .. } | Commands::Assess { .. } | Commands::Files { .. } => {
             unreachable!("handled before storage backend connection")
         }
+    }
+}
+
+/// Writes a script that Windows PowerShell 5.1 or `sqlcmd` reads. Without a byte order mark they
+/// take UTF-8 for the local code page and break names such as `Müller`.
+fn write_windows_script(path: &std::path::Path, script: &str) -> std::io::Result<()> {
+    if script.is_ascii() {
+        std::fs::write(path, script)
+    } else {
+        std::fs::write(path, format!("\u{feff}{script}"))
     }
 }
 
@@ -974,8 +998,7 @@ async fn run_files(
         .until
         .map(|raw| DateTime::parse_from_rfc3339(&raw).map(|t| t.with_timezone(&Utc)))
         .transpose()?;
-    if until.is_none()
-        && args.backup_id.is_none()
+    if args.backup_id.is_none()
         && let Some(unread) = report.diagnostics.iter().find(|d| d.is_storage_error)
     {
         return Err(format!(
@@ -1231,7 +1254,7 @@ async fn run_offline_repair(
         .ok_or("LZLab was not found; it ships with DB2WORM next to db2worm-restore. Pass --lzlab-bin <PATH> to use another copy")?;
     let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref f) if f == "lzf" || f == "lzrf01" => false,
-        Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,
+        Some(ref f) if ["lzl", "lzr", "lzlr01", "lzlr02"].contains(&f.as_str()) => true,
         Some(other) => {
             return Err(format!("Unsupported --format '{other}' (expected 'lzf' or 'lzl')").into());
         }
@@ -1285,7 +1308,7 @@ async fn run_offline_assess(
         .ok_or("LZLab was not found; it ships with DB2WORM next to db2worm-restore. Pass --lzlab-bin <PATH> to use another copy")?;
     let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref f) if f == "lzf" || f == "lzrf01" => false,
-        Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,
+        Some(ref f) if ["lzl", "lzr", "lzlr01", "lzlr02"].contains(&f.as_str()) => true,
         Some(other) => {
             return Err(format!("Unsupported --format '{other}' (expected 'lzf' or 'lzl')").into());
         }
@@ -1339,6 +1362,19 @@ fn parse_engine_filter(raw: &str) -> Result<DatabaseEngine, Box<dyn std::error::
         )
         .into()),
     }
+}
+
+/// `true` when the server of a UNC path is given as an address inside Tailscale.
+fn is_tailscale_unc(unc: &str) -> bool {
+    let host = unc
+        .trim()
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+        .next()
+        .unwrap_or_default();
+    host.trim_matches(['[', ']'])
+        .parse()
+        .is_ok_and(db2worm_tailscale::is_tailscale_ip)
 }
 
 /// Selects the SQL Server UTC offset for `STOPAT` from the backup step bracketing `stop_at_utc`
@@ -1553,6 +1589,31 @@ mod tests {
                 .into_iter()
                 .any(|e| e.file_name().to_string_lossy().contains("db2worm-"))
         );
+    }
+
+    #[test]
+    fn scripts_for_windows_get_a_byte_order_mark_for_umlauts() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("restore.sql");
+        write_windows_script(&path, "RESTORE DATABASE [Shop]").unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(b"RESTORE"));
+        write_windows_script(&path, "RESTORE DATABASE [Müller]").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\xEF\xBB\xBFRESTORE"));
+    }
+
+    #[test]
+    fn only_tailscale_addresses_may_go_without_smb_encryption() {
+        assert!(is_tailscale_unc(r"\\100.64.0.10\backup\worm"));
+        assert!(is_tailscale_unc("//[fd7a:115c:a1e0::1]/backup"));
+        for unc in [
+            r"\\192.168.1.10\backup",
+            r"\\nas\backup",
+            r"\\100.128.0.1\backup",
+            "",
+        ] {
+            assert!(!is_tailscale_unc(unc), "{unc}");
+        }
     }
 
     #[test]

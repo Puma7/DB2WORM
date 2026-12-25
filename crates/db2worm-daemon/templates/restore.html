@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% import "time_cell.html" as cells %}
 {% macro restore_chain(chain) %}
-<a class="restore-row{% if chain.is_open %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&stop_at={{ chain.until.stop_at }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if chain.is_open %} aria-current="true"{% endif %}>
+<a class="restore-row{% if chain.is_open %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&source={{ selected_source_url }}&stop_at={{ chain.until.stop_at }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if chain.is_open %} aria-current="true"{% endif %}>
   <span class="restore-row-main"><strong>{% if is_de %}Vollsicherung{% else %}Full backup{% endif %} {{ chain.full.label }}</strong> <span class="muted">{{ chain.age }}</span></span>
   {% if chain.later.is_empty() %}
   <span class="restore-row-until muted">{% if is_de %}nur dieser Stand{% else %}only this state{% endif %}</span>
@@ -29,7 +29,7 @@
 </div>
 {% endif %}
 {% endmacro %}
-{% macro restore_link(p, kind) %}<a class="restore-point{% if p.is_selected %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&stop_at={{ p.stop_at }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if p.is_selected %} aria-current="true"{% endif %}>{{ kind }}{{ p.label }}</a>{% endmacro %}
+{% macro restore_link(p, kind) %}<a class="restore-point{% if p.is_selected %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&source={{ selected_source_url }}&stop_at={{ p.stop_at }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if p.is_selected %} aria-current="true"{% endif %}>{{ kind }}{{ p.label }}</a>{% endmacro %}
 {% block content %}
 <div class="card">
   <div class="card-header">
@@ -63,12 +63,13 @@
     <input type="hidden" name="lang" value="{{ lang }}" />
     <input type="hidden" name="theme" value="{{ theme }}" />
     <input type="hidden" id="engine_input" name="engine" value="{{ selected_engine }}" />
+    <input type="hidden" id="source_input" name="source" value="{{ selected_source }}" />
     <div class="field">
       <label class="field-label" for="db">{% if is_de %}Datenbank{% else %}Database{% endif %}</label>
-      <select id="db" name="db" onchange="const opt=this.selectedOptions[0]; const ei=document.getElementById('engine_input'); if (ei) ei.value=(opt && opt.dataset.engine) || ''; this.form.submit();">
+      <select id="db" name="db" onchange="const opt=this.selectedOptions[0]; const ei=document.getElementById('engine_input'); if (ei) ei.value=(opt && opt.dataset.engine) || ''; const si=document.getElementById('source_input'); if (si) si.value=(opt && opt.dataset.source) || ''; this.form.submit();">
         {% for opt in available_databases %}
-        <option value="{{ opt.name }}" data-engine="{{ opt.engine }}"{% if opt.selected %} selected{% endif %}>
-          {{ opt.name }} ({{ opt.engine }} · {% if opt.backup_count > 0 %}{{ opt.backup_count }} {% if is_de %}Backups, bis{% else %}backups, until{% endif %} {{ opt.recoverable_until }}{% else %}{% if is_de %}noch keine Backups{% else %}no backups yet{% endif %}{% endif %})
+        <option value="{{ opt.name }}" data-engine="{{ opt.engine }}" data-source="{{ opt.source_id }}"{% if opt.selected %} selected{% endif %}>
+          {{ opt.label }} ({{ opt.engine }} · {% if opt.backup_count > 0 %}{{ opt.backup_count }} {% if is_de %}Backups, bis{% else %}backups, until{% endif %} {{ opt.recoverable_until }}{% else %}{% if is_de %}noch keine Backups{% else %}no backups yet{% endif %}{% endif %})
         </option>
         {% endfor %}
       </select>
@@ -84,7 +85,7 @@
     </div>
     {% if !problem.help.is_empty() %}<p>{{ problem.help }}</p>{% endif %}
     {% if let Some(best) = problem.instead %}
-    <a class="btn" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&stop_at={{ best.stop_at }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Stattdessen den Stand von {{ best.label }} nehmen{% else %}Use the state of {{ best.label }} instead{% endif %}</a>
+    <a class="btn" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&source={{ selected_source_url }}&stop_at={{ best.stop_at }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Stattdessen den Stand von {{ best.label }} nehmen{% else %}Use the state of {{ best.label }} instead{% endif %}</a>
     {% endif %}
     {% if !problem.details.is_empty() %}
     <details class="advanced">
@@ -154,7 +155,7 @@
   {% if !chains.is_empty() %}
   <h3 class="restore-choose">{% if is_de %}Anderen Stand wählen{% else %}Choose another state{% endif %}</h3>
   <div class="restore-chains" id="restore-chains">
-    <a class="restore-row{% if stop_at.is_empty() %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if stop_at.is_empty() %} aria-current="true"{% endif %}>
+    <a class="restore-row{% if stop_at.is_empty() %} selected{% endif %}" href="/restore?db={{ selected_db_url }}&engine={{ selected_engine }}&source={{ selected_source_url }}&lang={{ lang }}&theme={{ theme }}#restore-form"{% if stop_at.is_empty() %} aria-current="true"{% endif %}>
       <span class="restore-row-main"><strong>{% if is_de %}Neuester Stand{% else %}Latest state{% endif %}</strong> <span class="muted">{% if is_de %}empfohlen{% else %}recommended{% endif %}</span></span>
       <span class="restore-row-until">{{ latest_utc }}</span>
     </a>
@@ -171,6 +172,7 @@
     <input type="hidden" name="lang" value="{{ lang }}" />
     <input type="hidden" name="theme" value="{{ theme }}" />
     <input type="hidden" name="engine" value="{{ selected_engine }}" />
+    <input type="hidden" name="source" value="{{ selected_source }}" />
     <input type="hidden" name="db" value="{{ selected_db }}" />
     <div class="field">
       <label class="field-label" for="stop_at_custom">{% if is_de %}Oder ein genauer Zeitpunkt ({{ time_zone }}){% else %}Or an exact time ({{ time_zone }}){% endif %}</label>

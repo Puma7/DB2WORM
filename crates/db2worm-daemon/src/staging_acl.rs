@@ -26,14 +26,33 @@ pub enum StagingAclStatus {
     UnsafeTarget { reason: String },
 }
 
-/// Returns `true` when `host` refers to the local machine where DB2WORM is running.
+/// Returns `true` when `host` refers to the local machine where DB2WORM is running, also by its
+/// computer name, its full DNS name or one of its own addresses.
 #[must_use]
 pub fn is_local_host(host: &str) -> bool {
     let trimmed = host.trim().to_ascii_lowercase();
-    matches!(
-        trimmed.as_str(),
-        "" | "." | "(local)" | "localhost" | "127.0.0.1" | "::1" | "[::1]"
-    )
+    if matches!(trimmed.as_str(), "" | "." | "(local)" | "localhost") {
+        return true;
+    }
+    let address = trimmed.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = address.parse::<std::net::IpAddr>() {
+        // Only an address of this machine can be bound.
+        return ip.is_loopback() || std::net::UdpSocket::bind((ip, 0)).is_ok();
+    }
+    std::env::var("COMPUTERNAME").is_ok_and(|name| is_name_of_computer(&trimmed, &name))
+}
+
+/// Compares a host name, with or without its domain, with the name of this computer. Windows cuts
+/// that name to 15 characters.
+fn is_name_of_computer(host: &str, computer: &str) -> bool {
+    let short = host.split('.').next().unwrap_or_default();
+    let computer = computer.trim();
+    !computer.is_empty()
+        && (short.eq_ignore_ascii_case(computer)
+            || (computer.len() == 15
+                && short
+                    .get(..15)
+                    .is_some_and(|start| start.eq_ignore_ascii_case(computer))))
 }
 
 /// Maps an optional MS SQL instance name to its Windows Service name (`MSSQLSERVER` or `MSSQL$<Name>`).
@@ -1036,6 +1055,12 @@ mod tests {
         assert!(is_local_host("::1"));
         assert!(is_local_host("[::1]"));
         assert!(!is_local_host("100.64.0.10"));
+        assert!(!is_local_host("sql.example.invalid"));
+        assert!(is_name_of_computer("sql01", "SQL01"));
+        assert!(is_name_of_computer("SQL01.corp.example", "SQL01"));
+        assert!(is_name_of_computer("warehouse-server-2", "WAREHOUSE-SERVE"));
+        assert!(!is_name_of_computer("sql012", "SQL01"));
+        assert!(!is_name_of_computer("sql01", ""));
         assert!(!is_local_host("sql.corp.local"));
 
         assert_eq!(

@@ -1230,6 +1230,69 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
     }
 
     #[test]
+    fn an_older_base_backup_is_used_when_wal_of_the_newest_is_missing() {
+        let mut newest = one_segment_base(None);
+        newest.backup_id = "newest".to_string();
+        newest.start_wal = "000000010000000000000004".to_string();
+        newest.stop_wal = "000000010000000000000006".to_string();
+        newest.finished_at_utc = utc(2, 5);
+        let bases = [one_segment_base(None), newest];
+        let mut wals = vec![
+            wal("000000010000000000000001", 0, None, None),
+            wal("000000010000000000000002", 10, Some(10), None),
+            wal("000000010000000000000003", 20, Some(20), None),
+        ];
+        let plan = resolve_pg_pitr_chain(&bases, &wals, Some(utc(2, 15))).unwrap();
+        assert_eq!(plan.base_backup.backup_id, "base");
+
+        // "Latest" never falls back silently, although the older base has a complete chain.
+        let Err(err) = resolve_pg_pitr_chain(&bases, &wals, None) else {
+            panic!("the newest base backup is incomplete");
+        };
+        assert!(
+            err.to_string().contains("000000010000000000000004"),
+            "{err}"
+        );
+
+        // If no base reaches the time, the error is about the newest one.
+        wals.remove(1);
+        let Err(PgError::WalGapDetected { expected, .. }) =
+            resolve_pg_pitr_chain(&bases, &wals, Some(utc(2, 15)))
+        else {
+            panic!("a gap was expected");
+        };
+        assert!(expected.ends_with("04"), "{expected}");
+    }
+
+    #[test]
+    fn all_segments_that_end_at_the_target_time_are_replayed() {
+        let wals = [
+            wal("000000010000000000000001", 0, None, None),
+            wal("000000010000000000000002", 10, Some(10), None),
+            wal("000000010000000000000003", 10, Some(10), None),
+            wal("000000010000000000000004", 20, None, None),
+        ];
+        let plan =
+            resolve_pg_pitr_chain(&[one_segment_base(None)], &wals, Some(utc(2, 10))).unwrap();
+        assert_eq!(plan.wal_segments.len(), 3);
+        assert!(plan.target_utc.is_none());
+    }
+
+    #[test]
+    fn a_gap_behind_an_unread_segment_is_reported() {
+        let mut wals = [
+            wal("000000010000000000000001", 0, None, None),
+            wal("000000010000000000000002", 10, Some(10), None),
+            wal("000000010000000000000004", 20, Some(20), None),
+        ];
+        wals[1].wal_commits_inspected = false;
+        assert!(matches!(
+            resolve_pg_pitr_chain(&[one_segment_base(None)], &wals, Some(utc(2, 10))),
+            Err(PgError::WalGapDetected { .. })
+        ));
+    }
+
+    #[test]
     fn pitr_target_needs_a_later_commit_or_a_full_replay() {
         let base = [one_segment_base(None)];
         let mut wals = vec![

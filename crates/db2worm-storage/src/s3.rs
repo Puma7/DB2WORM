@@ -450,6 +450,38 @@ impl S3ObjectLockBackend {
     /// Executes a signed S3 HTTP request with full wall-clock outage retries on transient transport
     /// errors and HTTP `408/429/5xx` statuses, failing fast on permanent TLS/PKI errors and
     /// re-signing SigV4 timestamps on every retry so multi-minute outages never expire signatures.
+    /// Like [`Self::send_s3_with_outage_retry`], and also repeats a request whose answer broke off.
+    /// Only for requests that change nothing.
+    async fn send_s3_and_read_text<F>(
+        &self,
+        op_name: &str,
+        rel_path: &str,
+        mut build_req: F,
+    ) -> Result<(reqwest::StatusCode, String), StorageError>
+    where
+        F: FnMut() -> Result<reqwest::RequestBuilder, StorageError>,
+    {
+        let mut budget = self.outage_budget();
+        loop {
+            let resp = self
+                .send_s3_with_outage_retry(op_name, rel_path, &mut build_req)
+                .await?;
+            let status = resp.status();
+            match resp.text().await {
+                Ok(text) => return Ok((status, text)),
+                Err(err) => {
+                    let Some(backoff) = budget.next_delay() else {
+                        return Err(StorageError::S3(format!(
+                            "{op_name} body read failed: {err}"
+                        )));
+                    };
+                    warn!(op = op_name, path = %rel_path, error = %err, "S3 answer broke off; retrying");
+                    tokio::time::sleep(backoff).await;
+                }
+            }
+        }
+    }
+
     async fn send_s3_with_outage_retry<F>(
         &self,
         op_name: &str,
@@ -639,8 +671,8 @@ impl S3ObjectLockBackend {
                 .join("&");
 
             let url = self.full_url(&uri, &canonical_query);
-            let resp = self
-                .send_s3_with_outage_retry("S3 ListObjectVersions", rel_path, || {
+            let (status, xml) = self
+                .send_s3_and_read_text("S3 ListObjectVersions", rel_path, || {
                     let headers = build_sigv4_headers(
                         "GET",
                         &uri,
@@ -656,14 +688,10 @@ impl S3ObjectLockBackend {
                     Ok(self.http.get(&url).headers(headers))
                 })
                 .await?;
-            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if status == reqwest::StatusCode::NOT_FOUND {
                 return Ok(Vec::new());
             }
-            check_s3_status("S3 ListObjectVersions", rel_path, resp.status())?;
-            let xml = resp
-                .text()
-                .await
-                .map_err(|e| StorageError::S3(format!("S3 versions body read failed: {e}")))?;
+            check_s3_status("S3 ListObjectVersions", rel_path, status)?;
             let page = parse_list_object_versions_page_xml(&xml, &key)?;
             all_versions.extend(page.versions);
             if let Some(next_km) = page.next_key_marker {
@@ -798,7 +826,8 @@ impl S3ObjectLockBackend {
                         info!(path = %rel_dest, "Confirmed that an earlier S3 PUT attempt already stored this object");
                         return Ok(());
                     }
-                    if is_retryable_s3_part_status(status)
+                    if (is_retryable_s3_part_status(status)
+                        || status == reqwest::StatusCode::CONFLICT)
                         && let Some(backoff) = budget.next_delay()
                     {
                         warn!(
@@ -1703,9 +1732,14 @@ fn map_put_status(rel_dest: &str, status: reqwest::StatusCode) -> Result<(), Sto
             detail: "S3 returned 403 Forbidden (Object Lock / IAM policy)".to_string(),
         });
     }
-    if status == reqwest::StatusCode::PRECONDITION_FAILED || status == reqwest::StatusCode::CONFLICT
-    {
+    if status == reqwest::StatusCode::PRECONDITION_FAILED {
         return Err(StorageError::AlreadyExists(rel_dest.to_string()));
+    }
+    // Two uploads at the same moment. Whether either was stored is open.
+    if status == reqwest::StatusCode::CONFLICT {
+        return Err(StorageError::S3(format!(
+            "S3 PUT of '{rel_dest}' collided with another request (HTTP {status}). Next step: Run the backup or upload again"
+        )));
     }
     if !status.is_success() {
         return Err(StorageError::S3(format!("S3 PUT returned HTTP {status}")));
@@ -1758,8 +1792,8 @@ impl StorageBackend for S3ObjectLockBackend {
                 .join("&");
 
             let url = self.full_url(&uri, &canonical_query);
-            let resp = self
-                .send_s3_with_outage_retry("S3 ListObjectsV2", rel_dir, || {
+            let (status, xml) = self
+                .send_s3_and_read_text("S3 ListObjectsV2", rel_dir, || {
                     let headers = build_sigv4_headers(
                         "GET",
                         &uri,
@@ -1776,18 +1810,13 @@ impl StorageBackend for S3ObjectLockBackend {
                 })
                 .await?;
 
-            if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            if status == reqwest::StatusCode::NOT_FOUND {
                 return Err(StorageError::NotFound(format!(
                     "S3 bucket or prefix not found: '{}'",
                     self.config.bucket
                 )));
             }
-            check_s3_status("S3 ListObjectsV2", rel_dir, resp.status())?;
-
-            let xml = resp
-                .text()
-                .await
-                .map_err(|e| StorageError::S3(format!("S3 list body read failed: {e}")))?;
+            check_s3_status("S3 ListObjectsV2", rel_dir, status)?;
             let page = parse_list_objects_v2_xml(&xml, &prefix)?;
             all_entries.extend(page.entries);
 
@@ -2993,8 +3022,8 @@ pub(crate) fn parse_list_object_versions_page_xml(
                         b"Version" | b"DeleteMarker" => {
                             if let (Some(k), Some(vid)) = (cur_key.take(), cur_vid.take())
                                 && k == expected_key
+                                // `null` is a version as well: from before versioning was switched on.
                                 && !vid.is_empty()
-                                && vid != "null"
                             {
                                 out.push(ObjectVersionEntry {
                                     key: k,
@@ -3058,7 +3087,7 @@ pub(crate) fn parse_list_object_versions_page_xml(
 }
 
 /// Parses an S3 `ListObjectVersions` XML response using namespace-aware `quick-xml`,
-/// filtering strictly to the exact `expected_key` and skipping `"null"` version IDs (#28, #43, #120).
+/// filtering strictly to the exact `expected_key` (#28, #43, #120).
 pub fn parse_list_object_versions_xml(
     xml: &str,
     expected_key: &str,

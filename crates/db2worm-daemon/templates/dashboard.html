@@ -206,7 +206,7 @@
           <td class="cell-time">{% call cells::time_cell(db.latest_log) %}</td>
           <td><span class="badge {{ db.worm_badge_class }}" tabindex="0" data-tip="{{ db.worm_detail }}">{{ db.worm_label }}</span></td>
           <td class="cell-nowrap">
-            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name_url }}&engine={{ db.engine_url }}&lang={{ lang }}&theme={{ theme }}">
+            <a class="btn btn-secondary btn-sm" href="/restore?db={{ db.name_url }}&engine={{ db.engine_url }}&source={{ db.source_url }}&lang={{ lang }}&theme={{ theme }}">
               {% if is_de %}Wiederherstellen{% else %}Restore{% endif %}
             </a>
           </td>

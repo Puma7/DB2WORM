@@ -184,9 +184,11 @@
     const all = cellsOf(view);
     const fastest = Math.min.apply(null, all.map(function (c) { return c.total_minutes; }));
     const smallest = Math.min.apply(null, all.map(function (c) { return c.archive_gb; }));
-    const cells = all.filter(function (c) {
+    const near = all.filter(function (c) {
       return pickNames(view, c).includes('Sweet Spot') || (c.total_minutes <= fastest * 2.5 && c.archive_gb <= smallest * 2);
     });
+    // The fastest can be far too large and the smallest far too slow.
+    const cells = near.length ? near : all;
     html('h3', '', root, t('Zeit und Größe im Vergleich', 'Time against size'));
     html('p', 'small muted', root, t('Jeder Punkt ist ein Verfahren. Links unten ist am besten: schnell fertig und klein.', 'Each dot is one setting. Bottom left is best: finished soon and small.')
       + (cells.length < all.length ? ' ' + (all.length - cells.length) + t(' deutlich langsamere oder größere fehlen hier.', ' much slower or larger ones are left out.') : ''));
