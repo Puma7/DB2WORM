@@ -19,6 +19,7 @@ SHARE="${WORKDIR}/share"
 TASK_DB="ChainDB"
 
 cleanup() {
+  sudo pkill -TERM -f "${WORKDIR}/bin/db2wormd serve " >/dev/null 2>&1 || true
   docker rm -f chain-primary chain-hotspare chain-samba >/dev/null 2>&1 || true
   sudo rm -rf "${WORKDIR}"
 }

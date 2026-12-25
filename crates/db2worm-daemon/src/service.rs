@@ -540,10 +540,13 @@ WantedBy=multi-user.target
 }
 
 /// Returns clean copy/paste commands to install `db2wormd` as a Windows Service (`sc.exe` in elevated cmd.exe).
+///
+/// Without `failureflag`, Windows restarts the service only after a crash, not after it stopped
+/// with an error.
 #[must_use]
 pub fn render_windows_service_commands(binary_path: &Path, config_path: &Path) -> String {
     format!(
-        "sc.exe create {svc} binPath= \"\\\"{bin}\\\" run-service --config \\\"{cfg}\\\"\" start= delayed-auto DisplayName= \"DB2WORM Backup Service\"\nsc.exe failure {svc} reset= 86400 actions= restart/60000/restart/60000/restart/60000\nsc.exe start {svc}\n",
+        "sc.exe create {svc} binPath= \"\\\"{bin}\\\" run-service --config \\\"{cfg}\\\"\" start= delayed-auto DisplayName= \"DB2WORM Backup Service\"\nsc.exe failure {svc} reset= 86400 actions= restart/60000/restart/60000/restart/60000\nsc.exe failureflag {svc} 1\nsc.exe start {svc}\n",
         svc = WINDOWS_SERVICE_NAME,
         bin = binary_path.display(),
         cfg = config_path.display(),

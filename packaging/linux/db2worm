@@ -67,7 +67,11 @@ if [[ "${1:-}" == "--as-service-user" ]]; then
 fi
 
 config_value() {
-  sed -nE "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*[\"']([^\"']+)[\"'].*/\1/p" "${CONFIG}" 2>/dev/null | head -n 1 || true
+  # One expression per kind of quote, so that `"/srv/John's backups"` stays whole.
+  sed -nE \
+    -e "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*\"([^\"]+)\".*/\1/p" \
+    -e "s/^[[:space:]]*$1[[:space:]]*=[[:space:]]*'([^']+)'.*/\1/p" \
+    "${CONFIG}" 2>/dev/null | head -n 1 || true
 }
 
 # archive-wal <file name> <database> < WAL file: called by PostgreSQL (`archive_command`) with the

@@ -13,6 +13,10 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **A Storage Without File Lock Needs a Confirmation (`db2worm-daemon`):** Moving from a storage that can lock files to one that cannot now asks for the same confirmation as a shorter lock period and sends the same alert. Restoring an older configuration asks before it weakens the lock; before, it only sent the alert afterwards.
 
 ### Fixed
+- **The Windows Service Restarts After an Error (`installer`, `db2worm-daemon`):** Windows restarted the service only after a crash. If it stopped with an error, for example because the port was taken at boot, it stayed off and no backups ran.
+- **Restore Scripts With Umlauts (`db2worm-restore`):** `restore.sql`, `restore.ps1` and `restore-pitr.ps1` start with a byte order mark if they contain such characters. Windows PowerShell and `sqlcmd` read names such as `Müller` wrongly without it.
+- **SQL Server Under the Computer Name (`db2worm-daemon`):** On Windows, a SQL Server on the same machine is also recognized by the computer name or an own IP address and gets access to the staging folder.
+- **Installer and Start Scripts (`installer`, `packaging`):** An upgrade always replaces `lzlab.exe` as well. `Start-DB2WORM.cmd` only accepts a plain host and port as address. `install.sh` asks the running service directly, also with a proxy set. `archive-wal` works with an apostrophe in `data_dir`.
 - **Databases of the Same Name on Different Servers (`db2worm-daemon`):** The restore page mixed their backups, so the plan could be made for the wrong server. It now shows each server on its own.
 - **Setup Wizards (`db2worm-daemon`):** "Check now" uses the S3 keys that were just typed. Running the standby wizard again keeps the settings that were changed on the standby page. Blanks at the ends of a one-time password belong to the password.
 - **Backup Now Includes Files and Folders (`db2worm-daemon`):** The button in the settings also starts the active file backups. The search for databases marks those that a job already backs up.

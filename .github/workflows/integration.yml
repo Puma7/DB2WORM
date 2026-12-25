@@ -1515,6 +1515,9 @@ jobs:
             throw "DB2WORM Windows Service failed to become healthy on http://127.0.0.1:8742/health"
           }
           Write-Host "MSI Windows Service 'DB2WORM' started cleanly and returned HTTP 200 on /health"
+          # Windows must restart the service also after it stopped with an error, not only after a crash.
+          $flag = (sc.exe qfailureflag DB2WORM) -join "`n"
+          if ($flag -notmatch "TRUE") { throw "The failure actions flag of the service is not set: $flag" }
 
           # 3) Configure SQL Server 2019 production job on C:\ProgramData\DB2WORM\db2worm.toml and verify service restart
           # Use D:\db2worm-staging (separate data volume with >20 GiB free on GitHub Windows runners) for native SQL staging.
@@ -1720,3 +1723,37 @@ jobs:
             throw "C:\ProgramData\DB2WORM\db2worm.toml should be preserved across MSI uninstall (Permanent=yes)"
           }
           Write-Host "Windows MSI + DB2WORM Service + SQL Server 2019 FULL+DIFF+LOG + LiveDbRestoreVerifier + Uninstall Gate PASSED"
+
+      # An upgrade replaces files while the old version is still registered, so a mistake in the installer can lose files.
+      - name: Upgrade from the last release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $tag = gh release list --repo $env:GITHUB_REPOSITORY --limit 1 --json tagName --jq ".[0].tagName"
+          if (-not $tag) { throw "No published release found" }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "*.msi" --dir last-release
+          if ($LASTEXITCODE -ne 0) { throw "Download of the last release failed" }
+          $old = Get-ChildItem last-release -Filter *.msi | Select-Object -First 1 -ExpandProperty FullName
+          $new = Join-Path $PWD "db2worm-ci-windows-x64.msi"
+          foreach ($msi in @($old, $new)) {
+            Write-Host "Installing $msi"
+            $run = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/i `"$msi`" /qn /l*v upgrade.log"
+            if ($run.ExitCode -ne 0) {
+              Get-Content upgrade.log -Tail 80 | Write-Host
+              throw "Installation of $msi failed with exit code $($run.ExitCode)"
+            }
+            if ($msi -eq $old) {
+              # An old lzlab.exe with changed dates must be replaced too.
+              Stop-Service -Name "DB2WORM" -Force
+              Set-Content "C:\Program Files\DB2WORM\lzlab.exe" "old"
+            }
+          }
+          foreach ($exe in @("db2wormd.exe", "db2worm-restore.exe", "db2worm-watch.exe", "7z.exe", "7z.dll", "lzlab.exe")) {
+            $installed = (Get-FileHash "C:\Program Files\DB2WORM\$exe").Hash
+            if ($installed -ne (Get-FileHash "dist-win\$exe").Hash) { throw "$exe is not the new version after the upgrade" }
+          }
+          $flag = (sc.exe qfailureflag DB2WORM) -join "`n"
+          if ($flag -notmatch "TRUE") { throw "The upgrade did not set the failure actions flag: $flag" }
+          Write-Host "Upgrade from $tag PASSED"

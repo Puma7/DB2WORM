@@ -714,7 +714,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         let mut written_scripts: Vec<String> = Vec::new();
                         if cfg!(windows) {
                             let ps_script = ps_res?;
-                            std::fs::write(&ps_path, &ps_script)?;
+                            write_windows_script(&ps_path, &ps_script)?;
                             written_scripts.push(ps_path.display().to_string());
                             match sh_res {
                                 Ok(sh_script) => {
@@ -735,7 +735,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                             written_scripts.push(sh_path.display().to_string());
                             match ps_res {
                                 Ok(ps_script) => {
-                                    std::fs::write(&ps_path, &ps_script)?;
+                                    write_windows_script(&ps_path, &ps_script)?;
                                     written_scripts.push(ps_path.display().to_string());
                                 }
                                 Err(err) => {
@@ -807,7 +807,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         let sh_path = output_dir.join("restore.sh");
                         let ps_path = output_dir.join("restore.ps1");
                         std::fs::write(&sh_path, &sh_script)?;
-                        std::fs::write(&ps_path, &ps_script)?;
+                        write_windows_script(&ps_path, &ps_script)?;
                         info!(operation_id = %op_id, sh = %sh_path.display(), ps1 = %ps_path.display(), "PostgreSQL restore kit prepared");
                         println!(
                             "Restore scripts written to: {} and {}",
@@ -913,7 +913,7 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                     );
                 }
                 let script_path = output_dir.join("restore.sql");
-                std::fs::write(&script_path, &script)?;
+                write_windows_script(&script_path, &script)?;
                 info!(operation_id = %op_id, script = %script_path.display(), "Restore kit prepared");
                 println!("Restore script written to: {}", script_path.display());
                 print_covered_until(effective_stop.unwrap_or(plan.covered_until_utc));
@@ -931,6 +931,16 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
         Commands::Repair { .. } | Commands::Assess { .. } | Commands::Files { .. } => {
             unreachable!("handled before storage backend connection")
         }
+    }
+}
+
+/// Writes a script that Windows PowerShell 5.1 or `sqlcmd` reads. Without a byte order mark they
+/// take UTF-8 for the local code page and break names such as `Müller`.
+fn write_windows_script(path: &std::path::Path, script: &str) -> std::io::Result<()> {
+    if script.is_ascii() {
+        std::fs::write(path, script)
+    } else {
+        std::fs::write(path, format!("\u{feff}{script}"))
     }
 }
 
@@ -1579,6 +1589,17 @@ mod tests {
                 .into_iter()
                 .any(|e| e.file_name().to_string_lossy().contains("db2worm-"))
         );
+    }
+
+    #[test]
+    fn scripts_for_windows_get_a_byte_order_mark_for_umlauts() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("restore.sql");
+        write_windows_script(&path, "RESTORE DATABASE [Shop]").unwrap();
+        assert!(std::fs::read(&path).unwrap().starts_with(b"RESTORE"));
+        write_windows_script(&path, "RESTORE DATABASE [Müller]").unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(bytes.starts_with(b"\xEF\xBB\xBFRESTORE"));
     }
 
     #[test]
