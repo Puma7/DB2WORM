@@ -1413,6 +1413,26 @@ mod tests {
     }
 
     #[test]
+    fn a_server_with_only_file_jobs_is_in_use_but_has_no_databases() {
+        let mut cfg = DaemonConfig::default();
+        cfg.databases.clear();
+        assert!(cfg.is_unused() && cfg.has_no_databases() && !cfg.runs_file_jobs());
+        cfg.file_jobs = vec![crate::file_jobs::FileJobConfig::default()];
+        assert!(!cfg.is_unused() && cfg.has_no_databases() && cfg.runs_file_jobs());
+        cfg.server.role = crate::jobs::ServerRole::Hotspare;
+        assert!(!cfg.runs_file_jobs(), "a standby server pauses them");
+        cfg.server.role = crate::jobs::ServerRole::Backup;
+        cfg.file_jobs[0].enabled = false;
+        assert!(!cfg.runs_file_jobs());
+        cfg.file_jobs.clear();
+        cfg.restore_tasks = vec![crate::jobs::RestoreMirrorTaskConfig::default()];
+        assert!(!cfg.is_unused() && !cfg.has_no_databases());
+        cfg.restore_tasks.clear();
+        cfg.jobs = vec![crate::jobs::BackupJobConfig::default()];
+        assert!(!cfg.is_unused() && !cfg.has_no_databases());
+    }
+
+    #[test]
     fn an_empty_watcher_report_path_counts_as_not_set() {
         let mut cfg = DaemonConfig::default();
         assert_eq!(cfg.watcher_report_path(), None);
