@@ -1245,6 +1245,15 @@ rmgr: Transaction len: 46, tx: 103, desc: COMMIT 2026-12-16 02:05:00 GMT\n";
         let plan = resolve_pg_pitr_chain(&bases, &wals, Some(utc(2, 15))).unwrap();
         assert_eq!(plan.base_backup.backup_id, "base");
 
+        // "Latest" never falls back silently, although the older base has a complete chain.
+        let Err(err) = resolve_pg_pitr_chain(&bases, &wals, None) else {
+            panic!("the newest base backup is incomplete");
+        };
+        assert!(
+            err.to_string().contains("000000010000000000000004"),
+            "{err}"
+        );
+
         // If no base reaches the time, the error is about the newest one.
         wals.remove(1);
         let Err(PgError::WalGapDetected { expected, .. }) =

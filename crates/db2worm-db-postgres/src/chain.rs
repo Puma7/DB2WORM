@@ -413,7 +413,11 @@ pub fn resolve_pg_pitr_chain_with_segsize(
     bases.sort_by_key(|b| std::cmp::Reverse(b.finished_at_utc));
     let sorted_wals = parse_sorted_wals(wal_segments)?;
 
-    // An older base backup can reach the time as well when WAL of the newest one is missing.
+    // An older base backup can reach a given time as well when WAL of the newest one is missing.
+    // Without a time, the newest state is wanted: an older one must not be used silently.
+    if target_utc.is_none() {
+        bases.truncate(1);
+    }
     let mut newest_error = None;
     for base in bases {
         match plan_from_base(base, &sorted_wals, target_utc, wal_segsize_bytes) {

@@ -2422,6 +2422,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reconstruct_finds_an_old_database_named_files_but_no_file_backups() {
+        let dir = tempdir().unwrap();
+        let backend = LocalStorageBackend::new(dir.path()).unwrap();
+        let write = |database: &str, tier: &str| {
+            let tier = dir.path().join(tier);
+            std::fs::create_dir_all(&tier).unwrap();
+            let mut manifest =
+                mk_manifest_at(database, BackupKind::Full, Utc::now(), 10 * GIB, false);
+            manifest.archive_size_bytes = 7;
+            manifest.original_size_bytes = 7;
+            std::fs::write(tier.join(&manifest.archive_file_name), b"content").unwrap();
+            std::fs::write(
+                tier.join(manifest.manifest_file_name()),
+                manifest.to_pretty_json().unwrap(),
+            )
+            .unwrap();
+        };
+        write("_files", "root/_files/FULL");
+        write("photos", "root/_files/photos/FULL");
+        write("full", "root/_files/FULL/FULL");
+
+        let store = CatalogStore::open_in_memory().unwrap();
+        let imported = store
+            .reconstruct_from_storage("nas", &backend, "root")
+            .await
+            .unwrap();
+        assert_eq!(imported, 1);
+        assert_eq!(
+            store.database_summaries().unwrap()[0].database_name,
+            "_files"
+        );
+    }
+
+    #[tokio::test]
     async fn flat_layout_reconstruct_pg_casing_and_engine_size_lookup_work() {
         let dir = tempdir().unwrap();
         let backend = LocalStorageBackend::new(dir.path()).unwrap();

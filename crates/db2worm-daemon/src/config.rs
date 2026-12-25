@@ -1371,7 +1371,7 @@ mod tests {
     #[test]
     fn the_web_interface_only_takes_lzlab_from_folders_of_an_administrator() {
         let mut saved = DaemonConfig::default();
-        let trusted = std::env::current_exe()
+        let program_dir = std::env::current_exe()
             .unwrap()
             .parent()
             .unwrap()
@@ -1380,11 +1380,11 @@ mod tests {
         let problem = |saved: &DaemonConfig, path: &Path| {
             untrusted_lzlab_path(path, saved, Locale::En).unwrap_or_default()
         };
-        assert_eq!(problem(&saved, &trusted.join("lzlab-1.0")), "");
-        let network = format!("//{}", trusted.join("lzlab").display());
+        assert_eq!(problem(&saved, &program_dir.join("lzlab-1.0")), "");
+        let network = format!("//{}", program_dir.join("lzlab").display());
         for refused in [
-            trusted.join("other"),
-            trusted.join("lzlab\n"),
+            program_dir.join("other"),
+            program_dir.join("lzlab\n"),
             foreign.path().join("lzlab"),
             PathBuf::from("lzlab"),
             PathBuf::from(r"\\server\share\lzlab.exe"),

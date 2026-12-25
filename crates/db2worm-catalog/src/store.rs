@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use db2worm_core::{
     AuditEvent, AuditOutcome, BackupId, BackupKind, BackupManifest, DatabaseEngine,
-    FILE_BACKUP_DIR, MANIFEST_FILE_SUFFIX, OperationId, PgPitrMetadata, WormProtectionLevel,
+    MANIFEST_FILE_SUFFIX, OperationId, PgPitrMetadata, WormProtectionLevel,
     is_internal_storage_dir,
 };
 use db2worm_db_mssql::{BackupHeaderInfo, BestReachablePlan, resolve_best_reachable_chain};
@@ -1947,10 +1947,9 @@ impl CatalogStore {
         let mut collected: Vec<(String, BackupManifest)> = Vec::new();
 
         for db_entry in db_dirs {
-            if !db_entry.is_dir
-                || is_internal_storage_dir(&db_entry.name)
-                || db_entry.name == FILE_BACKUP_DIR
-            {
+            // `_files` is not skipped: older versions stored a database of that name there. File
+            // backups are one level deeper, in `_files/<job>/FULL|DIFF`, and are not read here.
+            if !db_entry.is_dir || is_internal_storage_dir(&db_entry.name) {
                 continue;
             }
             let db_rel = join_rel(&root, &db_entry.name);
