@@ -1369,6 +1369,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_web_interface_only_takes_lzlab_from_folders_of_an_administrator() {
+        let mut saved = DaemonConfig::default();
+        let trusted = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let foreign = tempfile::tempdir().unwrap();
+        let problem = |saved: &DaemonConfig, path: &Path| {
+            untrusted_lzlab_path(path, saved, Locale::En).unwrap_or_default()
+        };
+        assert_eq!(problem(&saved, &trusted.join("lzlab-1.0")), "");
+        let network = format!("//{}", trusted.join("lzlab").display());
+        for refused in [
+            trusted.join("other"),
+            trusted.join("lzlab\n"),
+            foreign.path().join("lzlab"),
+            PathBuf::from("lzlab"),
+            PathBuf::from(r"\\server\share\lzlab.exe"),
+            PathBuf::from(network),
+        ] {
+            let text = problem(&saved, &refused);
+            assert!(text.contains("is not allowed here"), "{refused:?}: {text}");
+        }
+        // What is already set in `db2worm.toml` can be saved again.
+        saved.lzlab.binary_path = Some(foreign.path().join("lzlab"));
+        assert_eq!(problem(&saved, &foreign.path().join("lzlab")), "");
+    }
+
+    #[test]
+    fn a_self_test_only_counts_for_the_configured_lzlab() {
+        let lzlab = |path: &str| LzLabDaemonConfig {
+            binary_path: Some(PathBuf::from(path)),
+            ..Default::default()
+        };
+        let receipt = r#"{"program":"/opt/a/lzlab"}"#;
+        assert!(is_receipt_of_other_lzlab(receipt, &lzlab("/opt/b/lzlab")));
+        assert!(!is_receipt_of_other_lzlab(receipt, &lzlab("/opt/a/lzlab")));
+        // Without a configured program, or in a receipt of an older version, there is nothing to compare.
+        assert!(!is_receipt_of_other_lzlab(receipt, &lzlab("")));
+        assert!(!is_receipt_of_other_lzlab("{}", &lzlab("/opt/b/lzlab")));
+    }
+
+    #[test]
+    fn an_empty_watcher_report_path_counts_as_not_set() {
+        let mut cfg = DaemonConfig::default();
+        assert_eq!(cfg.watcher_report_path(), None);
+        cfg.watcher_status_path = Some(PathBuf::from(" "));
+        assert_eq!(cfg.watcher_report_path(), None);
+        cfg.watcher_status_path = Some(PathBuf::from("/srv/watch.json"));
+        assert_eq!(
+            cfg.watcher_report_path(),
+            Some(PathBuf::from("/srv/watch.json"))
+        );
+    }
+
+    #[test]
     fn file_jobs_count_for_lzlab_encryption_and_the_legacy_schedule() {
         use crate::jobs::ArchiveFormat;
         let with = |change: fn(&mut crate::file_jobs::FileJobConfig)| {
