@@ -2325,6 +2325,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     }
   }
 
+  var syncWormLockWeakenedGuard = function () {};
+
   function selectStorageType(kind) {
     document.getElementById('storage_type_input').value = kind;
     document.querySelectorAll('[data-storage-tab]').forEach(function (btn) {
@@ -2339,6 +2341,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     updateTopStorageBadge(kind);
     sftpSyncLockFields(document.getElementById('settings-form'), kind, 'worm_lock_days', 'vendor_profile');
     syncSmbTransportEncryptionGuard();
+    syncWormLockWeakenedGuard();
   }
 
   function syncSmbTestPw(val) {
@@ -3438,17 +3441,28 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     const box = document.getElementById('confirm_worm_lock_weakened');
     if (!days || !row || !box) return;
     const wasGovernance = !!lockMode?.querySelector('option[value="governance"]')?.defaultSelected;
+    const profile = document.getElementById('vendor_profile');
+    function locksFiles() {
+      const kind = document.getElementById('storage_type_input')?.value;
+      if (kind === 's3') return true;
+      if (kind === 'sftp') return false;
+      return ['synology_write_once', 'ubiquiti_unifi_enas', 's3_object_lock'].includes(profile?.value);
+    }
+    const lockedBefore = locksFiles();
     function update() {
       const isS3 = document.getElementById('storage_type_input')?.value === 's3';
       const weaker = (days.value !== '' && Number(days.value) < Number(days.defaultValue))
-        || (isS3 && !wasGovernance && lockMode?.value === 'governance');
+        || (isS3 && !wasGovernance && lockMode?.value === 'governance')
+        || (lockedBefore && !locksFiles());
       row.classList.toggle('hidden', !weaker);
       box.required = weaker;
       if (!weaker) box.checked = false;
     }
-    for (const el of [days, lockMode]) {
+    for (const el of [days, lockMode, profile]) {
       el?.addEventListener('input', update);
+      el?.addEventListener('change', update);
     }
+    syncWormLockWeakenedGuard = update;
     update();
   })();
   toggleEncryptControls();
@@ -4038,12 +4052,22 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
       if (choice !== 'rollback' || !targetId) return;
       showInlineResult('config-rollback-result', null, IS_DE ? 'Führe validierten Rollback aus…' : 'Executing validated configuration rollback…', []);
       try {
-        const resp = await fetch('/api/config/rollback', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
-          body: JSON.stringify({ csrf_token: CSRF_TOKEN, id: targetId })
-        });
-        const data = await parseJsonResponse(resp);
+        const rollback = async function (confirmed) {
+          const resp = await fetch('/api/config/rollback', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-db2worm-csrf': CSRF_TOKEN },
+            body: JSON.stringify({ csrf_token: CSRF_TOKEN, id: targetId, confirm_worm_lock_weakened: confirmed })
+          });
+          return parseJsonResponse(resp);
+        };
+        let data = await rollback(false);
+        if (data.worm_lock_confirm_required && await db2wormConfirm({
+          title: IS_DE ? 'Schwächere Sperre übernehmen?' : 'Accept the weaker lock?',
+          message: data.summary,
+          confirmLabel: IS_DE ? 'Trotzdem zurücksetzen' : 'Roll back anyway'
+        })) {
+          data = await rollback(true);
+        }
         showInlineResult('config-rollback-result', !!data.ok, data.summary || (IS_DE ? 'Fertig' : 'Done'), ['op=' + (data.operation_id || '')]);
         if (data.ok) {
           setTimeout(function () { window.location.reload(); }, 900);

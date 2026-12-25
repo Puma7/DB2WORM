@@ -1039,6 +1039,22 @@ async fn lzlab_web_api_settings_jobs_and_estimate_roundtrip() {
     // 2. `/api/lzlab/test` succeeds with mock LZLab 0.5.0 binary and writes selftest cache
     let mock_bin = db2worm_archiver::mock_lzlab::build_mock_lzlab_binary();
     let mock_bin_str = mock_bin.display().to_string();
+    // The web interface refuses new paths outside the trusted folders; one from the file is fine.
+    let refused: serde_json::Value = client
+        .post(format!("{base}/api/lzlab/test"))
+        .header(header::ORIGIN, &base)
+        .header("x-db2worm-csrf", &csrf)
+        .json(&serde_json::json!({ "csrf_token": csrf, "binary_path": mock_bin_str }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    let mut from_file = state.config_snapshot();
+    from_file.lzlab.binary_path = Some(mock_bin.clone());
+    state.replace_config(from_file);
     let ok_test: serde_json::Value = client
         .post(format!("{base}/api/lzlab/test"))
         .header(header::ORIGIN, &base)
@@ -1291,6 +1307,9 @@ async fn lzlab_075_web_settings_hybrid_job_and_recommend_api() {
     };
     let mock_075 = db2worm_archiver::mock_lzlab::build_mock_lzlab_075_binary();
     let mock_075_str = mock_075.display().to_string();
+    let mut from_file = state.config_snapshot();
+    from_file.lzlab.binary_path = Some(mock_075.clone());
+    state.replace_config(from_file);
 
     // 1. `/api/lzlab/test` surfaces full 0.7.5 capabilities
     let test_resp: serde_json::Value = client
@@ -2564,6 +2583,25 @@ async fn s3_ca_cert_key_verifier_and_config_rollback_web_roundtrip() {
             .starts_with("Rollback abgelehnt:")
     );
 
+    // Other secrets and variables of the service cannot be guessed here.
+    for key in ["DB2WORM_ADMIN_TOKEN", "DB2WORM_SMB_PASSWORD", "PATH"] {
+        let refused = client
+            .post(format!("{base}/api/secrets/verify-fingerprint"))
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header("x-db2worm-csrf", &csrf)
+            .json(&serde_json::json!({
+                "csrf_token": csrf,
+                "key_name": key,
+                "candidate_secret": "guess"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{key}");
+        let body: serde_json::Value = refused.json().await.unwrap();
+        assert!(body["expected_fingerprint"].is_null(), "{body}");
+    }
+
     let mismatch_resp: serde_json::Value = client
         .post(format!("{base}/api/secrets/verify-fingerprint"))
         .header(header::AUTHORIZATION, format!("Bearer {token}"))
@@ -3828,20 +3866,46 @@ async fn weaker_worm_lock_needs_confirmation_and_alerts_on_the_previous_channels
 
     // Restoring an older configuration with a shorter lock is reported too.
     save("30", vec![("confirm_worm_locked_space", "true")]).await;
-    let rolled_back: serde_json::Value = client
-        .post(format!("{base}/api/config/rollback"))
-        .json(&serde_json::json!({ "csrf_token": state.csrf_token }))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let rollback = |confirmed: bool| {
+        client
+            .post(format!("{base}/api/config/rollback"))
+            .json(&serde_json::json!({
+                "csrf_token": state.csrf_token,
+                "confirm_worm_lock_weakened": confirmed,
+            }))
+            .send()
+    };
+    let refused: serde_json::Value = rollback(false).await.unwrap().json().await.unwrap();
+    assert_eq!(refused["worm_lock_confirm_required"], true, "{refused}");
+    assert_eq!(lock_days(), 30);
+    let rolled_back: serde_json::Value = rollback(true).await.unwrap().json().await.unwrap();
     assert_eq!(rolled_back["ok"], true, "{rolled_back}");
     assert_eq!(lock_days(), 7);
     let alert = next_alert(&mut alerts).await;
     assert!(alert.contains("from 30 to 7 days"), "{alert}");
     handle.abort();
+}
+
+#[test]
+fn worm_lock_weakening_covers_a_target_without_file_lock() {
+    use db2worm_storage::NasVendorProfile::{
+        GenericSmb, SynologyWriteOnce, TrueNas, UbiquitiUniFiEnas,
+    };
+    let with_profile = |profile| {
+        let mut cfg = DaemonConfig::default();
+        cfg.storage.vendor_profile = profile;
+        cfg
+    };
+    let weaker = |before, after| {
+        WormLockWeakening::between(&with_profile(before), &with_profile(after)).is_some()
+    };
+    assert!(weaker(SynologyWriteOnce, GenericSmb));
+    assert!(weaker(UbiquitiUniFiEnas, TrueNas));
+    assert!(!weaker(SynologyWriteOnce, UbiquitiUniFiEnas));
+    assert!(!weaker(GenericSmb, TrueNas));
+    let mut sftp = with_profile(SynologyWriteOnce);
+    sftp.storage.sftp_host = Some("backup.example.test".to_string());
+    assert!(WormLockWeakening::between(&with_profile(SynologyWriteOnce), &sftp).is_some());
 }
 
 #[test]

@@ -336,6 +336,13 @@ pub(super) async fn save_settings_handler(
         |opt: Option<String>| opt.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     if form.lzlab_binary_path.is_some() {
         candidate.lzlab.binary_path = clean_opt(form.lzlab_binary_path).map(PathBuf::from);
+        if let Some(path) = candidate.lzlab.configured_binary_path()
+            && let Some(problem) = crate::config::untrusted_lzlab_path(path, &current, ui_locale)
+        {
+            let msg = format!("{problem} (op={op_id})");
+            return render_settings_page(&current, &state, ui_locale, ui_theme, msg, true)
+                .into_response();
+        }
     }
     if form.lzlab_expected_sha256.is_some() {
         candidate.lzlab.expected_sha256 =
@@ -993,10 +1000,43 @@ pub(super) async fn verify_secret_fingerprint_handler(
             .into_response();
     }
 
-    let data_dir = cfg.data_dir.clone();
+    // Only archive passwords can be checked. Any other name would turn this into a way to test
+    // guesses for every secret and environment variable of the service.
+    let vault_dir = cfg.data_dir.clone();
+    let vault =
+        tokio::task::spawn_blocking(move || SecretVault::load(&vault_dir).unwrap_or_default())
+            .await
+            .unwrap_or_default();
+    let is_archive_password = clean_key == "DB2WORM_7Z_PASSWORD"
+        || cfg
+            .jobs
+            .iter()
+            .any(|job| job.compression.password_env.trim() == clean_key)
+        || crate::secrets::previous_archive_password_keys(&vault).contains(&clean_key);
+    if !is_archive_password {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(SecretVerifyFingerprintResponse {
+                ok: false,
+                configured: false,
+                matched: false,
+                key_name: clean_key,
+                source: "invalid".to_string(),
+                expected_fingerprint: None,
+                candidate_fingerprint: None,
+                summary: say!(
+                    ui_locale,
+                    "Hier lassen sich nur Archiv-Passwörter prüfen (op={op_id}).",
+                    "Only archive passwords can be checked here (op={op_id})."
+                ),
+                operation_id: op_id.to_string(),
+            }),
+        )
+            .into_response();
+    }
+
     let key_for_bg = clean_key.clone();
     let verify_res = tokio::task::spawn_blocking(move || {
-        let vault = SecretVault::load(&data_dir).unwrap_or_default();
         let (src, stored_opt) = vault.resolve_with_source(&key_for_bg, |k| std::env::var(k).ok());
         let cand_fp = compute_key_check_fingerprint(&candidate);
         match stored_opt {
@@ -1201,12 +1241,16 @@ pub(super) async fn config_history_diff_handler(
 pub(super) struct ConfigRollbackRequest {
     pub(super) csrf_token: Option<String>,
     pub(super) id: Option<String>,
+    #[serde(default)]
+    pub(super) confirm_worm_lock_weakened: bool,
 }
 
 #[derive(Debug, Serialize)]
 pub(super) struct ConfigRollbackResponse {
     pub(super) ok: bool,
     pub(super) rolled_back_to_id: Option<String>,
+    /// The snapshot has a weaker WORM lock; nothing was changed until that is confirmed.
+    pub(super) worm_lock_confirm_required: bool,
     pub(super) summary: String,
     pub(super) operation_id: String,
 }
@@ -1227,6 +1271,32 @@ pub(super) async fn config_rollback_handler(
     let data_dir = current.data_dir.clone();
     let cfg_path = state.config_path.clone();
     let requested_id = req.id.clone();
+
+    if !req.confirm_worm_lock_weakened {
+        let (dir, id) = (data_dir.clone(), requested_id.clone());
+        let target = tokio::task::spawn_blocking(move || {
+            crate::config_history::load_rollback_target(&dir, id.as_deref())
+        })
+        .await;
+        // A snapshot that cannot be read is reported by the rollback itself.
+        if let Ok(Ok(target)) = target
+            && let Some(weakening) = WormLockWeakening::detect(&state, &current, &target)
+        {
+            let what = weakening.describe(ui_locale);
+            return Json(ConfigRollbackResponse {
+                ok: false,
+                rolled_back_to_id: None,
+                worm_lock_confirm_required: true,
+                summary: say!(
+                    ui_locale,
+                    "Nicht zurückgesetzt: {what}. Neue Backups wären dadurch schlechter geschützt. Bestätige das, um fortzufahren (op={op_id}).",
+                    "Not rolled back: {what}. New backups would be less protected. Confirm this to continue (op={op_id})."
+                ),
+                operation_id: op_id.to_string(),
+            })
+            .into_response();
+        }
+    }
 
     let res = tokio::task::spawn_blocking(move || {
         let mut outcome =
@@ -1290,6 +1360,7 @@ pub(super) async fn config_rollback_handler(
             Json(ConfigRollbackResponse {
                 ok: true,
                 rolled_back_to_id: Some(meta.id),
+                worm_lock_confirm_required: false,
                 summary,
                 operation_id: op_id.to_string(),
             })
@@ -1324,6 +1395,7 @@ pub(super) async fn config_rollback_handler(
                 Json(ConfigRollbackResponse {
                     ok: false,
                     rolled_back_to_id: None,
+                    worm_lock_confirm_required: false,
                     summary,
                     operation_id: op_id.to_string(),
                 }),
@@ -1340,6 +1412,7 @@ pub(super) async fn config_rollback_handler(
                 Json(ConfigRollbackResponse {
                     ok: false,
                     rolled_back_to_id: None,
+                    worm_lock_confirm_required: false,
                     summary,
                     operation_id: op_id.to_string(),
                 }),
@@ -2013,20 +2086,23 @@ pub(super) async fn test_storage_connection_handler(
         test_cfg.tailscale_target_ip = extract_tailscale_ip_from_storage(&test_cfg.storage);
     }
 
-    let same_smb_target = test_cfg
-        .storage
-        .smb_unc
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-    let same_s3_target = test_cfg
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    let same_way = crate::pipeline::keeps_transport_protection(&test_cfg, &saved_cfg);
+    let same_smb_target = same_way
+        && test_cfg
+            .storage
+            .smb_unc
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_s3_target = same_way
+        && test_cfg
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         && test_cfg
             .storage
             .s3_bucket
@@ -2062,6 +2138,7 @@ pub(super) async fn test_storage_connection_handler(
             sftp_once.clone(),
             ui_locale,
         )?;
+        test_cfg.validate_smb_transport_policy()?;
         // Prevent sending stored daemon env credentials to arbitrary unsaved hosts (#92).
         let s3_keys_once = match (s3_ak_once.as_ref(), s3_sk_once.as_ref()) {
             (Some(ak), Some(sk)) => Some((ak, sk)),
@@ -2090,8 +2167,6 @@ pub(super) async fn test_storage_connection_handler(
                 say!(ui_locale, "Das NAS-Ziel ist noch nicht gespeichert. Gib das SMB-Passwort einmalig ein oder speichere zuerst, denn das gespeicherte Passwort geht nie an ein ungespeichertes Ziel (#92).", "SMB target differs from saved configuration; enter a one-time SMB password or save settings first so DB2WORM_SMB_PASSWORD is never sent to an unsaved host (#92)."),
             );
         }
-
-        test_cfg.validate_smb_transport_policy()?;
 
         let preflight = check_network_gate(&test_cfg)
             .await
@@ -3967,6 +4042,13 @@ async fn create_standby_login(
     login: &str,
     ui_locale: Locale,
 ) -> Result<(), String> {
+    if req.new_password.is_empty() || req.new_password.chars().any(char::is_control) {
+        return Err(say!(
+            ui_locale,
+            "Das neue Passwort ist leer oder enthält Steuerzeichen wie einen Zeilenumbruch. Bitte ein anderes eingeben.",
+            "The new password is empty or contains control characters such as a line break. Enter another one."
+        ));
+    }
     let script = db2worm_db_mssql::standby_login_script(login, Some(&req.new_password))
         .map_err(|_| {
             say!(
@@ -5776,6 +5858,7 @@ pub(super) fn render_settings_page(
             && let Ok(raw) = std::fs::read_to_string(&cache_path)
             && let Ok(rep) = serde_json::from_str::<db2worm_archiver::LzLabSelfTestReport>(&raw)
             && rep.capabilities.validate_contract().is_ok()
+            && !crate::config::is_receipt_of_other_lzlab(&raw, &cfg.lzlab)
             && pin.is_none_or(|p| rep.binary_sha256.eq_ignore_ascii_case(p))
         {
             let short_sha: String = rep.binary_sha256.chars().take(12).collect();
@@ -6448,19 +6531,36 @@ pub(super) async fn save_connection_handler(
         .retain(|c| !c.id.eq_ignore_ascii_case(&id));
     candidate.connections.push(conn);
 
-    match save_config_async(candidate.clone(), state.config_path.clone()).await {
+    // The password goes first, so that no saved connection points to a password that is missing.
+    // Checked before, because a rejected connection must not replace a stored password.
+    let mut problem = candidate.validate().err().map(|e| e.to_string());
+    if problem.is_none()
+        && !windows_auth
+        && let (Some(key), Some(raw_pw)) = (password_env.clone(), vault_pw_raw.clone())
+    {
+        let dd = candidate.data_dir.clone();
+        let stored = tokio::task::spawn_blocking(move || save_secret(&dd, &key, &raw_pw)).await;
+        problem = match stored {
+            Ok(Ok(_)) => None,
+            Ok(Err(e)) => Some(e.to_string()),
+            Err(e) => Some(e.to_string()),
+        }
+        .map(|e| {
+            say!(
+                ui_locale,
+                "Das Passwort konnte nicht im Tresor gespeichert werden: {e}",
+                "The password could not be stored in the vault: {e}"
+            )
+        });
+    }
+    let saved = match problem {
+        Some(problem) => Err(problem),
+        None => save_config_async(candidate.clone(), state.config_path.clone())
+            .await
+            .map_err(|e| e.to_string()),
+    };
+    match saved {
         Ok(()) => {
-            let mut vault_err: Option<String> = None;
-            if !windows_auth
-                && let (Some(key), Some(raw_pw)) = (password_env.clone(), vault_pw_raw.clone())
-            {
-                let dd = candidate.data_dir.clone();
-                match tokio::task::spawn_blocking(move || save_secret(&dd, &key, &raw_pw)).await {
-                    Ok(Ok(_)) => {}
-                    Ok(Err(e)) => vault_err = Some(e.to_string()),
-                    Err(e) => vault_err = Some(e.to_string()),
-                }
-            }
             state.replace_config(candidate.clone());
             {
                 let cat = state.catalog.lock().unwrap_or_else(|p| p.into_inner());
@@ -6470,34 +6570,16 @@ pub(super) async fn save_connection_handler(
                     format!("Saved DBMS connection '{name}' (id={id})"),
                 ));
             }
-            let (msg, is_err) = if let Some(ve) = vault_err {
-                (
-                    match ui_locale {
-                        Locale::De => format!(
-                            "DBMS-Verbindung '{name}' gespeichert, aber Tresor-Speicherung des Passworts fehlgeschlagen: {ve} (op={op_id})"
-                        ),
-                        Locale::En => format!(
-                            "Saved DBMS connection '{name}', but storing password in Secret Vault failed: {ve} (op={op_id})"
-                        ),
-                    },
-                    true,
-                )
-            } else {
-                (
-                    match ui_locale {
-                        Locale::De => format!("DBMS-Verbindung '{name}' gespeichert (op={op_id})."),
-                        Locale::En => format!("Saved DBMS connection '{name}' (op={op_id})."),
-                    },
-                    false,
-                )
-            };
             render_settings_page_async(
                 candidate,
                 Arc::clone(&state),
                 ui_locale,
                 ui_theme,
-                msg,
-                is_err,
+                match ui_locale {
+                    Locale::De => format!("DBMS-Verbindung '{name}' gespeichert (op={op_id})."),
+                    Locale::En => format!("Saved DBMS connection '{name}' (op={op_id})."),
+                },
+                false,
             )
             .await
             .into_response()
@@ -6600,15 +6682,17 @@ pub(super) async fn test_lzlab_handler(
     let raw_draft_path = req.binary_path.as_deref().map(str::trim);
     let candidate_path = match raw_draft_path {
         Some(p) if !p.is_empty() => {
-            if p.chars().any(|c| c.is_control()) {
+            let path = PathBuf::from(p);
+            let (ui_locale, _) = resolve_ui_prefs(&cfg, &headers, None);
+            if let Some(problem) = crate::config::untrusted_lzlab_path(&path, &cfg, ui_locale) {
                 return Json(serde_json::json!({
                     "ok": false,
                     "operation_id": op_id.to_string(),
-                    "error": "LZLab binary path must not contain control characters."
+                    "error": problem
                 }))
                 .into_response();
             }
-            PathBuf::from(p)
+            path
         }
         _ => match cfg
             .lzlab
@@ -6632,20 +6716,6 @@ pub(super) async fn test_lzlab_handler(
             }
         },
     };
-
-    // Defense-in-depth: refuse to execute unrelated binaries from an unsaved HTTP draft field.
-    let stem_ok = candidate_path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("lzlab"));
-    if !stem_ok {
-        return Json(serde_json::json!({
-            "ok": false,
-            "operation_id": op_id.to_string(),
-            "error": "Rejected binary path: executable filename must contain 'lzlab' (e.g. lzlab or lzlab.exe)."
-        }))
-        .into_response();
-    }
 
     let expected_sha = match req.expected_sha256.as_deref().map(str::trim) {
         Some("") => None,
@@ -6693,18 +6763,9 @@ pub(super) async fn test_lzlab_handler(
         Ok(report) => {
             let data_dir = cfg.data_dir.clone();
             let rep_for_cache = report.clone();
+            let program = archiver.config().binary_path.clone();
             let _ = tokio::task::spawn_blocking(move || {
-                let _ = std::fs::create_dir_all(&data_dir);
-                if let Ok(json) = serde_json::to_string_pretty(&rep_for_cache) {
-                    let cache_path = data_dir.join(LZLAB_SELFTEST_CACHE_FILE);
-                    let tmp = data_dir.join(format!(
-                        ".{LZLAB_SELFTEST_CACHE_FILE}.{}.tmp",
-                        OperationId::new()
-                    ));
-                    if std::fs::write(&tmp, json).is_ok() {
-                        let _ = db2worm_core::atomic_replace_file(&tmp, &cache_path);
-                    }
-                }
+                crate::config::save_lzlab_receipt(&data_dir, &program, &rep_for_cache);
             })
             .await;
             let simd = report.capabilities.simd_summary();

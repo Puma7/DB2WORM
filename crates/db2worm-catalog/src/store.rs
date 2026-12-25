@@ -1284,11 +1284,13 @@ impl CatalogStore {
                 .filter(|g| !g.is_empty())
             {
                 if m.backup_kind == BackupKind::Diff {
-                    // Useless without its FULL, so it only counts once that one is found.
-                    if let Some(base) = m
-                        .mssql_lsn
-                        .as_ref()
-                        .and_then(|l| l.differential_base_guid.as_deref())
+                    // Useless without its FULL, so it only counts once that one is found. Behind a
+                    // LOG it would be the older anchor.
+                    if newest_other.is_none()
+                        && let Some(base) = m
+                            .mssql_lsn
+                            .as_ref()
+                            .and_then(|l| l.differential_base_guid.as_deref())
                     {
                         diffs.push((guid.to_string(), base.trim().to_string()));
                     }
@@ -2834,6 +2836,14 @@ mod store_tests {
         let all = [full.clone(), log.clone(), good, orphan.clone()];
         assert_eq!(anchor(&all).as_deref(), Some("guid-2"));
         assert_eq!(anchor(&[full, log, orphan]).as_deref(), Some("guid-1"));
+        // An orphan DIFF does not make an older DIFF count more than the LOG after it.
+        let chain = [
+            mssql_backup(Full, 0, (100, 110), None),
+            mssql_backup(Diff, 1, (200, 210), Some("guid-0")),
+            mssql_backup(Log, 2, (90, 300), None),
+            mssql_backup(Diff, 3, (400, 410), Some("unknown")),
+        ];
+        assert_eq!(anchor(&chain).as_deref(), Some("guid-2"));
     }
 
     #[test]

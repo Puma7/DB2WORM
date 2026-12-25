@@ -227,6 +227,8 @@ pub(crate) const STATEMENT_PROGRESS_QUERY: &str = "SELECT CAST(command AS nvarch
 /// database only knows the users of the source server (SQL error 916).
 #[must_use]
 pub fn grant_restore_role_sql(login: &str) -> String {
+    // A line break could start a command of `sqlcmd` in the text that an administrator pastes.
+    let login: String = login.chars().filter(|c| !c.is_control()).collect();
     format!(
         "ALTER SERVER ROLE [sysadmin] ADD MEMBER [{}];",
         login.replace(']', "]]")
@@ -256,6 +258,11 @@ pub fn standby_login_script(login: &str, password: Option<&str>) -> Result<Strin
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
     if !plain || login.len() > 128 || !login.to_ascii_lowercase().starts_with("db2worm") {
         return Err(MsSqlError::InvalidInput(login.to_string()));
+    }
+    if password.is_some_and(|p| p.is_empty() || p.chars().any(char::is_control)) {
+        return Err(MsSqlError::InvalidInput(
+            "the password is empty or contains control characters such as a line break".to_string(),
+        ));
     }
     let script = include_str!("standby_login.sql").replace("{login}", login);
     Ok(match password {
@@ -738,7 +745,7 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
     // Only backups after our own last anchor can break the chain, however old they are. Without an
     // anchor in msdb the time limit keeps ancient history out.
     macro_rules! chain_query {
-        ($breaking:literal, $anchors:literal) => {
+        ($breaking:literal, $anchors:literal, $concurrent:literal) => {
             concat!(
                 "DECLARE @anchor int = ( \
                    SELECT MAX(b2.backup_set_id) \
@@ -748,12 +755,17 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                 ") \
                      AND @P4 <> N'' \
                      AND b2.backup_set_uuid = TRY_CAST(@P4 AS uniqueidentifier)); \
+                 DECLARE @anchor_start datetime, @anchor_lsn numeric(25, 0); \
+                 SELECT @anchor_start = b3.backup_start_date, @anchor_lsn = b3.last_lsn \
+                   FROM msdb.dbo.backupset AS b3 WITH (NOLOCK) WHERE b3.backup_set_id = @anchor; \
                  SELECT TOP (50) b.database_name, b.type, m.physical_device_name, \
                  CONVERT(nvarchar(30), b.backup_finish_date, 126) AS finish_iso, \
                  CAST(b.is_copy_only AS bit) AS is_copy_only \
                  FROM msdb.dbo.backupset AS b WITH (NOLOCK) \
                  LEFT JOIN msdb.dbo.backupmediafamily AS m WITH (NOLOCK) ON m.media_set_id = b.media_set_id \
-                 WHERE (b.backup_set_id > @anchor \
+                 WHERE (b.backup_set_id > @anchor ",
+                $concurrent,
+                " \
                         OR (@anchor IS NULL AND b.backup_finish_date > DATEADD(HOUR, -@P1, GETDATE()))) \
                    AND b.is_copy_only = 0 \
                    AND b.type = ",
@@ -778,9 +790,16 @@ pub fn build_foreign_backups_query(chain_kind: Option<BackupKind>) -> &'static s
                AND ISNULL(m.physical_device_name, N'') NOT LIKE @P2 ESCAPE N'!' \
              ORDER BY b.backup_finish_date DESC;"
         }
-        Some(BackupKind::Diff) => chain_query!("'D'", "'D'"),
+        Some(BackupKind::Diff) => chain_query!("'D'", "'D'", ""),
         // A DIFF after the gap continues the chain as well.
-        Some(BackupKind::Log) => chain_query!("'L'", "'D', 'I', 'L'"),
+        // Rows are written when a backup ends: a foreign LOG that ran during our own FULL has the
+        // lower number, but reaches further. The start keeps rows of an earlier database with the
+        // same name out.
+        Some(BackupKind::Log) => chain_query!(
+            "'L'",
+            "'D', 'I', 'L'",
+            "OR (b.last_lsn > @anchor_lsn AND b.backup_start_date >= @anchor_start)"
+        ),
     }
 }
 

@@ -1306,6 +1306,21 @@ pub fn generate_mssql_restore_script_with_options(
     let mut saw_primary_data = false;
     let mut next_file_idx: usize = 0;
 
+    // The time can lie inside a log that is followed by another one, because backups overlap. SQL
+    // Server then refuses the next log (error 4305 or 4338). So each log may already finish the restore,
+    // and what follows only runs while the database still waits for more.
+    let q_literal = quote_literal(target_db_name)?;
+    let finishes_at_time =
+        stop_at_local_str.is_some() && opts.recovery_clause == MsSqlRecoveryClause::Recovery;
+    let (while_restoring, log_recovery) = if finishes_at_time {
+        (
+            format!("IF DATABASEPROPERTYEX({q_literal}, 'Status') = 'RESTORING'\n    "),
+            "RECOVERY",
+        )
+    } else {
+        (String::new(), "NORECOVERY")
+    };
+
     let checksum_clause = if opts.use_checksum { ", CHECKSUM" } else { "" };
     for (idx, (kind, path)) in steps.iter().enumerate() {
         let q_path = quote_literal(path)?;
@@ -1366,7 +1381,7 @@ pub fn generate_mssql_restore_script_with_options(
             BackupKind::Log => {
                 if let Some(ref iso) = stop_at_local_str {
                     sql.push_str(&format!(
-                        "RESTORE LOG {q_target} FROM DISK = {q_path} WITH NORECOVERY{checksum_clause}{move_suffix}, STOPAT = '{iso}';\n"
+                        "{while_restoring}RESTORE LOG {q_target} FROM DISK = {q_path} WITH {log_recovery}{checksum_clause}{move_suffix}, STOPAT = '{iso}';\n"
                     ));
                 } else {
                     sql.push_str(&format!(
@@ -1379,7 +1394,9 @@ pub fn generate_mssql_restore_script_with_options(
 
     match &opts.recovery_clause {
         MsSqlRecoveryClause::Recovery => {
-            sql.push_str(&format!("\nRESTORE DATABASE {q_target} WITH RECOVERY;\n"));
+            sql.push_str(&format!(
+                "\n{while_restoring}RESTORE DATABASE {q_target} WITH RECOVERY;\n"
+            ));
             sql.push_str(&format!(
                 "DBCC CHECKDB ({}) WITH NO_INFOMSGS, ALL_ERRORMSGS;\n",
                 quote_literal(target_db_name)?
@@ -3838,6 +3855,11 @@ mod tests {
         let sql_stopat =
             generate_mssql_restore_script("erp_RestoreTest", false, &steps, Some(now)).unwrap();
         assert!(sql_stopat.contains("STOPAT ="));
+        // The time may already be reached by an earlier log; every later step then has to stay out.
+        assert!(sql_stopat.contains(
+            "IF DATABASEPROPERTYEX(N'erp_RestoreTest', 'Status') = 'RESTORING'\n    RESTORE LOG"
+        ));
+        assert!(sql_stopat.contains("= 'RESTORING'\n    RESTORE DATABASE"));
 
         // 3. Kill `generate_mssql_restore_script_with_options` `!full_has_logical && !opts.allow_overwrite` mutant.
         let sql_overwrite_legacy = generate_mssql_restore_script_with_options(

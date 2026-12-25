@@ -609,6 +609,17 @@ pub fn verify_sha256sums_entry(
     Ok(())
 }
 
+/// `true` when the file belongs to exactly this release.
+///
+/// The platform has to follow the tag at once: "db2worm-v1.0.0-rc.1-windows-x64.msi" also starts
+/// with "db2worm-v1.0.0-", but belongs to an older prerelease.
+fn is_asset_of_release(asset_name: &str, tag: &str) -> bool {
+    asset_name
+        .to_ascii_lowercase()
+        .strip_prefix(&format!("db2worm-{}-", tag.trim().to_ascii_lowercase()))
+        .is_some_and(|rest| rest.starts_with("windows-") || rest.starts_with("linux-"))
+}
+
 fn validate_asset_name(raw: &str) -> Result<&str, UpdateError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -851,14 +862,7 @@ async fn apply_verified_update_with_options(
     let safe_asset_name = validate_asset_name(&asset.name)?;
     // Bind asset filename to the selected release tag so a signed SHA256SUMS.txt from an older
     // release cannot be replayed against a newer release tag (#17).
-    let expected_prefix = format!(
-        "db2worm-{}-",
-        sel.release.tag_name.trim().to_ascii_lowercase()
-    );
-    if !safe_asset_name
-        .to_ascii_lowercase()
-        .starts_with(&expected_prefix)
-    {
+    if !is_asset_of_release(&safe_asset_name, &sel.release.tag_name) {
         return Err(UpdateError::SignatureInvalid(format!(
             "asset filename '{safe_asset_name}' does not match release tag '{}'",
             sel.release.tag_name
@@ -1364,6 +1368,18 @@ mod tests {
     use axum::Router;
     use axum::response::Redirect;
     use axum::routing::get;
+
+    #[test]
+    fn an_asset_of_a_prerelease_does_not_belong_to_the_final_release() {
+        let is_of = is_asset_of_release;
+        assert!(is_of("db2worm-v1.0.0-windows-x64.msi", "v1.0.0"));
+        assert!(is_of("db2worm-v1.0.0-rc.1-linux-x64.tar.gz", "v1.0.0-rc.1"));
+        assert!(!is_of("db2worm-v1.0.0-rc.1-windows-x64.msi", "v1.0.0"));
+        assert!(!is_of(
+            "db2worm-v1.0.0-rc.10-windows-x64.msi",
+            "v1.0.0-rc.1"
+        ));
+    }
 
     #[test]
     fn semver_parsing_and_ordering_matches_semver_2() {

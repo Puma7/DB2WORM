@@ -3003,13 +3003,16 @@ async fn finalize_standby_alerts(
     let base_scope = format!("standby:{}", summary.task_id.trim().to_ascii_lowercase());
     let sync_scope = format!("{base_scope}:sync");
     let standby_state = crate::standby::StandbyStateStore::load_checked(&cfg.data_dir).ok();
-    let promoted: Vec<String> = standby_state
+    let promoted_entries: Vec<&crate::standby::StandbyDbState> = standby_state
         .iter()
         .flat_map(|store| store.entries_for_task(&summary.task_id))
         .filter(|e| e.promoted_at_utc.is_some())
+        .collect();
+    skip_promoted_mirrors(&mut summary, &promoted_entries);
+    let promoted: Vec<String> = promoted_entries
+        .iter()
         .map(|e| e.target_database.trim().to_string())
         .collect();
-    skip_promoted_mirrors(&mut summary, &promoted);
 
     // Split sync vs per-database CHECKDB scopes so skipped cooldown polls — including mixed
     // wildcard runs where DB B runs CHECKDB while DB A is in cooldown — never emit a false
@@ -3379,12 +3382,15 @@ async fn finalize_standby_alerts(
 
 /// A database that took over after a failover is refused on purpose, so it is no failed sync. The
 /// other databases of a `*` task keep their mirrors and their alerts.
-fn skip_promoted_mirrors(summary: &mut StandbyTaskRunSummary, promoted: &[String]) {
+fn skip_promoted_mirrors(
+    summary: &mut StandbyTaskRunSummary,
+    promoted: &[&crate::standby::StandbyDbState],
+) {
     for r in &mut summary.results {
         if r.sync_action != "refused_promoted"
-            || !promoted
-                .iter()
-                .any(|target| target.eq_ignore_ascii_case(r.target_database.trim()))
+            || !promoted.iter().any(|e| {
+                db2worm_core::db_names_match(e.engine, &e.target_database, &r.target_database)
+            })
         {
             continue;
         }
@@ -4306,18 +4312,16 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
         Err(PipelineError::Cancelled) => return make_cancelled(),
         Err(err) => {
             let mut safe = err.to_string();
-            if let Some(pw) = smb_pw.as_ref()
-                && !pw.expose().is_empty()
-            {
-                safe = safe.replace(pw.expose(), "***");
-            }
-            if let Some((ak, sk)) = s3_keys_override {
-                if !ak.expose().is_empty() {
-                    safe = safe.replace(ak.expose(), "***");
-                }
-                if !sk.expose().is_empty() {
-                    safe = safe.replace(sk.expose(), "***");
-                }
+            let sftp_once = cfg.storage.sftp_login_once.as_ref();
+            let secrets = [
+                smb_pw.as_ref(),
+                s3_keys_override.map(|(access_key, _)| access_key),
+                s3_keys_override.map(|(_, secret_key)| secret_key),
+                sftp_once.and_then(|login| login.password.as_ref()),
+                sftp_once.and_then(|login| login.private_key.as_ref()),
+            ];
+            for secret in secrets.into_iter().flatten().filter(|s| !s.is_empty()) {
+                safe = safe.replace(secret.expose(), "***");
             }
             return make_err(format!(
                 "WORM storage connection failed for disaster restore: {safe}"

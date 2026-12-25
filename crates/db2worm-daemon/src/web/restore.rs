@@ -1668,6 +1668,17 @@ async fn catch_up_and_fail_over(
     run_failover(&state, &task_id, target_db.as_deref(), op_id).await
 }
 
+/// `true` when every database that took over is marked as such, so no sync overwrites it.
+fn remembers_all(store: &StandbyStateStore, task_id: &str, promoted: &[String]) -> bool {
+    let entries = store.entries_for_task(task_id);
+    promoted.iter().all(|db| {
+        entries.iter().any(|e| {
+            e.promoted_at_utc.is_some()
+                && db2worm_core::db_names_match(e.engine, &e.target_database, db)
+        })
+    })
+}
+
 /// Makes this server the main server and stops the mirror once all its databases took over.
 async fn run_failover(
     state: &AppState,
@@ -1685,8 +1696,12 @@ async fn run_failover(
 
     // Auto-disable task.enabled = false under config_write_lock when all databases in the
     // task have been promoted so scheduled standby syncs cannot resume against production (#113).
-    if summary.failed_dbs.is_empty() && !summary.promoted_dbs.is_empty() {
+    if !summary.promoted_dbs.is_empty() {
         let should_disable = match StandbyStateStore::load_checked(&snap.data_dir) {
+            // A database is online, but not remembered as such. Only a mirror that is switched off
+            // cannot overwrite it.
+            Ok(sb_state) if !remembers_all(&sb_state, task_id, &summary.promoted_dbs) => true,
+            Ok(_) if !summary.failed_dbs.is_empty() => false,
             Ok(sb_state) => {
                 let task_entries = sb_state.entries_for_task(task_id);
                 let is_wildcard = snap
@@ -1701,7 +1716,7 @@ async fn run_failover(
             }
             Err(err) => {
                 tracing::warn!(task_id = %task_id, error = %err, "Failed loading standby_state.json for auto-disable check (#14)");
-                target_db.is_none()
+                true
             }
         };
         if should_disable {

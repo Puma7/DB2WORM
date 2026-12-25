@@ -12,7 +12,7 @@ pub use lzlab::{
     LzLabRecommendOptions, LzLabRecommendReport, LzLabRecommendRoundWinner, LzLabRepairOutcome,
     LzLabSalvageReport, LzLabSelfTestReport, LzLabSidecarOutcome, LzLabStep,
     LzLabStreamPackOutcome, LzLabUnpackOutcome, classify_lzlab_exit_code, find_lzlab_binary,
-    find_pinned_lzlab_binary, is_bundled_lzlab,
+    find_pinned_lzlab_binary, is_bundled_lzlab, is_in_trusted_lzlab_dir,
 };
 
 use std::ffi::OsString;

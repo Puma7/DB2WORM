@@ -235,6 +235,26 @@ pub fn effective_smb_require_encryption(cfg: &DaemonConfig) -> bool {
     )
 }
 
+/// `false` when `candidate` protects the way to the storage less than the saved configuration, for
+/// example without the Tailscale check. Stored passwords must not be sent over such a way before
+/// it is saved.
+#[must_use]
+pub fn keeps_transport_protection(candidate: &DaemonConfig, saved: &DaemonConfig) -> bool {
+    let tailnet_ip = |cfg: &DaemonConfig| {
+        cfg.tailscale_target_ip
+            .clone()
+            .or_else(|| extract_tailscale_ip_from_storage(&cfg.storage))
+    };
+    let keeps_tailscale = saved.network_profile != NetworkProfile::TailscaleStrict
+        || (candidate.network_profile == NetworkProfile::TailscaleStrict
+            && tailnet_ip(candidate) == tailnet_ip(saved)
+            && (candidate.tailscale_require_direct || !saved.tailscale_require_direct));
+    let keeps_smb_encryption = saved.storage.kind() != StorageKind::Smb
+        || !effective_smb_require_encryption(saved)
+        || effective_smb_require_encryption(candidate);
+    keeps_tailscale && keeps_smb_encryption
+}
+
 /// Pause between two updates of the transport badge during an upload.
 const TRANSPORT_BADGE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -677,4 +697,37 @@ pub async fn diagnose_configured_tailscale(
         );
     }
     Ok(diag)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_less_protected_way_to_the_storage_is_noticed() {
+        let saved = DaemonConfig {
+            tailscale_require_direct: true,
+            ..DaemonConfig::default()
+        };
+        assert!(keeps_transport_protection(&saved, &saved));
+        let changed = |change: fn(&mut DaemonConfig)| {
+            let mut cfg = saved.clone();
+            change(&mut cfg);
+            keeps_transport_protection(&cfg, &saved)
+        };
+        assert!(!changed(
+            |cfg| cfg.network_profile = NetworkProfile::OfflineLan
+        ));
+        assert!(!changed(|cfg| cfg.tailscale_require_direct = false));
+        assert!(!changed(
+            |cfg| cfg.tailscale_target_ip = Some("100.64.0.99".to_string())
+        ));
+        assert!(changed(|cfg| cfg.storage.subdir = "other".to_string()));
+        // More protection than saved is always fine.
+        let lan = DaemonConfig {
+            network_profile: NetworkProfile::OfflineLan,
+            ..DaemonConfig::default()
+        };
+        assert!(keeps_transport_protection(&saved, &lan));
+    }
 }

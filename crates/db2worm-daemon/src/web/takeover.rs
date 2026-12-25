@@ -99,6 +99,22 @@ fn find_task<'a>(cfg: &'a DaemonConfig, id: &str) -> Option<&'a RestoreMirrorTas
         .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
 }
 
+/// Going back to a point in time needs log backups, which only SQL Server has here.
+fn has_points_in_time(cfg: &DaemonConfig, task: &RestoreMirrorTaskConfig) -> bool {
+    cfg.connections.iter().any(|c| {
+        c.id.eq_ignore_ascii_case(task.target_connection_id.trim())
+            && c.engine == DatabaseEngine::MsSql
+    })
+}
+
+fn needs_restore_page(locale: Locale) -> String {
+    say!(
+        locale,
+        "Einen früheren Zeitpunkt gibt es hier nur für SQL Server. Nächster Schritt: PostgreSQL über die Seite Wiederherstellen zurückholen.",
+        "An earlier point in time is only available for SQL Server here. Next step: bring PostgreSQL back on the restore page."
+    )
+}
+
 /// Turns one mirror on or off. Returns whether that changed anything.
 async fn set_mirror_enabled(
     state: &AppState,
@@ -573,6 +589,8 @@ pub(super) async fn takeover_from_point_handler(
             "Nichts geändert: Die Datenbank gibt es hier nicht mehr (op={op_id}).",
             "Nothing changed: this database no longer exists here (op={op_id})."
         ))
+    } else if !find_task(&cfg, &id).is_some_and(|task| has_points_in_time(&cfg, task)) {
+        Err(format!("{} (op={op_id})", needs_restore_page(locale)))
     } else if !is_confirmed {
         Err(say!(
             locale,
@@ -917,6 +935,9 @@ pub(super) async fn takeover_points_handler(
             "This database is not mirrored here."
         ));
     };
+    if !has_points_in_time(&cfg, task) {
+        return fail(needs_restore_page(locale));
+    }
     let stop_at = match req
         .stop_at
         .as_deref()

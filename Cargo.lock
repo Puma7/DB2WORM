@@ -962,6 +962,7 @@ dependencies = [
  "db2worm-db-mssql",
  "db2worm-db-postgres",
  "db2worm-storage",
+ "db2worm-tailscale",
  "futures-util",
  "serde",
  "serde_json",

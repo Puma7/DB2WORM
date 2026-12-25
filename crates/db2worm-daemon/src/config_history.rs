@@ -548,6 +548,31 @@ pub fn build_redacted_rollback_diff(
     Ok((meta, lines, has_changes))
 }
 
+/// The chosen snapshot, or the newest one without an ID.
+fn rollback_target_id(data_dir: &Path, id: Option<&str>) -> Result<String, ConfigHistoryError> {
+    match id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) => validate_snapshot_id(explicit),
+        None => Ok(list_snapshots_unlocked(data_dir)?
+            .into_iter()
+            .next()
+            .ok_or(ConfigHistoryError::EmptyHistory)?
+            .id),
+    }
+}
+
+/// The configuration that [`rollback_config_to_snapshot`] would restore, without changing anything.
+pub fn load_rollback_target(
+    data_dir: &Path,
+    id: Option<&str>,
+) -> Result<DaemonConfig, ConfigHistoryError> {
+    let _guard = CONFIG_HISTORY_IO_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let target_id = rollback_target_id(data_dir, id)?;
+    let (_, _, config) = load_config_snapshot_unlocked(data_dir, &target_id)?;
+    Ok(config)
+}
+
 /// Validates snapshot `id` (or the latest snapshot if `None`), saves the current on-disk
 /// `db2worm.toml` as a `"pre-rollback"` snapshot so even rollbacks are reversible, and atomically
 /// writes the restored `DaemonConfig` back to `config_path`.
@@ -563,17 +588,7 @@ pub fn rollback_config_to_snapshot(
     let _guard = CONFIG_HISTORY_IO_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    let target_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(explicit) => validate_snapshot_id(explicit)?,
-        None => {
-            let snapshots = list_snapshots_unlocked(data_dir)?;
-            snapshots
-                .into_iter()
-                .next()
-                .ok_or(ConfigHistoryError::EmptyHistory)?
-                .id
-        }
-    };
+    let target_id = rollback_target_id(data_dir, id)?;
 
     // Load & semantically validate the target snapshot BEFORE touching the live `db2worm.toml`.
     let (meta, _raw, mut restored_cfg) = load_config_snapshot_unlocked(data_dir, &target_id)?;

@@ -681,17 +681,68 @@ pub async fn ensure_lzlab_self_tested(
         return Ok(cached);
     }
     let report = lzlab.run_self_test().await.map_err(|e| e.to_string())?;
-    let _ = std::fs::create_dir_all(data_dir);
-    if let Ok(json) = serde_json::to_string_pretty(&report) {
-        let tmp = data_dir.join(format!(
-            ".{LZLAB_SELFTEST_CACHE_FILE}.{}.tmp",
-            db2worm_core::OperationId::new()
-        ));
-        if std::fs::write(&tmp, json).is_ok() {
-            let _ = db2worm_core::atomic_replace_file(&tmp, &cache_path);
-        }
-    }
+    save_lzlab_receipt(data_dir, &lzlab.config().binary_path, &report);
     Ok(report)
+}
+
+/// Why the web interface must not set `path` as the LZLab program, or `None` if it may.
+///
+/// The service runs this program with its own rights. A new path therefore has to lie where only an
+/// administrator can put files; any other path has to be entered in `db2worm.toml` on the server.
+#[must_use]
+pub fn untrusted_lzlab_path(path: &Path, saved: &DaemonConfig, locale: Locale) -> Option<String> {
+    if saved.lzlab.configured_binary_path() == Some(path) {
+        return None;
+    }
+    let text = path.to_string_lossy();
+    let is_lzlab = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .is_some_and(|stem| stem.to_ascii_lowercase().contains("lzlab"));
+    // Network paths are refused before any access: opening one would already send a Windows login.
+    let is_network = text.starts_with(r"\\") || text.starts_with("//");
+    let is_allowed = is_lzlab
+        && !is_network
+        && path.is_absolute()
+        && !text.chars().any(char::is_control)
+        && db2worm_archiver::is_in_trusted_lzlab_dir(path);
+    (!is_allowed).then(|| match locale {
+        Locale::De => "Dieser Pfad zu lzlab ist hier nicht erlaubt, denn der Dienst würde das Programm mit seinen Rechten starten. Erlaubt sind Dateien namens lzlab im Programmordner von DB2WORM oder in einem Ordner aus PATH. Nächster Schritt: das Feld leer lassen, dann nimmt DB2WORM das mitgelieferte Programm, oder den Pfad auf dem Server in db2worm.toml unter [lzlab] binary_path eintragen.".to_string(),
+        Locale::En => "This path to lzlab is not allowed here, because the service would run the program with its own rights. Allowed are files named lzlab in the program folder of DB2WORM or in a folder of PATH. Next step: leave the field empty to use the bundled program, or enter the path on the server in db2worm.toml under [lzlab] binary_path.".to_string(),
+    })
+}
+
+/// Saves the receipt of a passed self-test together with the program it belongs to.
+pub(crate) fn save_lzlab_receipt(
+    data_dir: &Path,
+    program: &Path,
+    report: &db2worm_archiver::LzLabSelfTestReport,
+) {
+    let _ = std::fs::create_dir_all(data_dir);
+    let Ok(mut receipt) = serde_json::to_value(report) else {
+        return;
+    };
+    receipt["program"] = program.to_string_lossy().into();
+    let tmp = data_dir.join(format!(
+        ".{LZLAB_SELFTEST_CACHE_FILE}.{}.tmp",
+        db2worm_core::OperationId::new()
+    ));
+    if std::fs::write(&tmp, format!("{receipt:#}")).is_ok() {
+        let _ = db2worm_core::atomic_replace_file(&tmp, &data_dir.join(LZLAB_SELFTEST_CACHE_FILE));
+    }
+}
+
+/// `true` when a saved receipt belongs to another program than the configured one. The test in the
+/// settings also accepts paths that are not saved.
+pub(crate) fn is_receipt_of_other_lzlab(raw: &str, lzlab: &LzLabDaemonConfig) -> bool {
+    let program = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|receipt| receipt["program"].as_str().map(PathBuf::from));
+    let resolve = |path: &Path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    match (program, lzlab.configured_binary_path()) {
+        (Some(tested), Some(configured)) => resolve(&tested) != resolve(configured),
+        _ => false,
+    }
 }
 
 impl Default for DaemonConfig {
@@ -891,7 +942,10 @@ impl DaemonConfig {
                     .open(&tmp_path)?
             };
             #[cfg(not(unix))]
-            let mut f = std::fs::File::create(&tmp_path)?;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp_path)?;
             f.write_all(body.as_bytes())?;
             f.sync_all()?;
         }

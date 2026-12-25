@@ -614,20 +614,23 @@ pub(super) async fn wizard_doctor_handler(
     }
 
     // Anti-exfiltration guard (#92) for unsaved storage endpoints (SMB / S3).
-    let same_smb = draft
-        .storage
-        .smb_unc
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
-    let same_s3 = draft
-        .storage
-        .s3_endpoint
-        .as_deref()
-        .map(str::trim)
-        .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
-        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+    let same_way = crate::pipeline::keeps_transport_protection(&draft, &saved_cfg);
+    let same_smb = same_way
+        && draft
+            .storage
+            .smb_unc
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.smb_unc.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b));
+    let same_s3 = same_way
+        && draft
+            .storage
+            .s3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .zip(saved_cfg.storage.s3_endpoint.as_deref().map(str::trim))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         && draft
             .storage
             .s3_bucket
@@ -1123,7 +1126,9 @@ pub(super) fn wizard_storage_matches_saved(
     candidate: &DaemonConfig,
     saved: &DaemonConfig,
 ) -> (bool, bool) {
-    let same_kind = |kind| saved.storage.kind() == kind && candidate.storage.kind() == kind;
+    let same_way = crate::pipeline::keeps_transport_protection(candidate, saved);
+    let same_kind =
+        |kind| same_way && saved.storage.kind() == kind && candidate.storage.kind() == kind;
     let same_smb = same_kind(StorageKind::Smb)
         && candidate
             .storage
@@ -1402,7 +1407,10 @@ pub(super) async fn wizard_reconstruct_handler(
             .into_response()
         }
         Err(err) => {
-            let safe = redact_secret(&err.to_string(), smb_pw.as_ref());
+            let mut safe = sftp::redact_login(&err.to_string(), sftp_once.as_ref());
+            for secret in [&smb_pw, &s3_ak_once, &s3_sk_once] {
+                safe = redact_secret(&safe, secret.as_ref());
+            }
             Json(WizardReconstructResponse {
                 ok: false,
                 summary: say!(

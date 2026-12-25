@@ -2587,6 +2587,7 @@ impl JobCoordinator {
                                 .map(str::trim)
                                 .zip(cfg_snap.storage.s3_bucket.as_deref().map(str::trim))
                                 .is_some_and(|(a, b)| !a.is_empty() && a == b)
+                            && ov.storage.s3_ca_cert_path == cfg_snap.storage.s3_ca_cert_path
                     } else {
                         ov.storage
                             .smb_unc

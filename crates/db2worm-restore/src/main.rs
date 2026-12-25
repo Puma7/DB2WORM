@@ -55,6 +55,10 @@ struct Cli {
     /// File containing SMB password (or set env `DB2WORM_SMB_PASSWORD`; plaintext CLI flag removed for security, #48).
     #[arg(long, global = true)]
     smb_password_file: Option<PathBuf>,
+    /// Connect to a share without SMB3 encryption. Only for a Tailscale address (100.64.0.0/10 or
+    /// fd7a:115c:a1e0::/48) in --smb-unc, where Tailscale already encrypts the connection.
+    #[arg(long, global = true)]
+    smb_allow_unencrypted_in_tailscale: bool,
     #[arg(long, global = true)]
     s3_endpoint: Option<String>,
     #[arg(long, global = true, default_value = "us-east-1")]
@@ -400,7 +404,14 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
             .ok_or("--smb-user is required with --smb-unc")?;
         let pass = load_secret(cli.smb_password_file.as_ref(), "DB2WORM_SMB_PASSWORD")?
             .ok_or("DB2WORM_SMB_PASSWORD env var or --smb-password-file is required")?;
-        Box::new(Smb3StorageBackend::connect(&Smb3Config::new(unc, user, pass)).await?)
+        let mut config = Smb3Config::new(unc, user, pass);
+        if cli.smb_allow_unencrypted_in_tailscale {
+            if !is_tailscale_unc(&config.unc_share) {
+                return Err("--smb-allow-unencrypted-in-tailscale needs the Tailscale IP address of the NAS in --smb-unc, for example \\\\100.64.0.10\\share".into());
+            }
+            config.require_encryption = false;
+        }
+        Box::new(Smb3StorageBackend::connect(&config).await?)
     } else {
         return Err("Specify --local-dir, --s3-endpoint, --sftp-host, or --smb-unc".into());
     };
@@ -1231,7 +1242,7 @@ async fn run_offline_repair(
         .ok_or("LZLab was not found; it ships with DB2WORM next to db2worm-restore. Pass --lzlab-bin <PATH> to use another copy")?;
     let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref f) if f == "lzf" || f == "lzrf01" => false,
-        Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,
+        Some(ref f) if ["lzl", "lzr", "lzlr01", "lzlr02"].contains(&f.as_str()) => true,
         Some(other) => {
             return Err(format!("Unsupported --format '{other}' (expected 'lzf' or 'lzl')").into());
         }
@@ -1285,7 +1296,7 @@ async fn run_offline_assess(
         .ok_or("LZLab was not found; it ships with DB2WORM next to db2worm-restore. Pass --lzlab-bin <PATH> to use another copy")?;
     let is_lzl = match format.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
         Some(ref f) if f == "lzf" || f == "lzrf01" => false,
-        Some(ref f) if f == "lzl" || f == "lzr" || f == "lzlr01" => true,
+        Some(ref f) if ["lzl", "lzr", "lzlr01", "lzlr02"].contains(&f.as_str()) => true,
         Some(other) => {
             return Err(format!("Unsupported --format '{other}' (expected 'lzf' or 'lzl')").into());
         }
@@ -1339,6 +1350,19 @@ fn parse_engine_filter(raw: &str) -> Result<DatabaseEngine, Box<dyn std::error::
         )
         .into()),
     }
+}
+
+/// `true` when the server of a UNC path is given as an address inside Tailscale.
+fn is_tailscale_unc(unc: &str) -> bool {
+    let host = unc
+        .trim()
+        .trim_start_matches(['\\', '/'])
+        .split(['\\', '/'])
+        .next()
+        .unwrap_or_default();
+    host.trim_matches(['[', ']'])
+        .parse()
+        .is_ok_and(db2worm_tailscale::is_tailscale_ip)
 }
 
 /// Selects the SQL Server UTC offset for `STOPAT` from the backup step bracketing `stop_at_utc`
@@ -1553,6 +1577,20 @@ mod tests {
                 .into_iter()
                 .any(|e| e.file_name().to_string_lossy().contains("db2worm-"))
         );
+    }
+
+    #[test]
+    fn only_tailscale_addresses_may_go_without_smb_encryption() {
+        assert!(is_tailscale_unc(r"\\100.64.0.10\backup\worm"));
+        assert!(is_tailscale_unc("//[fd7a:115c:a1e0::1]/backup"));
+        for unc in [
+            r"\\192.168.1.10\backup",
+            r"\\nas\backup",
+            r"\\100.128.0.1\backup",
+            "",
+        ] {
+            assert!(!is_tailscale_unc(unc), "{unc}");
+        }
     }
 
     #[test]

@@ -3518,6 +3518,30 @@ fn bundled_lzlab_in(exe_dir: &Path) -> Vec<PathBuf> {
     ])
 }
 
+/// `true` when `path` lies in a folder that DB2WORM itself searches: next to the program or in
+/// `PATH`. Only an administrator can put a program there.
+#[must_use]
+pub fn is_in_trusted_lzlab_dir(path: &Path) -> bool {
+    let Some(parent) = path
+        .parent()
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+    else {
+        return false;
+    };
+    let own = current_exe_dir().map(|dir| {
+        [
+            dir.join("tools"),
+            dir.join("..").join("lib").join("db2worm"),
+            dir,
+        ]
+    });
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    own.into_iter()
+        .flatten()
+        .chain(std::env::split_paths(&search_path).filter(|dir| dir.is_absolute()))
+        .any(|dir| std::fs::canonicalize(dir).is_ok_and(|dir| dir == parent))
+}
+
 fn lzlab_candidates() -> Vec<PathBuf> {
     let mut found = current_exe_dir().map_or_else(Vec::new, |dir| bundled_lzlab_in(&dir));
     if let Some(path_var) = std::env::var_os("PATH") {
