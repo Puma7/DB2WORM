@@ -313,7 +313,7 @@ pub(crate) async fn list_server_databases(
                 .into_iter()
                 .map(|d| ServerDatabase {
                     name: d.name,
-                    is_online: true,
+                    is_online: d.accepts_connections,
                 })
                 .collect())
         }

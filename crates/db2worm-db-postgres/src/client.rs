@@ -18,6 +18,8 @@ use crate::error::PgError;
 pub struct PgDatabaseInfo {
     pub name: String,
     pub size_bytes: u64,
+    /// `false` when the database accepts no connections, or not from this user. It cannot be dumped.
+    pub accepts_connections: bool,
 }
 
 pub const DEFAULT_POSTGRES_PORT: u16 = 5432;
@@ -44,6 +46,9 @@ pub struct PgConfig {
     pub pg_bin_dir: Option<PathBuf>,
     /// Upper timeout for PostgreSQL CLI commands before killing the child process (#60).
     pub command_timeout_secs: u64,
+    /// Major version of the server, if known. Its own tools are preferred over those in `PATH`,
+    /// because an older `pg_dump` refuses a newer server.
+    pub server_major: Option<u32>,
 }
 
 impl PgConfig {
@@ -63,7 +68,21 @@ impl PgConfig {
             ca_cert_path: None,
             pg_bin_dir: None,
             command_timeout_secs: db2worm_core::long_command_timeout_secs(),
+            server_major: None,
         }
+    }
+
+    /// Sets how the connection is protected. With a CA certificate the server has to prove itself.
+    #[must_use]
+    pub fn with_tls(mut self, encrypt: bool, ca_cert_path: Option<PathBuf>) -> Self {
+        self.ssl_mode = match (encrypt, &ca_cert_path) {
+            (false, _) => "disable",
+            (true, Some(_)) => "verify-ca",
+            (true, None) => "require",
+        }
+        .to_string();
+        self.ca_cert_path = ca_cert_path;
+        self
     }
 
     #[must_use]
@@ -109,7 +128,7 @@ impl PgConfig {
 
     #[must_use]
     pub fn resolve_tool(&self, tool: &str) -> PathBuf {
-        self.resolve_tool_for_major(tool, None)
+        self.resolve_tool_for_major(tool, self.server_major)
     }
 
     /// Resolves a PostgreSQL CLI binary, preferring an installed exact major-version match
@@ -325,6 +344,16 @@ pub fn build_pg_basebackup_args(cfg: &PgConfig, output_dir: &Path) -> Vec<String
     ]
 }
 
+/// The configuration with the version of the server, for choosing the matching tools. If the server
+/// does not tell it, for example because `psql` is missing, the tools in `PATH` are used.
+async fn with_server_major(cfg: &PgConfig) -> PgConfig {
+    let mut cfg = cfg.clone();
+    if cfg.server_major.is_none() && cfg.pg_bin_dir.is_none() {
+        cfg.server_major = query_postgres_server_major_version(&cfg).await.ok();
+    }
+    cfg
+}
+
 /// Runs `pg_dump -Fc -Z 0` and immediately verifies all data blocks via `pg_restore --file <NUL|/dev/null>` (#54).
 pub async fn dump_database_and_verify(
     cfg: &PgConfig,
@@ -333,6 +362,7 @@ pub async fn dump_database_and_verify(
 ) -> Result<(), PgError> {
     cfg.validate()?;
     validate_pg_database_name(database)?;
+    let cfg = &with_server_major(cfg).await;
     let dump_args = build_pg_dump_args(cfg, database, output_file);
     run_pg_command(cfg, "pg_dump", &dump_args, true).await?;
 
@@ -436,7 +466,7 @@ pub fn build_psql_discover_args(cfg: &PgConfig) -> Vec<String> {
         "--field-separator".to_string(),
         "|".to_string(),
         "--command".to_string(),
-        "SELECT datname, CASE WHEN has_database_privilege(datname, 'CONNECT') THEN COALESCE(pg_database_size(datname), 0) ELSE 0 END FROM pg_database WHERE datistemplate = false ORDER BY datname;".to_string(),
+        "SELECT datname, CASE WHEN has_database_privilege(datname, 'CONNECT') THEN COALESCE(pg_database_size(datname), 0) ELSE 0 END, datallowconn AND has_database_privilege(datname, 'CONNECT') FROM pg_database WHERE datistemplate = false ORDER BY datname;".to_string(),
     ]
 }
 
@@ -450,6 +480,11 @@ pub fn parse_psql_discover_output(stdout: &str) -> Vec<PgDatabaseInfo> {
             continue;
         }
         // Split from the right so database names containing `|` still parse with exact sizes.
+        let (trimmed, accepts_connections) = match trimmed.rsplit_once('|') {
+            Some((rest, "t")) => (rest, true),
+            Some((rest, "f")) => (rest, false),
+            _ => (trimmed, true),
+        };
         let (raw_name, raw_size) = match trimmed.rsplit_once('|') {
             Some((n, s)) => (n, Some(s)),
             None => (trimmed, None),
@@ -464,16 +499,21 @@ pub fn parse_psql_discover_output(stdout: &str) -> Vec<PgDatabaseInfo> {
         out.push(PgDatabaseInfo {
             name: name.to_string(),
             size_bytes,
+            accepts_connections,
         });
     }
     out
 }
 
-/// Connects to PostgreSQL via `psql` and lists all non-template databases (with 15s timeout).
+/// Measuring many large databases takes longer than other questions to the server.
+const DISCOVER_TIMEOUT_SECS: u64 = 120;
+
+/// Connects to PostgreSQL via `psql` and lists all non-template databases.
 pub async fn discover_postgres_databases(cfg: &PgConfig) -> Result<Vec<PgDatabaseInfo>, PgError> {
     cfg.validate()?;
     let args = build_psql_discover_args(cfg);
-    let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
+    let limit = cfg.command_timeout_secs.min(DISCOVER_TIMEOUT_SECS);
+    let stdout = run_pg_command_capture_within(cfg, "psql", &args, limit).await?;
     Ok(parse_psql_discover_output(&stdout))
 }
 
@@ -532,6 +572,16 @@ async fn run_pg_command_capture(
     tool: &str,
     args: &[String],
 ) -> Result<String, PgError> {
+    // Short questions to the server.
+    run_pg_command_capture_within(cfg, tool, args, cfg.command_timeout_secs.min(15)).await
+}
+
+async fn run_pg_command_capture_within(
+    cfg: &PgConfig,
+    tool: &str,
+    args: &[String],
+    timeout_secs: u64,
+) -> Result<String, PgError> {
     let bin = cfg.resolve_tool(tool);
     let mut cmd = Command::new(&bin);
     cmd.args(args)
@@ -552,7 +602,7 @@ async fn run_pg_command_capture(
     {
         cmd.env("PGPASSWORD", secret.expose());
     }
-    let timeout_secs = cfg.command_timeout_secs.clamp(1, 15);
+    let timeout_secs = timeout_secs.max(1);
     let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
         .await
         .map_err(|_| PgError::Timeout {
@@ -620,6 +670,14 @@ pub async fn query_postgres_server_major_version(cfg: &PgConfig) -> Result<u32, 
     })
 }
 
+/// SQL shows the unsigned number as a signed `bigint`, so it can come with a minus sign.
+fn parse_system_identifier(stdout: &str) -> Option<u64> {
+    let raw = stdout.trim();
+    raw.parse()
+        .ok()
+        .or_else(|| raw.parse::<i64>().ok().map(i64::cast_unsigned))
+}
+
 /// Queries the cluster's unique `system_identifier`, which changes with every `initdb`.
 pub async fn query_postgres_system_identifier(cfg: &PgConfig) -> Result<u64, PgError> {
     cfg.validate()?;
@@ -641,7 +699,7 @@ pub async fn query_postgres_system_identifier(cfg: &PgConfig) -> Result<u64, PgE
         "SELECT system_identifier FROM pg_control_system();".to_string(),
     ];
     let stdout = run_pg_command_capture(cfg, "psql", &args).await?;
-    stdout.trim().parse::<u64>().map_err(|_| {
+    parse_system_identifier(&stdout).ok_or_else(|| {
         PgError::InvalidConfig(format!(
             "unexpected PostgreSQL system_identifier output '{}'",
             stdout.trim()
@@ -799,25 +857,78 @@ pub fn parse_pg_dump_database_definition(sql: &str) -> PgDumpDatabaseDefinition 
         if statement.starts_with("CREATE DATABASE ")
             && let Some(pos) = statement.rfind(" WITH TEMPLATE = template0")
         {
-            let options = &statement[pos + " WITH ".len()..];
-            if options.chars().all(|c| {
-                c.is_ascii_alphanumeric() || matches!(c, ' ' | '=' | '\'' | '_' | '-' | '.' | '@')
-            }) {
-                definition.create_options = Some(options.to_string());
-            }
+            definition.create_options =
+                portable_create_options(&statement[pos + " WITH TEMPLATE = template0".len()..]);
         } else if statement.starts_with("ALTER DATABASE ")
             && let Some((_, owner)) = statement.rsplit_once(" OWNER TO ")
+            && is_sql_identifier(owner)
         {
-            let plain = owner
-                .strip_prefix('"')
-                .and_then(|o| o.strip_suffix('"'))
-                .unwrap_or(owner);
-            if !plain.is_empty() && !plain.contains('"') && !plain.contains(';') {
-                definition.owner = Some(owner.to_string());
-            }
+            definition.owner = Some(owner.to_string());
         }
     }
     definition
+}
+
+/// Encoding and locale from a generated `CREATE DATABASE`. Options that only fit the old server,
+/// such as `TABLESPACE`, are left out. `None` if the text is not what `pg_dump` writes.
+fn portable_create_options(options: &str) -> Option<String> {
+    const PORTABLE: [&str; 8] = [
+        "ENCODING",
+        "LOCALE_PROVIDER",
+        "LOCALE",
+        "LC_COLLATE",
+        "LC_CTYPE",
+        "ICU_LOCALE",
+        "ICU_RULES",
+        "BUILTIN_LOCALE",
+    ];
+    let mut kept = "TEMPLATE = template0".to_string();
+    let mut rest = options.trim_start();
+    while !rest.is_empty() {
+        let (key, after_key) = rest.split_once(" = ")?;
+        let end = match after_key.strip_prefix('\'') {
+            Some(quoted) => {
+                let mut chars = quoted.char_indices().peekable();
+                loop {
+                    match chars.next()? {
+                        (_, '\'') if chars.next_if(|(_, c)| *c == '\'').is_some() => {}
+                        (at, '\'') => break at + 2,
+                        (_, c) if c == '\\' || c.is_control() => return None,
+                        _ => {}
+                    }
+                }
+            }
+            None => after_key.find(' ').unwrap_or(after_key.len()),
+        };
+        let (value, tail) = after_key.split_at(end);
+        if !value.starts_with('\'') && !is_sql_identifier(value) {
+            return None;
+        }
+        if !tail.is_empty() && !tail.starts_with(' ') {
+            return None;
+        }
+        if PORTABLE.contains(&key) {
+            kept.push_str(&format!(" {key} = {value}"));
+        }
+        rest = tail.trim_start();
+    }
+    Some(kept)
+}
+
+/// `true` for one name as `pg_dump` writes it: plain lower case, or in double quotes.
+fn is_sql_identifier(raw: &str) -> bool {
+    match raw.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        Some(quoted) => {
+            !quoted.is_empty()
+                && !quoted.replace("\"\"", "").contains('"')
+                && !quoted.chars().any(char::is_control)
+        }
+        None => {
+            !raw.is_empty()
+                && !raw.starts_with(|c: char| c.is_ascii_digit())
+                && raw.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        }
+    }
 }
 
 async fn read_pg_dump_database_definition(
@@ -836,7 +947,7 @@ async fn read_pg_dump_database_definition(
     .map(ToString::to_string)
     .chain([dump_file.to_string_lossy().into_owned()])
     .collect::<Vec<_>>();
-    match run_pg_command_capture(cfg, "pg_restore", &args).await {
+    match run_pg_command_capture_within(cfg, "pg_restore", &args, cfg.command_timeout_secs).await {
         Ok(sql) => parse_pg_dump_database_definition(&sql),
         Err(err) => {
             warn!(error = %err, "Could not read database encoding and locale from the dump; using target defaults");
@@ -1695,9 +1806,11 @@ async fn verify_restored_postgres_database(
              SELECT {q_schema}.bt_index_check(c.oid) \
              FROM pg_class c \
              JOIN pg_index i ON i.indexrelid = c.oid \
+             JOIN pg_class h ON h.oid = i.indrelid \
              JOIN pg_am a ON a.oid = c.relam \
              JOIN pg_namespace n ON n.oid = c.relnamespace \
              WHERE a.amname = 'btree' AND i.indisvalid AND i.indisready \
+             AND c.relkind = 'i' AND c.relpersistence <> 't' AND h.relispopulated \
              AND n.nspname NOT IN ('pg_catalog','information_schema')\
              ) t;"
         );
@@ -2743,5 +2856,89 @@ mod client_tests {
             ),
             dir.path().join("custom_bin").join(exe)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn databases_without_connections_are_marked() {
+        let found = parse_psql_discover_output("shop|10|t\nrdsadmin|0|f\na|b|5|t\n");
+        let summary: Vec<_> = found
+            .iter()
+            .map(|d| (d.name.as_str(), d.size_bytes, d.accepts_connections))
+            .collect();
+        assert_eq!(
+            summary,
+            [("shop", 10, true), ("rdsadmin", 0, false), ("a|b", 5, true)]
+        );
+    }
+
+    #[test]
+    fn a_system_identifier_can_be_shown_as_a_negative_number() {
+        assert_eq!(
+            parse_system_identifier(" 7300000000000000000\n"),
+            Some(7_300_000_000_000_000_000)
+        );
+        assert_eq!(parse_system_identifier("-1"), Some(u64::MAX));
+        assert_eq!(parse_system_identifier("x"), None);
+    }
+
+    #[test]
+    fn only_portable_database_options_are_taken_over() {
+        let of = |tail: &str| {
+            parse_pg_dump_database_definition(&format!(
+                "CREATE DATABASE shop WITH TEMPLATE = template0{tail};"
+            ))
+            .create_options
+        };
+        assert_eq!(
+            of(" ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'de_DE.UTF-8' TABLESPACE = fast IS_TEMPLATE = true").as_deref(),
+            Some("TEMPLATE = template0 ENCODING = 'UTF8' LOCALE_PROVIDER = libc LOCALE = 'de_DE.UTF-8'")
+        );
+        for locale in [
+            "Norwegian (Bokmål)_Norway.1252",
+            "Chinese (Simplified)_China.936",
+            "it''s",
+        ] {
+            let expected = format!("TEMPLATE = template0 LOCALE = '{locale}'");
+            assert_eq!(of(&format!(" LOCALE = '{locale}'")), Some(expected));
+        }
+        for unsafe_tail in [
+            " LOCALE = 'a",
+            " LOCALE = 'a'x",
+            " ENCODING = a;b",
+            " LOCALE = 'a\\'",
+        ] {
+            assert_eq!(of(unsafe_tail), None, "{unsafe_tail}");
+        }
+    }
+
+    #[test]
+    fn an_owner_has_to_be_one_name() {
+        let of = |owner: &str| {
+            parse_pg_dump_database_definition(&format!("ALTER DATABASE shop OWNER TO {owner};"))
+                .owner
+        };
+        for owner in ["shop_owner", "\"Shop Owner\"", "\"a\"\"b\""] {
+            assert_eq!(of(owner).as_deref(), Some(owner));
+        }
+        for owner in ["a b", "a; DROP TABLE x", "\"a\"b\"", "\"\"", "1a"] {
+            assert_eq!(of(owner), None, "{owner}");
+        }
+    }
+
+    #[test]
+    fn a_ca_certificate_is_always_checked() {
+        let mode = |encrypt, ca: Option<&str>| {
+            PgConfig::new("db", 5432, "postgres", None)
+                .with_tls(encrypt, ca.map(PathBuf::from))
+                .ssl_mode
+        };
+        assert_eq!(mode(true, Some("/ca.pem")), "verify-ca");
+        assert_eq!(mode(true, None), "require");
+        assert_eq!(mode(false, Some("/ca.pem")), "disable");
     }
 }

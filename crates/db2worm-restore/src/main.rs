@@ -24,6 +24,7 @@ use db2worm_restore::{
     select_pg_timeline_history_manifests, select_postgres_best_reachable_strategy,
     select_postgres_restore_strategy, stage_and_decrypt_chain_with_hooks,
     stage_and_decrypt_postgres_dump_with_hooks, stage_and_decrypt_postgres_pitr_chain_with_hooks,
+    validate_pg_target_db,
 };
 #[cfg(test)]
 use db2worm_restore::{
@@ -765,6 +766,8 @@ async fn run(cli: Cli, op_id: OperationId) -> Result<(), Box<dyn std::error::Err
                         print_covered_until(plan.target_utc.unwrap_or(plan.covered_until_utc));
                     }
                     PgRestoreStrategy::LogicalDump(manifest) => {
+                        // Before the download, which can take hours.
+                        validate_pg_target_db(&dest_db, allow_overwrite, renamed_safe_target)?;
                         let needs_7z = manifest.effective_codec() != ArchiveCodec::LzLabV1
                             && !is_raw_unarchived_manifest(manifest);
                         let archiver = if !needs_7z {

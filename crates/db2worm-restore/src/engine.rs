@@ -92,6 +92,11 @@ pub enum RestoreError {
     #[error("{0}")]
     Files(String),
 
+    #[error(
+        "'{0}' already contains files of an earlier restore. They would be mixed into this one and could lead past the chosen time. Nothing was changed. Next step: choose a new or empty output folder"
+    )]
+    OutputNotEmpty(String),
+
     #[error("Restore operation cancelled by operator before database commit")]
     Cancelled,
 
@@ -1539,7 +1544,7 @@ pub fn select_postgres_best_reachable_strategy(
     match (physical, logical) {
         (Some(Ok(best)), Ok(logical_m)) => {
             if logical_m.created_at_utc > best.plan.covered_until_utc {
-                Ok((PgRestoreStrategy::LogicalDump(logical_m), None))
+                Ok((PgRestoreStrategy::LogicalDump(logical_m), best.limitation))
             } else {
                 Ok((PgRestoreStrategy::PhysicalPitr(best.plan), best.limitation))
             }
@@ -1712,6 +1717,12 @@ pub async fn stage_and_decrypt_postgres_pitr_chain_with_hooks(
     let archive_tmp = extract_dir.join("_archives");
     let base_dir = extract_dir.join("basebackup");
     let wal_dir = extract_dir.join("wal_archive");
+    // WAL or tablespaces of an earlier run would be replayed as well and lead past the chosen time.
+    for dir in [&base_dir, &wal_dir] {
+        if std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some()) {
+            return Err(RestoreError::OutputNotEmpty(dir.display().to_string()));
+        }
+    }
     create_dir_tracked(&archive_tmp, &mut cleanup_guard)?;
     create_dir_tracked(&base_dir, &mut cleanup_guard)?;
     create_dir_tracked(&wal_dir, &mut cleanup_guard)?;
@@ -2136,17 +2147,16 @@ pub async fn stage_and_decrypt_postgres_dump_with_hooks(
 }
 
 /// Validates a PostgreSQL restore target DB name (rejects leading `-`, control chars, unsafe chars, #48).
-fn validate_pg_target_db(
+pub fn validate_pg_target_db(
     target_db_name: &str,
     allow_overwrite: bool,
     skip_restore_test_suffix_guard: bool,
 ) -> Result<(), RestoreError> {
     if target_db_name.is_empty()
-        || target_db_name.starts_with('-')
         || !target_db_name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b' '))
-        || target_db_name != target_db_name.trim()
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ' ' | '.'))
+        || db2worm_db_postgres::validate_pg_database_name(target_db_name).is_err()
     {
         return Err(RestoreError::InvalidTargetName(target_db_name.to_string()));
     }
@@ -3908,6 +3918,12 @@ mod tests {
 
         // 4. Kill `validate_pg_target_db` `b == b'-'` -> `b != b'-'` mutant.
         assert!(validate_pg_target_db("my-app_RestoreTest", false, false).is_ok());
+        for name in ["erp.prod", "büro"] {
+            assert!(validate_pg_target_db(name, true, false).is_ok(), "{name}");
+        }
+        for name in ["-erp", " erp", "a;b", "a'b", ""] {
+            assert!(validate_pg_target_db(name, true, false).is_err(), "{name}");
+        }
         assert!(matches!(
             validate_pg_target_db("my$app_RestoreTest", false, false),
             Err(RestoreError::InvalidTargetName(_))
@@ -4558,6 +4574,19 @@ mod tests {
         )
         .await
         .unwrap();
+        let again = stage_and_decrypt_postgres_pitr_chain_with_hooks(
+            &backend,
+            "DB2WORM",
+            &tl.manifests,
+            Some(&tl.manifest_dirs),
+            &plan,
+            None,
+            None,
+            &out,
+            &RestoreStageHooks::default(),
+        )
+        .await;
+        assert!(matches!(again, Err(RestoreError::OutputNotEmpty(_))));
         assert_eq!(kit.wal_files_staged, 2);
         assert_eq!(kit.history_files_staged, 1);
         assert!(kit.tablespace_tars.is_empty());

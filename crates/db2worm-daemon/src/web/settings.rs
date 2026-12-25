@@ -3851,7 +3851,7 @@ pub(super) async fn test_database_connection_handler(
         .await,
         DatabaseEngine::PostgreSql | DatabaseEngine::Files => async {
             let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-            let mut pg_cfg = PgConfig::new(
+            let pg_cfg = PgConfig::new(
                 conn.host.clone(),
                 port,
                 conn.username
@@ -3859,11 +3859,8 @@ pub(super) async fn test_database_connection_handler(
                     .unwrap_or_else(|| "postgres".to_string()),
                 conn.password.clone(),
             )
-            .with_command_timeout_secs(10);
-            if !conn.encrypt_connection {
-                pg_cfg.ssl_mode = "disable".to_string();
-            }
-            pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
+            .with_command_timeout_secs(10)
+            .with_tls(conn.encrypt_connection, conn.ca_cert_path.clone());
             let mut details = Vec::new();
             match check_pg_tool_version(&pg_cfg, "pg_dump").await {
                 Ok(v) => details.push(format!("Client: {v}")),
@@ -4182,7 +4179,7 @@ pub(super) async fn discover_databases_handler(
         DatabaseEngine::PostgreSql | DatabaseEngine::Files => {
             async {
                 let port = conn.port.unwrap_or(DEFAULT_POSTGRES_PORT);
-                let mut pg_cfg = PgConfig::new(
+                let pg_cfg = PgConfig::new(
                     conn.host.clone(),
                     port,
                     conn.username
@@ -4190,11 +4187,8 @@ pub(super) async fn discover_databases_handler(
                         .unwrap_or_else(|| "postgres".to_string()),
                     conn.password.clone(),
                 )
-                .with_command_timeout_secs(10);
-                if !conn.encrypt_connection {
-                    pg_cfg.ssl_mode = "disable".to_string();
-                }
-                pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
+                .with_command_timeout_secs(10)
+                .with_tls(conn.encrypt_connection, conn.ca_cert_path.clone());
                 let ver = check_pg_tool_version(&pg_cfg, "psql")
                     .await
                     .unwrap_or_else(|_| format!("PostgreSQL {}:{port}", conn.host));
@@ -4209,7 +4203,12 @@ pub(super) async fn discover_databases_handler(
                         name: d.name,
                         engine: "postgresql".to_string(),
                         recovery_model: "DUMP/WAL".to_string(),
-                        state: "ONLINE".to_string(),
+                        state: if d.accepts_connections {
+                            "ONLINE"
+                        } else {
+                            "NO CONNECTIONS"
+                        }
+                        .to_string(),
                         size_mib: d.size_bytes / (1024 * 1024),
                     })
                     .collect();

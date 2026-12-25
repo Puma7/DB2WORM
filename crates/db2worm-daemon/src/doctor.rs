@@ -1942,21 +1942,16 @@ async fn check_database_target_with_opts(
                 },
                 None => secrets.resolve("DB2WORM_DB_PASSWORD"),
             };
-            let mut pg_cfg = PgConfig::new(
+            let pg_cfg = PgConfig::new(
                 db.host.clone(),
                 port,
                 db.username
                     .clone()
                     .unwrap_or_else(|| "postgres".to_string()),
                 password,
-            );
-            pg_cfg.command_timeout_secs = 10;
-            pg_cfg.ca_cert_path = db.ca_cert_path.clone();
-            if !encrypt_connection {
-                pg_cfg.ssl_mode = "disable".to_string();
-            } else if pg_cfg.ca_cert_path.is_some() {
-                pg_cfg.ssl_mode = "verify-ca".to_string();
-            }
+            )
+            .with_command_timeout_secs(10)
+            .with_tls(encrypt_connection, db.ca_cert_path.clone());
             let is_physical =
                 db.pg_backup_mode == crate::config::PostgreSqlBackupMode::PhysicalBaseAndWal;
             let tool_name = if is_physical {
@@ -2138,21 +2133,16 @@ async fn check_connection_target(
                 },
                 None => secrets.resolve("DB2WORM_DB_PASSWORD"),
             };
-            let mut pg_cfg = PgConfig::new(
+            let pg_cfg = PgConfig::new(
                 conn.host.clone(),
                 port,
                 conn.username
                     .clone()
                     .unwrap_or_else(|| "postgres".to_string()),
                 password,
-            );
-            pg_cfg.command_timeout_secs = 10;
-            pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
-            if !conn.encrypt_connection {
-                pg_cfg.ssl_mode = "disable".to_string();
-            } else if pg_cfg.ca_cert_path.is_some() {
-                pg_cfg.ssl_mode = "verify-ca".to_string();
-            }
+            )
+            .with_command_timeout_secs(10)
+            .with_tls(conn.encrypt_connection, conn.ca_cert_path.clone());
             match discover_postgres_databases(&pg_cfg).await {
                 Ok(dbs) => DoctorCheck {
                     name: check_name,
@@ -2203,21 +2193,16 @@ async fn check_all_non_system_job_target(
                 },
                 None => secrets.resolve("DB2WORM_DB_PASSWORD"),
             };
-            let mut pg_cfg = PgConfig::new(
+            let pg_cfg = PgConfig::new(
                 conn.host.clone(),
                 conn.port.unwrap_or(DEFAULT_POSTGRES_PORT),
                 conn.username
                     .clone()
                     .unwrap_or_else(|| "postgres".to_string()),
                 password,
-            );
-            pg_cfg.command_timeout_secs = 10;
-            pg_cfg.ca_cert_path = conn.ca_cert_path.clone();
-            if !conn.encrypt_connection {
-                pg_cfg.ssl_mode = "disable".to_string();
-            } else if pg_cfg.ca_cert_path.is_some() {
-                pg_cfg.ssl_mode = "verify-ca".to_string();
-            }
+            )
+            .with_command_timeout_secs(10)
+            .with_tls(conn.encrypt_connection, conn.ca_cert_path.clone());
             let ver = match check_pg_tool_version(&pg_cfg, "pg_dump").await {
                 Ok(ver) => ver,
                 Err(err) => {
@@ -2241,7 +2226,22 @@ async fn check_all_non_system_job_target(
             }
             match discover_postgres_databases(&pg_cfg).await {
                 Ok(dbs) => {
-                    let user_count = dbs.iter().filter(|d| d.name != "postgres").count();
+                    let (usable, skipped): (Vec<_>, Vec<_>) = dbs
+                        .into_iter()
+                        .filter(|d| d.name != "postgres")
+                        .partition(|d| d.accepts_connections);
+                    if !skipped.is_empty() && !job.options.ignore_offline_databases {
+                        let names: Vec<String> = skipped.into_iter().map(|d| d.name).collect();
+                        return DoctorCheck {
+                            name: check_name,
+                            status: CheckStatus::Warn,
+                            detail: format!(
+                                "These PostgreSQL databases accept no connection from this user, so every full backup reports them as failed: {}. Next step: grant CONNECT, or let the job skip offline databases",
+                                names.join(", ")
+                            ),
+                        };
+                    }
+                    let user_count = usable.len();
                     DoctorCheck {
                         name: check_name,
                         status: CheckStatus::Ok,

@@ -862,7 +862,7 @@ async fn apply_verified_update_with_options(
     let safe_asset_name = validate_asset_name(&asset.name)?;
     // Bind asset filename to the selected release tag so a signed SHA256SUMS.txt from an older
     // release cannot be replayed against a newer release tag (#17).
-    if !is_asset_of_release(&safe_asset_name, &sel.release.tag_name) {
+    if !is_asset_of_release(safe_asset_name, &sel.release.tag_name) {
         return Err(UpdateError::SignatureInvalid(format!(
             "asset filename '{safe_asset_name}' does not match release tag '{}'",
             sel.release.tag_name
