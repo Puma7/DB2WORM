@@ -5,6 +5,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+## [1.0.0-rc.34] - 2026-12-25
+
 ### Added
 - **Unencrypted SMB Over Tailscale for the Recovery Tool (`db2worm-restore`):** `--smb-allow-unencrypted-in-tailscale` connects to a share without SMB3 encryption, but only if the NAS is given by its Tailscale IP address. The service could already do this, the recovery tool could not.
 
