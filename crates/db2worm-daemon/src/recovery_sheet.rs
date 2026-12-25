@@ -94,7 +94,12 @@ pub fn build_restore_prepare_cli_command(
     };
     let storage_cli_flag = if let Some(ref p) = cfg.storage.local_path {
         format!("--local-dir {}", cli_quote(&p.display().to_string()))
-    } else if let Some(ref ep) = cfg.storage.s3_endpoint {
+    } else if let Some(ep) = cfg
+        .storage
+        .s3_endpoint
+        .as_deref()
+        .filter(|ep| !ep.trim().is_empty())
+    {
         let region = cfg
             .storage
             .s3_region
@@ -250,6 +255,8 @@ pub struct RecoverySheetDocument {
     /// silently mistake a corrupt/unreadable catalog for an empty backup history.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_error: Option<String>,
+    /// Why the saved secrets could not be read. The sheet would call every one of them missing.
+    pub vault_error: Option<String>,
 }
 
 #[must_use]
@@ -305,7 +312,16 @@ where
     F: Fn(&str) -> Option<String>,
 {
     let is_de = locale == Locale::De;
-    let vault = SecretVault::load(&cfg.data_dir).unwrap_or_default();
+    let (vault, vault_error) = match SecretVault::load(&cfg.data_dir) {
+        Ok(vault) => (vault, None),
+        Err(err) => (
+            SecretVault::default(),
+            Some(crate::secrets::format_vault_access_hint(
+                &cfg.data_dir,
+                &err,
+            )),
+        ),
+    };
 
     let resolve_entry = |key_name: &str, purpose: &str| -> KeyCheckEntry {
         // Reuse exact runtime env-case-fallback + vault resolution semantics (Single Source of Truth).
@@ -728,6 +744,7 @@ where
         key_checks,
         databases,
         catalog_error,
+        vault_error,
     }
 }
 

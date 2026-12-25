@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -74,12 +74,11 @@ pub fn sha256_file_until(
     path: &Path,
     is_cancelled: impl Fn() -> bool,
 ) -> Result<Option<(String, u64)>, CoreError> {
-    let file = File::open(path).map_err(|source| CoreError::Io {
+    let mut file = File::open(path).map_err(|source| CoreError::Io {
         path: path.display().to_string(),
         source,
     })?;
 
-    let mut reader = BufReader::with_capacity(HASH_BUFFER_SIZE_BYTES, file);
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; HASH_BUFFER_SIZE_BYTES];
     let mut total_bytes: u64 = 0;
@@ -88,10 +87,17 @@ pub fn sha256_file_until(
         if is_cancelled() {
             return Ok(None);
         }
-        let read = reader.read(&mut buf).map_err(|source| CoreError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
+        let read = match file.read(&mut buf) {
+            Ok(read) => read,
+            // A signal, for example on a network drive: the system asks to try again.
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(source) => {
+                return Err(CoreError::Io {
+                    path: path.display().to_string(),
+                    source,
+                });
+            }
+        };
         let Some(chunk_len) = NonZeroUsize::new(read) else {
             break;
         };

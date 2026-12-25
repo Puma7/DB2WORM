@@ -28,7 +28,7 @@ use crate::pipeline::{
     ObservedTailscaleLinkState, UploadBenchmarkStore, list_pending_uploads,
     load_observed_tailscale_link_state_for_config,
 };
-use crate::schedule_clock::{next_job_run, next_run};
+use crate::schedule_clock::next_run;
 use crate::scheduler::ScheduledAction;
 use crate::secrets::{SecretSource, resolve_admin_token_with};
 use crate::standby::{StandbyStateStore, collect_host_health_snapshot};
@@ -79,7 +79,7 @@ pub struct WatcherStatusSnapshot {
 /// or unreadable so the daemon never requires `db2worm-watch` to be installed.
 #[must_use]
 pub fn load_watcher_status_snapshot(cfg: &DaemonConfig) -> Option<WatcherStatusSnapshot> {
-    match cfg.watcher_status_path.clone() {
+    match cfg.watcher_report_path() {
         Some(path) => within(WATCHER_READ_TIMEOUT, path, read_watcher_status),
         None => read_watcher_status(&cfg.data_dir.join(WATCHER_STATUS_FILENAME)),
     }
@@ -584,10 +584,7 @@ pub fn compute_next_runs(cfg: &DaemonConfig, now_utc: DateTime<Utc>) -> Vec<Stat
         for job in cfg.jobs.iter().filter(|j| j.enabled) {
             if let Some((ts, act)) = candidate_actions
                 .iter()
-                .filter_map(|&a| {
-                    next_job_run(&job.schedule, cfg.mode, a, cfg.schedule_clock(), now_utc)
-                        .map(|t| (t, a))
-                })
+                .filter_map(|&a| job.next_run(cfg, a, now_utc).map(|t| (t, a)))
                 .min_by_key(|(t, _)| *t)
             {
                 next_runs.push(StatusNextRun {
@@ -596,9 +593,15 @@ pub fn compute_next_runs(cfg: &DaemonConfig, now_utc: DateTime<Utc>) -> Vec<Stat
                 });
             }
         }
-        let has_legacy = cfg.databases.iter().any(|d| d.enabled)
-            || (cfg.jobs.is_empty() && cfg.restore_tasks.is_empty());
-        if has_legacy
+        for job in cfg.file_jobs.iter().filter(|j| j.enabled) {
+            if let Some(ts) = crate::file_jobs::next_run(job, cfg, now_utc) {
+                next_runs.push(StatusNextRun {
+                    label: format!("files:{}", job.name),
+                    next_run_utc: ts,
+                });
+            }
+        }
+        if cfg.runs_legacy_schedule()
             && let Some((ts, act)) = candidate_actions
                 .iter()
                 .filter_map(|&a| {
@@ -714,7 +717,8 @@ where
             }
             // Backups on an earlier target do not protect the databases on this one.
             let on_target = store.database_summaries_for_target(Some(&cfg.storage.target_id))?;
-            let (cnt, used) = store.active_storage_totals()?;
+            let (cnt, used) =
+                store.active_storage_totals_for_target(Some(&cfg.storage.target_id))?;
             let last_rt = store.list_restore_tests(1)?.into_iter().next();
             (summaries, on_target, cnt, used, last_rt)
         } else {
@@ -817,6 +821,7 @@ where
             alerts: &AlertState::load(&cfg.data_dir.join("daemon_alert_state.json"))
                 .unwrap_or_default(),
             standby: &sb_state,
+            standby_state_error: standby_state_error.as_deref(),
             known_databases: &crate::coverage::KnownDatabases::load(&cfg.data_dir),
             lzl: &crate::lzl_health::LzlHealth::load(&cfg.data_dir),
             last_restore_test: last_restore_test.as_ref(),
@@ -1550,6 +1555,7 @@ mod tests {
             ..Default::default()
         });
 
+        cfg.storage.target_id = "nas".to_string();
         let report = collect_daemon_status_with_env(&cfg, now, Locale::En, |_| None).unwrap();
         assert_eq!(report.admin_auth_source, "vault");
         assert_eq!(report.bind_scope, "loopback");
@@ -1566,6 +1572,7 @@ mod tests {
             cfg.databases[0].host = "sql01".to_string();
             let report = collect_daemon_status_with_env(&cfg, now, Locale::En, |_| None).unwrap();
             assert_eq!(report.databases.len(), 1);
+            assert_eq!(report.storage_usage_percent > 0, target == "nas");
             report.health.headline
         };
         assert!(!verdict_on("nas").contains("No backup yet"));
@@ -2713,5 +2720,45 @@ mod tests {
         let text_de = render_status_text(&report, &cfg_path, Locale::De);
         assert!(text_de.contains("Konfig-Verlauf:"));
         assert!(text_de.contains("gesperrt bis 2027-01-20"));
+    }
+
+    #[test]
+    fn next_runs_name_only_what_really_runs() {
+        let mut cfg = DaemonConfig {
+            mode: OperatingMode::Production,
+            ..Default::default()
+        };
+        let mut job = crate::jobs::BackupJobConfig {
+            name: "pg".to_string(),
+            connection_id: "pg".to_string(),
+            enabled: true,
+            ..Default::default()
+        };
+        job.schedule.log_enabled = true;
+        cfg.jobs = vec![job];
+        cfg.file_jobs = vec![crate::file_jobs::FileJobConfig {
+            name: "Images".to_string(),
+            ..Default::default()
+        }];
+        let labels = |cfg: &DaemonConfig| {
+            let mut labels: Vec<String> = compute_next_runs(cfg, Utc::now())
+                .into_iter()
+                .map(|run| run.label)
+                .collect();
+            labels.sort();
+            labels
+        };
+        assert_eq!(labels(&cfg), ["files:Images", "job:pg (Log)"]);
+        cfg.connections = vec![
+            toml::from_str("id = 'pg'\nname = 'PG'\nengine = 'postgresql'\nhost = 'db'").unwrap(),
+        ];
+        cfg.jobs[0].schedule.restore_test_enabled = false;
+        assert_eq!(labels(&cfg), ["files:Images", "job:pg (FullRegular)"]);
+        cfg.jobs.clear();
+        assert_eq!(
+            labels(&cfg),
+            ["files:Images"],
+            "no made-up default schedule"
+        );
     }
 }

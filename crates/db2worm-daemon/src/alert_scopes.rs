@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use crate::config::{DaemonConfig, OperatingMode};
 use crate::jobs::{BackupJobConfig, ServerRole};
-use crate::schedule_clock::{next_job_run, next_run};
+use crate::schedule_clock::next_run;
 use crate::scheduler::ScheduledAction;
 
 /// No later run settles the failure of an action that only ran by hand (a restore test, the FULL of
@@ -59,11 +59,13 @@ fn is_live_scope(
         .last_failed_utc
         .or(incident.last_notified_utc)
         .is_some_and(|at| (now - at).abs() < Duration::hours(UNSCHEDULED_INCIDENT_HOURS));
+    // Nothing on a standby server runs the backup jobs, so nothing would ever close their incidents.
+    let backs_up = cfg.server.role != ServerRole::Hotspare;
     if let Some(rest) = scope.strip_prefix("job:") {
         cfg.jobs.iter().filter(|j| j.enabled).any(|job| {
             tail_after(rest, &job.id).is_some_and(|action| {
                 if action == "post_script" {
-                    return runs_post_script(job);
+                    return backs_up && runs_post_script(job);
                 }
                 failed_recently
                     || parse_action(&action).is_some_and(|a| is_scheduled(cfg, job, a, now))
@@ -75,7 +77,7 @@ fn is_live_scope(
             .any(|t| t.enabled && tail_after(rest, &t.id).is_some())
     } else if let Some(id) = scope.strip_prefix(crate::file_jobs::FILE_JOB_SCOPE) {
         // Only a later run closes the incident, so a paused job must not leave one behind.
-        cfg.file_jobs.iter().any(|j| j.enabled && j.id == id)
+        backs_up && cfg.file_jobs.iter().any(|j| j.enabled && j.id == id)
     } else if scope.starts_with("tailscale.") {
         cfg.network_profile == NetworkProfile::TailscaleStrict
     } else if scope == crate::lzl_health::CHECK_SCOPE {
@@ -128,8 +130,7 @@ fn is_scheduled(
         }
         _ => action,
     };
-    cfg.server.role != ServerRole::Hotspare
-        && next_job_run(&job.schedule, cfg.mode, planned, cfg.schedule_clock(), now).is_some()
+    cfg.server.role != ServerRole::Hotspare && job.next_run(cfg, planned, now).is_some()
 }
 
 fn is_legacy_scheduled(cfg: &DaemonConfig, action: ScheduledAction, now: DateTime<Utc>) -> bool {
@@ -223,6 +224,9 @@ mod tests {
         cfg.file_jobs = vec![file_job("images", true), file_job("off", false)];
         let scopes = ["files:gone", "files:images", "files:off"];
         assert_eq!(remaining(&cfg, &scopes).await, ["files:images"]);
+        cfg.server.role = ServerRole::Hotspare;
+        assert!(remaining(&cfg, &scopes).await.is_empty());
+        cfg.server.role = ServerRole::Backup;
 
         cfg.jobs.clear();
         cfg.restore_tasks = vec![crate::jobs::RestoreMirrorTaskConfig {

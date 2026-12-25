@@ -82,6 +82,9 @@ pub struct LocalCopyTarget {
     /// Reads every copy again after writing it.
     #[serde(default)]
     pub verify_after_write: bool,
+    /// Copies are only removed if the newest FULL is not older than this. `None` means two days.
+    #[serde(default)]
+    pub full_max_age_hours: Option<i64>,
 }
 
 impl LocalCopyTarget {
@@ -153,6 +156,18 @@ fn normalize_unc(raw: &str) -> Option<String> {
     (parts.len() >= 2).then(|| format!(r"\\{}\", parts.join(r"\")))
 }
 
+/// Whether `path` is `folder` or lies in it. Windows ignores upper and lower case, also in parts of
+/// a path that do not exist yet.
+pub(crate) fn is_inside(path: &Path, folder: &Path) -> bool {
+    let (path, folder) = (&resolve_path(path), &resolve_path(folder));
+    if cfg!(windows) {
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        lower(path).starts_with(lower(folder))
+    } else {
+        path.starts_with(folder)
+    }
+}
+
 /// Why `root` cannot hold the second copy: it lies in the backup storage or the working folder, so
 /// it would be no second copy, and cleaning it up would remove the originals.
 #[must_use]
@@ -165,14 +180,12 @@ pub fn local_copy_folder_conflict(
     const IN_STAGING: &str = "the folder lies inside the temporary working folder, which is cleaned up regularly. Next step: choose another folder";
     let resolved = resolve_path(root);
     let staging = staging_override.map_or_else(|| cfg.data_dir.join("staging"), Path::to_path_buf);
-    if resolved.starts_with(resolve_path(&staging)) {
+    if is_inside(&resolved, &staging) {
         return Some(IN_STAGING);
     }
     let subdir = cfg.storage.subdir.replace('\\', "/");
     if let Some(local) = cfg.storage.local_path.as_ref() {
-        return resolved
-            .starts_with(resolve_path(&local.join(subdir)))
-            .then_some(IN_STORAGE);
+        return is_inside(&resolved, &local.join(subdir)).then_some(IN_STORAGE);
     }
     let storage = normalize_unc(&format!("{}/{subdir}", cfg.storage.smb_unc.as_deref()?))?;
     [root.to_string_lossy(), resolved.to_string_lossy()]
@@ -256,6 +269,10 @@ fn copy_blocking(
     if !has_space(&dir, needed) {
         prune_old_copies(target, manifest, op_id);
         if !has_space(&dir, needed) {
+            let missing = needed.saturating_sub(available_space_bytes(&dir).unwrap_or(needed));
+            make_room(target, manifest, missing, op_id);
+        }
+        if !has_space(&dir, needed) {
             let free = available_space_bytes(&dir).unwrap_or(0);
             return Err(format!(
                 "not enough free space, {:.1} GiB needed and {:.1} GiB free",
@@ -274,16 +291,28 @@ fn copy_blocking(
         read_back,
         op_id,
     )?;
-    if let Some((source, meta)) = sidecar {
-        let dest = dir.join(&meta.file_name);
-        copy_verified(source, &dest, &meta.sha256, read_back, op_id)?;
+    let dest_manifest = dir.join(manifest.manifest_file_name());
+    let dest_sidecar = sidecar.map(|(_, meta)| dir.join(&meta.file_name));
+    let rest = || {
+        if let Some(((source, meta), dest)) = sidecar.zip(dest_sidecar.as_ref()) {
+            copy_verified(source, dest, &meta.sha256, read_back, op_id)?;
+        }
+        // The manifest comes last: a copy without one is incomplete.
+        let json = manifest.to_pretty_json().map_err(|err| err.to_string())?;
+        write_atomic(&dest_manifest, op_id, |file| {
+            file.write_all(json.as_bytes())
+                .map_err(|err| err.to_string())
+        })
+    };
+    if let Err(err) = rest() {
+        // No cleanup would ever find them without a manifest.
+        if !dest_manifest.is_file() {
+            for file in std::iter::once(&dest_archive).chain(&dest_sidecar) {
+                let _ = std::fs::remove_file(file);
+            }
+        }
+        return Err(err);
     }
-    // The manifest comes last: a copy without one is incomplete.
-    let json = manifest.to_pretty_json().map_err(|err| err.to_string())?;
-    write_atomic(&dir.join(manifest.manifest_file_name()), op_id, |file| {
-        file.write_all(json.as_bytes())
-            .map_err(|err| err.to_string())
-    })?;
     if manifest.backup_kind != BackupKind::Log {
         prune_old_copies(target, manifest, op_id);
     }
@@ -502,10 +531,11 @@ pub(super) fn stored_bytes(manifest: &BackupManifest) -> u64 {
 }
 
 /// Backups past their limit. Those that a kept DIFF or LOG needs are not among them, and there are
-/// none for a database without a FULL from the last two days.
+/// none for a database whose newest FULL is older than `full_max_age_hours`.
 fn expired_copies(
     manifests: &[BackupManifest],
     (full_days, diff_log_days): (Option<u32>, Option<u32>),
+    full_max_age_hours: Option<i64>,
     now: DateTime<Utc>,
 ) -> HashSet<BackupId> {
     let expired_after = |days: Option<u32>| -> HashSet<BackupId> {
@@ -515,7 +545,8 @@ fn expired_copies(
         let policy = RetentionPolicy {
             retention_days,
             worm_lock_days: 0,
-            require_fresh_full_hours: db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS,
+            require_fresh_full_hours: full_max_age_hours
+                .unwrap_or(db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS),
         };
         let plan = plan_retention(manifests, &policy, now);
         plan.deletable.iter().map(|m| m.backup_id).collect()
@@ -567,6 +598,7 @@ impl CopyCleanup {
 /// folder counts them, because it holds single backups instead of whole chains.
 fn plan_cleanup(
     target: &LocalCopyTarget,
+    max_bytes: Option<u64>,
     copies: &[Copy],
     stored: &[BackupManifest],
     now: DateTime<Utc>,
@@ -579,7 +611,7 @@ fn plan_cleanup(
         }));
     }
     let expire = |limits| {
-        let mut expired = expired_copies(&manifests, limits, now);
+        let mut expired = expired_copies(&manifests, limits, target.full_max_age_hours, now);
         if target.only_on_failure {
             // Another emergency copy is no replacement: the newer FULL must be in the storage.
             let is_superseded = |copy: &BackupManifest| {
@@ -607,7 +639,6 @@ fn plan_cleanup(
     };
     let (full_days, diff_log_days) = target.limits();
     let mut expired = expire((full_days, diff_log_days));
-    let max_bytes = target.max_bytes();
     if let Some(max_bytes) = max_bytes
         && kept_bytes(&expired) > max_bytes
     {
@@ -660,7 +691,7 @@ pub(crate) fn preview_copy_cleanup(
     stored: &[BackupManifest],
 ) -> CopyCleanup {
     let copies = list_all_copies(target, databases);
-    plan_cleanup(target, &copies, stored, Utc::now()).1
+    plan_cleanup(target, target.max_bytes(), &copies, stored, Utc::now()).1
 }
 
 /// Applies the limits to the copies of all `databases` of a job at once. The result counts what is
@@ -672,7 +703,8 @@ pub(crate) fn clean_copy_folder(
     op_id: OperationId,
 ) -> CopyCleanup {
     let copies = list_all_copies(target, databases);
-    let (expired, mut cleanup) = plan_cleanup(target, &copies, stored, Utc::now());
+    let (expired, mut cleanup) =
+        plan_cleanup(target, target.max_bytes(), &copies, stored, Utc::now());
     for (copy, bytes_left) in remove_copies(&copies, &expired, op_id) {
         cleanup.keep(copy, bytes_left);
         cleanup.not_removed += 1;
@@ -696,9 +728,29 @@ fn prune_old_copies(target: &LocalCopyTarget, current: &BackupManifest, op_id: O
     let manifests: Vec<BackupManifest> = copies.iter().map(|(_, m)| m.clone()).collect();
     remove_copies(
         &copies,
-        &expired_copies(&manifests, limits, Utc::now()),
+        &expired_copies(&manifests, limits, target.full_max_age_hours, Utc::now()),
         op_id,
     );
+}
+
+/// Removes the oldest copies of one database when the drive is full, but only in a folder with a
+/// size limit and only if that frees the `missing` bytes.
+fn make_room(target: &LocalCopyTarget, current: &BackupManifest, missing: u64, op_id: OperationId) {
+    if target.max_bytes().is_none() || target.only_on_failure {
+        return;
+    }
+    let copies = list_copies(target, &CopyDatabase::of(current));
+    let used: u64 = copies.iter().map(|(_, m)| stored_bytes(m)).sum();
+    let (expired, cleanup) = plan_cleanup(
+        target,
+        Some(used.saturating_sub(missing)),
+        &copies,
+        &[],
+        Utc::now(),
+    );
+    if cleanup.removed_bytes >= missing {
+        remove_copies(&copies, &expired, op_id);
+    }
 }
 
 /// Returns the copies that could not be deleted completely, with the bytes they still use.
@@ -1018,7 +1070,8 @@ mod tests {
                 (PathBuf::new(), m)
             })
             .collect();
-        let (expired, cleanup) = plan_cleanup(target, &copies, stored, Utc::now());
+        let (expired, cleanup) =
+            plan_cleanup(target, target.max_bytes(), &copies, stored, Utc::now());
         let kept: Vec<_> = copies
             .iter()
             .zip(backups)
@@ -1028,6 +1081,49 @@ mod tests {
         assert_eq!(cleanup.kept, kept.len());
         assert_eq!(cleanup.kept + cleanup.removed, backups.len());
         (kept, cleanup)
+    }
+
+    #[tokio::test]
+    async fn a_full_drive_only_loses_old_copies_if_the_new_one_then_fits() {
+        let gib = db2worm_core::disk::GIB;
+        for (max_gb, missing, stays) in [
+            (Some(100), gib, false),
+            (Some(100), 100 * gib, true),
+            (None, gib, true),
+        ] {
+            let mut folder = Folder::new(None);
+            folder.target.max_gb = max_gb;
+            let old = manifest(BackupKind::Full, 3);
+            for m in [&old, &manifest(BackupKind::Full, 0)] {
+                let path = folder.copy(m).await.unwrap();
+                // As large as a real one, for the plan.
+                let mut large = (*m).clone();
+                large.archive_size_bytes = 10 * gib;
+                std::fs::write(
+                    path.with_file_name(m.manifest_file_name()),
+                    large.to_pretty_json().unwrap(),
+                )
+                .unwrap();
+            }
+            make_room(&folder.target, &old, missing, OperationId::new());
+            let path = folder.target.dir_for(&old).join(&old.archive_file_name);
+            assert_eq!(path.exists(), stays, "{max_gb:?} {missing}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_copy_leaves_no_archive_without_manifest() {
+        let folder = Folder::new(None);
+        let m = manifest(BackupKind::Full, 0);
+        // A folder in the place of the manifest makes the last step fail.
+        let dir = folder.target.dir_for(&m);
+        let blocker = dir.join(m.manifest_file_name());
+        std::fs::create_dir_all(blocker.join("x")).unwrap();
+        folder.copy(&m).await.unwrap_err();
+        assert!(!dir.join(&m.archive_file_name).exists());
+        std::fs::remove_dir_all(&blocker).unwrap();
+        folder.copy(&m).await.unwrap();
+        assert_eq!(folder.files(BackupKind::Full).len(), 2);
     }
 
     #[test]
@@ -1080,6 +1176,16 @@ mod tests {
         assert_eq!(kept, backups[2..]);
         assert!(!cleanup.is_over_limit);
         assert_eq!(limited(29).0, [(Full, 0)]);
+        // A weekly FULL is no reason to keep everything.
+        let weekly = LocalCopyTarget {
+            retention_days: Some(10),
+            full_max_age_hours: Some(8 * 24),
+            ..Default::default()
+        };
+        assert_eq!(
+            kept_after(&weekly, &[(Full, 20), (Full, 13), (Full, 6)], 1, &[]).0,
+            [(Full, 6)]
+        );
         let (kept, cleanup) = limited(5);
         assert_eq!(kept, [(Full, 0)]);
         assert!(cleanup.is_over_limit);

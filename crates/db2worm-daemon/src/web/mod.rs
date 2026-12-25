@@ -112,9 +112,7 @@ use crate::recovery_sheet::{
     default_recovery_sheet_filename, generate_recovery_sheet, render_recovery_sheet_html,
     render_recovery_sheet_markdown,
 };
-use crate::schedule_clock::{
-    ScheduleTimeBasis, next_job_run, next_run, switch_schedules_to_local_time,
-};
+use crate::schedule_clock::{ScheduleTimeBasis, next_run, switch_schedules_to_local_time};
 use crate::scheduler::{CutoverPreconditions, CutoverStateMachine, ScheduledAction};
 use crate::secrets::{
     SecretVault, delete_secret, replace_archive_password, resolve_secret, save_secret,
@@ -772,7 +770,7 @@ fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: 
             }
         };
     }
-    if cfg.jobs.iter().any(|j| j.enabled) {
+    if !cfg.runs_legacy_schedule() {
         let upcoming = compute_next_runs(cfg, now_utc);
         if upcoming.is_empty() {
             return match locale {
@@ -789,7 +787,10 @@ fn format_next_runs_summary(cfg: &DaemonConfig, now_utc: DateTime<Utc>, locale: 
             .iter()
             .take(3)
             .map(|r| {
-                let name = r.label.strip_prefix("job:").unwrap_or(&r.label);
+                let name = ["job:", "files:"]
+                    .iter()
+                    .find_map(|prefix| r.label.strip_prefix(prefix))
+                    .unwrap_or(&r.label);
                 format!("{name}: {}", clock.minute(r.next_run_utc))
             })
             .collect();

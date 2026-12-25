@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use chrono::{DateTime, Utc};
 use db2worm_core::{
     AuditEvent, AuditOutcome, BackupId, BackupKind, BackupManifest, DatabaseEngine,
-    MANIFEST_FILE_SUFFIX, OperationId, PgPitrMetadata, WormProtectionLevel,
+    FILE_BACKUP_DIR, MANIFEST_FILE_SUFFIX, OperationId, PgPitrMetadata, WormProtectionLevel,
     is_internal_storage_dir,
 };
 use db2worm_db_mssql::{BackupHeaderInfo, BestReachablePlan, resolve_best_reachable_chain};
@@ -300,7 +300,7 @@ impl CatalogStore {
             PathBuf::from(name)
         };
         // SQLite would replay a left-over journal into the new file.
-        for part in ["-wal", "-shm", ""] {
+        for part in ["-wal", "-shm", "-journal", ""] {
             let from = with_suffix(part);
             if let Err(source) = std::fs::rename(&from, with_suffix(&format!("{suffix}{part}")))
                 && source.kind() != std::io::ErrorKind::NotFound
@@ -685,15 +685,17 @@ impl CatalogStore {
     pub fn list_forecast_samples_since(
         &self,
         since_epoch: i64,
+        target_id: Option<&str>,
     ) -> Result<Vec<(i64, u64)>, CatalogError> {
         let mut stmt = self.conn.prepare(
             "SELECT created_at_epoch, archive_size_bytes, sidecar_size_bytes
              FROM backups
              WHERE lifecycle_state = 'active'
                AND created_at_epoch >= ?1
+               AND (?2 IS NULL OR LOWER(target_id) = LOWER(?2))
              ORDER BY created_at_epoch DESC",
         )?;
-        let rows = stmt.query_map(params![since_epoch], |row| {
+        let rows = stmt.query_map(params![since_epoch, target_id], |row| {
             let epoch: i64 = row.get(0)?;
             let arch_bytes: i64 = row.get(1)?;
             let sidecar_bytes: i64 = row.get(2)?;
@@ -1945,7 +1947,10 @@ impl CatalogStore {
         let mut collected: Vec<(String, BackupManifest)> = Vec::new();
 
         for db_entry in db_dirs {
-            if !db_entry.is_dir || is_internal_storage_dir(&db_entry.name) {
+            if !db_entry.is_dir
+                || is_internal_storage_dir(&db_entry.name)
+                || db_entry.name == FILE_BACKUP_DIR
+            {
                 continue;
             }
             let db_rel = join_rel(&root, &db_entry.name);

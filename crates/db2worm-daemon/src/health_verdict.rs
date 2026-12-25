@@ -22,7 +22,7 @@ use crate::local_time::DisplayClock;
 use crate::lzl_health::{DamageKind, LzlHealth, is_checked};
 use crate::pipeline::ObservedTailscaleLinkState;
 use crate::producers::build_source_id;
-use crate::schedule_clock::{next_job_run, next_run};
+use crate::schedule_clock::next_run;
 use crate::scheduler::ScheduledAction;
 use crate::standby::StandbyStateStore;
 use crate::status::{WatcherStatusSnapshot, compute_next_runs};
@@ -72,6 +72,8 @@ pub struct HealthFacts<'a> {
     pub summaries: &'a [DatabaseSummary],
     pub alerts: &'a AlertState,
     pub standby: &'a StandbyStateStore,
+    /// Why the state of the mirrors could not be read. The scheduler stops them until it can.
+    pub standby_state_error: Option<&'a str>,
     pub known_databases: &'a crate::coverage::KnownDatabases,
     pub lzl: &'a LzlHealth,
     pub last_restore_test: Option<&'a RestoreTestRecord>,
@@ -227,7 +229,7 @@ pub fn judge_health(
             "/settings#section-alerts",
         );
     }
-    if backs_up && cfg.mode == OperatingMode::Test && !cfg.is_unused() {
+    if backs_up && cfg.mode == OperatingMode::Test && !cfg.has_no_databases() {
         found.add(
             HealthLevel::Hint,
             (
@@ -269,7 +271,7 @@ pub fn judge_health(
             ("Zum Ersatzserver", "Open Standby Server"),
             "/standby",
         );
-    } else if !makes_backups && !mirrors {
+    } else if !makes_backups && !mirrors && !cfg.runs_file_jobs() {
         found.add(
             HealthLevel::Problem,
             (
@@ -866,12 +868,8 @@ fn covered_databases<'a>(
                 name: name.to_string(),
                 is_system: is_system_database(conn.engine, name),
                 summary,
-                next_full: Box::new(move |after| {
-                    next_job_run(sched, mode, full, schedule_clock, after)
-                }),
-                next_log: Box::new(move |after| {
-                    next_job_run(sched, mode, ScheduledAction::Log, schedule_clock, after)
-                }),
+                next_full: Box::new(move |after| job.next_run(cfg, full, after)),
+                next_log: Box::new(move |after| job.next_run(cfg, ScheduledAction::Log, after)),
                 log_interval_minutes: sched.log_interval_minutes,
                 is_tested_elsewhere: sched.restore_tested_elsewhere,
             });
@@ -898,7 +896,7 @@ fn covered_databases<'a>(
                 // The job itself decides which databases exist. One that later runs left out was
                 // most likely dropped or renamed, so it must not keep the light red.
                 let left_out = |last: DateTime<Utc>| {
-                    next_job_run(sched, mode, full, schedule_clock, last)
+                    job.next_run(cfg, full, last)
                         .is_some_and(|due| due + Duration::hours(24) < newest)
                 };
                 for s in of_server() {
@@ -955,6 +953,19 @@ fn judge_standby(
     found: &mut Findings,
 ) -> Option<DateTime<Utc>> {
     let mut reach: Option<DateTime<Utc>> = None;
+    if let Some(err) = facts.standby_state_error
+        && cfg.restore_tasks.iter().any(|t| t.enabled)
+    {
+        found.add(
+            HealthLevel::Problem,
+            (
+                format!("Die Spiegelung steht still, weil ihr gespeicherter Stand nicht lesbar ist: {err}"),
+                format!("The mirror is stopped because its saved state cannot be read: {err}"),
+            ),
+            ("Zum Ersatzserver", "Open Standby Server"),
+            "/standby",
+        );
+    }
     for task in cfg.restore_tasks.iter().filter(|t| t.enabled) {
         let found_before = found.list.len();
         let silent = facts.standby.silent_sources(task);
@@ -1485,6 +1496,7 @@ mod tests {
                 summaries: &self.summaries,
                 alerts: &self.alerts,
                 standby: &self.standby,
+                standby_state_error: None,
                 known_databases: &self.known,
                 lzl: &self.lzl,
                 last_restore_test: self.test.as_ref(),
@@ -1881,6 +1893,12 @@ mod tests {
         assert_eq!(files.level, HealthLevel::Problem);
         assert!(files.findings[0].text.contains("Bilder"));
         assert_eq!(files.findings[0].path, "/files");
+        with_files.jobs.clear();
+        assert_eq!(
+            Fixture::default().judge(&with_files).level,
+            HealthLevel::Ok,
+            "a server that only backs up files is set up"
+        );
         let mirror = Fixture::healthy(&["shop"])
             .alert("standby:x:sync")
             .judge(&cfg);

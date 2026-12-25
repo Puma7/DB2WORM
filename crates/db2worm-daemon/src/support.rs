@@ -17,7 +17,7 @@ use crate::config_history::list_config_snapshots;
 use crate::doctor::{CheckStatus, DoctorCheck, DoctorReport, run_doctor};
 use crate::jobs::DatabaseSelectionMode;
 use crate::pipeline::{UploadBenchmarkStore, list_pending_uploads};
-use crate::secrets::{ADMIN_TOKEN_VAULT_KEY, secret_source};
+use crate::secrets::{ADMIN_TOKEN_VAULT_KEY, SecretSource, resolve_admin_token, secret_source};
 use crate::service::read_service_log_tail;
 use crate::standby::{StandbyStateStore, collect_host_health_snapshot};
 use crate::status::collect_daemon_status;
@@ -153,35 +153,12 @@ impl SupportRedactor {
             return;
         }
         let lower = trimmed.to_lowercase();
-        if matches!(
-            lower.as_str(),
-            "localhost"
-                | "127.0.0.1"
-                | "0.0.0.0"
-                | "::1"
-                | "utc"
-                | "mssql"
-                | "postgres"
-                | "postgresql"
-                | "db2worm"
-                | "full"
-                | "diff"
-                | "log"
-                | "test"
-                | "backup"
-                | "hotspare"
-                | "combined"
-                | "primary-nas"
-                | "default-job"
-                | "default"
-                | "local"
-                | "primary"
-                | "standby"
-                | "sql"
-                | "server"
-                | "database"
-                | "restore"
-        ) {
+        // "SQL Server" as the name of a connection reveals nothing, but occurs in many messages.
+        if is_common_text(&lower)
+            || lower
+                .split(|c: char| c.is_whitespace() || matches!(c, '-' | '_'))
+                .all(|word| word.is_empty() || is_common_text(word))
+        {
             return;
         }
         if self.known_seen.contains_key(&lower) {
@@ -393,8 +370,15 @@ impl SupportRedactor {
         if let Some(job_id) = name.strip_prefix("job:") {
             return format!("job:{}", self.alias_job(job_id));
         }
-        if let Some(job_id) = name.strip_prefix("job_staging:") {
-            return format!("job_staging:{}", self.alias_job(job_id));
+        for prefix in [
+            "job_staging:",
+            "job_space:",
+            "job_copy_folder:",
+            "file_job:",
+        ] {
+            if let Some(job_id) = name.strip_prefix(prefix) {
+                return format!("{prefix}{}", self.alias_job(job_id));
+            }
         }
         if let Some(rest) = name.strip_prefix("job_db:") {
             if let Some((job_id, db_part)) = rest.split_once(':') {
@@ -762,6 +746,22 @@ impl SupportRedactor {
             if let Some(ref dir) = db.sql_server_staging_dir {
                 let _ = self.alias_dir(&dir.display().to_string());
             }
+            if let Some(ref ca) = db.ca_cert_path {
+                let _ = self.alias_dir(&ca.display().to_string());
+            }
+        }
+        if let Some(ref path) = cfg.watcher_status_path {
+            let _ = self.alias_dir(&path.display().to_string());
+        }
+        for job in &cfg.file_jobs {
+            let job_alias = self.alias_job(&job.id);
+            self.register_known(&job.name, &job_alias);
+            for folder in &job.folders {
+                let _ = self.alias_dir(&folder.display().to_string());
+            }
+            for path in job.exclude.iter().filter(|p| p.contains(['/', '\\'])) {
+                let _ = self.alias_dir(path);
+            }
         }
         for job in &cfg.jobs {
             let job_alias = self.alias_job(&job.id);
@@ -777,8 +777,18 @@ impl SupportRedactor {
             if let Some(ref d) = job.options.local_backup_copy_dir {
                 let _ = self.alias_dir(&d.display().to_string());
             }
+            for script in [
+                &job.scripts.before_backup_script,
+                &job.scripts.after_backup_script,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let _ = self.alias_dir(script);
+            }
             if let Some(ref u) = job.notifications.dead_man_switch_url {
                 let _ = self.alias_url(u);
+                self.seed_url_host(u);
             }
         }
         for task in &cfg.restore_tasks {
@@ -1312,6 +1322,43 @@ impl SupportRedactor {
 }
 
 /// Byte-slice ASCII prefix match that can never panic on multi-byte UTF-8 boundaries.
+/// Whether `lower` is a term of DB2WORM itself, which the redaction would make unreadable.
+fn is_common_text(lower: &str) -> bool {
+    matches!(
+        lower,
+        "localhost"
+            | "127.0.0.1"
+            | "0.0.0.0"
+            | "::1"
+            | "utc"
+            | "microsoft"
+            | "mssql"
+            | "postgres"
+            | "postgresql"
+            | "db2worm"
+            | "full"
+            | "diff"
+            | "log"
+            | "test"
+            | "backup"
+            | "backups"
+            | "hotspare"
+            | "combined"
+            | "primary-nas"
+            | "nas"
+            | "default-job"
+            | "default"
+            | "local"
+            | "primary"
+            | "standby"
+            | "sql"
+            | "server"
+            | "database"
+            | "databases"
+            | "restore"
+    )
+}
+
 fn ascii_prefix_matches(bytes: &[u8], i: usize, needle: &str) -> bool {
     bytes
         .get(i..i.saturating_add(needle.len()))
@@ -2066,7 +2113,15 @@ fn collect_secret_inventory(cfg: &DaemonConfig) -> Vec<SecretInventoryEntry> {
 
     keys.into_iter()
         .map(|key_name| {
-            let src = secret_source(&cfg.data_dir, &key_name);
+            let src = if key_name == ADMIN_TOKEN_VAULT_KEY {
+                // The general lookup never hands out the admin token.
+                resolve_admin_token(&cfg.data_dir)
+                    .ok()
+                    .flatten()
+                    .map_or(SecretSource::Missing, |(_, source)| source)
+            } else {
+                secret_source(&cfg.data_dir, &key_name)
+            };
             SecretInventoryEntry {
                 key_name,
                 source: src.as_str().to_string(),
@@ -2441,6 +2496,27 @@ pub async fn generate_support_bundle(
             }
         }
     }
+    // Also before any text: the watcher names servers and databases that this server does not know.
+    let watcher_status =
+        crate::status::load_watcher_status_snapshot(cfg).map(|ws| RedactedWatcherStatus {
+            checked_at_utc: ws.checked_at_utc,
+            manifests_total: ws.manifests_total,
+            manifests_verified_now: ws.manifests_verified_now,
+            worm_readonly_archives: ws.worm_readonly_archives,
+            worm_immutable_archives: ws.worm_immutable_archives,
+            orphaned_archives: ws.orphaned_archives,
+            degraded_sidecars: ws.degraded_sidecars,
+            oldest_check_at_utc: ws.oldest_check_at_utc,
+            contents_not_checked: ws.contents_not_checked,
+            total_used_bytes: ws.total_used_bytes,
+            healthy: ws.healthy,
+            alert_decision: ws.alert_decision,
+            problems: ws
+                .problems
+                .iter()
+                .map(|p| redactor.summarize_watcher_problem(p))
+                .collect(),
+        });
     let (sb_store, sb_err) = match StandbyStateStore::load_checked(&cfg.data_dir) {
         Ok(s) => (Some(s), None),
         Err(e) => (None, Some(e)),
@@ -2878,27 +2954,6 @@ pub async fn generate_support_bundle(
     let config_history_snaps = list_config_snapshots(&cfg.data_dir).unwrap_or_default();
     let config_history_snapshots_count = config_history_snaps.len();
     let config_history_latest_utc = config_history_snaps.first().map(|s| s.created_at_utc);
-    let watcher_status =
-        crate::status::load_watcher_status_snapshot(cfg).map(|ws| RedactedWatcherStatus {
-            checked_at_utc: ws.checked_at_utc,
-            manifests_total: ws.manifests_total,
-            manifests_verified_now: ws.manifests_verified_now,
-            worm_readonly_archives: ws.worm_readonly_archives,
-            worm_immutable_archives: ws.worm_immutable_archives,
-            orphaned_archives: ws.orphaned_archives,
-            degraded_sidecars: ws.degraded_sidecars,
-            oldest_check_at_utc: ws.oldest_check_at_utc,
-            contents_not_checked: ws.contents_not_checked,
-            total_used_bytes: ws.total_used_bytes,
-            healthy: ws.healthy,
-            alert_decision: ws.alert_decision,
-            problems: ws
-                .problems
-                .iter()
-                .map(|p| redactor.summarize_watcher_problem(p))
-                .collect(),
-        });
-
     // Keep deterministic audit/status redaction summary populated after all sweeps ran!
     let redaction_summary = redactor.summary();
 
@@ -3158,6 +3213,10 @@ mod tests {
             "conn:CONN_1"
         );
         assert_eq!(r.redact_doctor_check_name("job:job-erp-1"), "job:JOB_1");
+        assert_eq!(
+            r.redact_doctor_check_name("job_copy_folder:job-erp-1"),
+            "job_copy_folder:JOB_1"
+        );
         assert_eq!(
             r.redact_doctor_check_name("job_staging:job-erp-1"),
             "job_staging:JOB_1"

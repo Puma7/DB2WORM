@@ -988,8 +988,7 @@ async fn run_files(
         .until
         .map(|raw| DateTime::parse_from_rfc3339(&raw).map(|t| t.with_timezone(&Utc)))
         .transpose()?;
-    if until.is_none()
-        && args.backup_id.is_none()
+    if args.backup_id.is_none()
         && let Some(unread) = report.diagnostics.iter().find(|d| d.is_storage_error)
     {
         return Err(format!(

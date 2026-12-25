@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{DaemonConfig, OperatingMode, ScheduleConfig};
 use crate::jobs::{
-    JobScheduleConfig, due_job_actions_at, due_job_actions_in_range, next_job_action_after,
+    JobScheduleConfig, LATE_CHECK_MINUTES, MISSED_FULL_DAYS, due_job_actions_at,
+    due_job_actions_in_range, next_job_action_after,
 };
 use crate::scheduler::{
     ScheduledAction, due_actions_at, due_actions_in_range, next_due_action_after,
@@ -177,7 +178,7 @@ pub fn due_schedule_runs(
     })
 }
 
-/// Same window as the UTC functions: whole minutes, at most the last 24 hours.
+/// Same window as the UTC functions: whole minutes, at most the last 24 hours, for a FULL longer.
 fn due_runs(
     mode: OperatingMode,
     last_check: Option<DateTime<Utc>>,
@@ -189,10 +190,15 @@ fn due_runs(
     if last_check.is_some_and(|prev| minute(prev) >= minute(now_utc)) {
         return Vec::new();
     }
-    let this_minute_only = now_utc - Duration::minutes(1);
-    let after = match last_check {
-        Some(prev) if catch_up => prev.max(now_utc - Duration::hours(24)),
-        _ => this_minute_only,
+    let window = |action| match last_check {
+        Some(_) if catch_up && action == scheduled_full(mode) => Duration::days(MISSED_FULL_DAYS),
+        Some(_) if catch_up => Duration::hours(24),
+        Some(_) => Duration::minutes(LATE_CHECK_MINUTES),
+        None => Duration::minutes(1),
+    };
+    let after = |action| {
+        let earliest = now_utc - window(action);
+        last_check.map_or(earliest, |prev| prev.max(earliest))
     };
     [
         scheduled_full(mode),
@@ -201,7 +207,7 @@ fn due_runs(
         ScheduledAction::RestoreTest,
     ]
     .into_iter()
-    .filter(|&action| next(action, after).is_some_and(|due| due <= now_utc))
+    .filter(|&action| next(action, after(action)).is_some_and(|due| due <= now_utc))
     .collect()
 }
 
@@ -754,5 +760,42 @@ mod tests {
         let (mut start, mut end, mut minute) = (5, 21, 45);
         shift_diff_window(330, &mut start, &mut end, &mut minute);
         assert_eq!((start, end, minute), (11, 3, 15));
+    }
+
+    #[test]
+    fn long_pauses_and_late_checks_lose_no_full() {
+        let mut sched = JobScheduleConfig {
+            full_hour_utc: 2,
+            full_minute_utc: 0,
+            run_weekdays: vec![7],
+            ..JobScheduleConfig::default()
+        };
+        // Off from Friday to Monday, FULL on Sunday.
+        let (friday, monday) = (utc("2026-12-18T18:00:00Z"), utc("2026-12-21T08:00:00Z"));
+        for clock in [ScheduleClock::Utc, BERLIN] {
+            let due = due_job_runs(&sched, PROD, clock, Some(friday), monday);
+            assert_eq!(due.iter().filter(|a| **a == FULL).count(), 1, "{clock:?}");
+            // The next look does not start it again.
+            let later = monday + Duration::minutes(1);
+            assert!(!due_job_runs(&sched, PROD, clock, Some(monday), later).contains(&FULL));
+        }
+
+        sched.run_missed_backups = false;
+        for clock in [ScheduleClock::Utc, BERLIN] {
+            let sunday = clock.from_wall(utc("2026-12-20T02:00:00Z"));
+            let due = |before: i64, after: i64| {
+                let last = sunday - Duration::minutes(before);
+                due_job_runs(
+                    &sched,
+                    PROD,
+                    clock,
+                    Some(last),
+                    sunday + Duration::minutes(after),
+                )
+                .contains(&FULL)
+            };
+            assert!(due(1, 0) && due(1, 3), "{clock:?}");
+            assert!(!due(60, 30), "{clock:?}");
+        }
     }
 }

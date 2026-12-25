@@ -844,15 +844,36 @@ impl DaemonConfig {
         }
     }
 
+    /// The configured report file of the watcher. An empty value counts as not set.
+    #[must_use]
+    pub fn watcher_report_path(&self) -> Option<PathBuf> {
+        self.watcher_status_path
+            .clone()
+            .filter(|path| !path.to_string_lossy().trim().is_empty())
+    }
+
     /// Whether nothing is backed up or mirrored yet.
     #[must_use]
     pub fn is_unused(&self) -> bool {
+        self.has_no_databases() && self.file_jobs.is_empty()
+    }
+
+    /// Whether no database is backed up or mirrored yet.
+    #[must_use]
+    pub fn has_no_databases(&self) -> bool {
         self.jobs.is_empty() && self.databases.is_empty() && self.restore_tasks.is_empty()
     }
 
-    /// A server without any configured backup plans in local time from the start.
+    /// Whether this server backs up files and folders. A standby server pauses these jobs.
+    #[must_use]
+    pub fn runs_file_jobs(&self) -> bool {
+        self.server.role != crate::jobs::ServerRole::Hotspare
+            && self.file_jobs.iter().any(|j| j.enabled)
+    }
+
+    /// A server without any database plans in local time from the start. Jobs for files always do.
     pub fn use_local_schedules_if_unused(&mut self) {
-        if self.is_unused() {
+        if self.has_no_databases() {
             self.server.schedule_time_basis = ScheduleTimeBasis::Local;
         }
     }
@@ -1068,6 +1089,13 @@ impl DaemonConfig {
         {
             return Err(ConfigError::Validation(
                 "storage.local_path must not be empty when set".to_string(),
+            ));
+        }
+        if let Some(ep) = self.storage.s3_endpoint.as_deref()
+            && ep.contains('@')
+        {
+            return Err(ConfigError::Validation(
+                "storage.s3_endpoint must not contain a user name or password; save the S3 keys as secrets instead".to_string(),
             ));
         }
         if !self.storage.subdir.trim().is_empty() {
@@ -1469,6 +1497,13 @@ mod tests {
         assert_eq!(unused.schedule_zone_name(), "UTC");
         unused.use_local_schedules_if_unused();
         assert_eq!(unused.schedule_zone_name(), "Europe/Berlin");
+
+        // Jobs for files count as use, but leave the schedules of later database jobs free.
+        let mut with_files = zoned();
+        with_files.file_jobs.push(Default::default());
+        assert!(!with_files.is_unused());
+        with_files.use_local_schedules_if_unused();
+        assert_eq!(with_files.schedule_zone_name(), "Europe/Berlin");
 
         // Any existing job, database or mirror keeps the schedules as they are.
         let mut with_job = zoned();

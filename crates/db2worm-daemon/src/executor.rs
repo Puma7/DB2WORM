@@ -92,6 +92,8 @@ pub struct JobExecutionOptions {
     pub recovery_parity_k: Option<u8>,
     /// Explicit operator override bypassing the stuck-`.part` circuit breaker for one run (#59).
     pub override_stuck_part_breaker: bool,
+    /// See [`PipelineExecutionOptions::full_max_age_hours`].
+    pub full_max_age_hours: i64,
 }
 
 impl Default for JobExecutionOptions {
@@ -130,6 +132,7 @@ impl Default for JobExecutionOptions {
             lzlab_zstd_level: LZLAB_DEFAULT_ZSTD_LEVEL,
             recovery_parity_k: None,
             override_stuck_part_breaker: false,
+            full_max_age_hours: db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS,
         }
     }
 }
@@ -1354,6 +1357,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     lzlab: lzlab_archiver.clone(),
                     override_stuck_part_breaker: job_opts.override_stuck_part_breaker,
                     network_path_label: network_path_label.clone(),
+                    full_max_age_hours: job_opts.full_max_age_hours,
                 };
                 let result = Box::pin(execute_backup_pipeline_with_options(
                     cfg,
@@ -2350,7 +2354,8 @@ pub async fn execute_named_backup_job_with_override(
         host_label: Some(conn.host.clone()),
         archive_password_env: job.compression.password_env.clone(),
         staging_root_override: job.options.temp_staging_dir.clone(),
-        local_copy: job.options.local_copy_target(),
+        local_copy: job.local_copy_target(),
+        full_max_age_hours: job.schedule.full_max_age_hours(),
         subfolder_per_database: job.options.subfolder_per_database,
         encrypt_connection: conn.encrypt_connection,
         mssql_checksum: job.options.checksum,

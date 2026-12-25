@@ -359,7 +359,9 @@ pub fn evaluate_status_json(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let link_mode = if let Some(endpoint) = cur_addr {
+            // An address of a peer without traffic may be out of date; the ping finds out.
+            let link_mode = if let Some(endpoint) = cur_addr.filter(|_| peer.active != Some(false))
+            {
                 Some(TailscaleLinkMode::Direct { endpoint })
             } else if peer.active == Some(true)
                 && let Some(region) = relay_region.clone()

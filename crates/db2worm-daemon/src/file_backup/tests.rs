@@ -310,6 +310,7 @@ async fn an_unplugged_drive_keeps_its_last_backup_and_raises_an_alert() {
         BackupKind::Diff,
         "a full backup would lose the drive"
     );
+    assert!(summary.failed_dbs[0].1.contains("full backup is due"));
     let alerts =
         std::fs::read_to_string(setup.cfg.data_dir.join("daemon_alert_state.json")).unwrap();
     assert!(alerts.contains("files:images"));
@@ -568,4 +569,92 @@ fn exclusions_do_not_make_a_folder_an_unplugged_drive() {
     fs::remove_dir_all(setup.path("src")).unwrap();
     fs::create_dir(setup.path("src")).unwrap();
     assert_eq!(scan().problems.len(), 1);
+}
+
+#[tokio::test]
+async fn encryption_and_a_deleted_job_start_with_a_new_full() {
+    let setup = Setup::new();
+    setup.back_up_ok().await;
+    let base = BaseState::load(&setup.cfg.data_dir, "images").unwrap();
+    let mut cfg = storage_config(&setup.cfg);
+    let source = source_id("images");
+    let mut rows = setup.stored();
+    cfg.encrypt_archives = false;
+    assert!(base.is_current(&cfg, &source, &rows));
+    // A newer FULL of another server or on another storage does not matter.
+    for change in [
+        |r: &mut CatalogBackupRow| r.target_id = "other".to_string(),
+        |r: &mut CatalogBackupRow| r.manifest.source_id = Some("files:other:images".to_string()),
+    ] {
+        let mut other = rows[0].clone();
+        other.manifest.backup_id = BackupId::new();
+        other.manifest.created_at_utc = Utc::now();
+        change(&mut other);
+        rows.push(other);
+    }
+    assert!(base.is_current(&cfg, &source, &rows));
+    cfg.encrypt_archives = true;
+    assert!(!base.is_current(&cfg, &source, &rows));
+
+    forget_base(&setup.cfg.data_dir, "images");
+    setup.back_up_ok().await;
+    assert_eq!(setup.kinds(), [BackupKind::Full, BackupKind::Full]);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_file_that_was_replaced_since_the_scan_is_not_read() {
+    let dir = tempdir().unwrap();
+    let root = fs::canonicalize(dir.path()).unwrap();
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    fs::create_dir_all(root.join("secret")).unwrap();
+    for name in [
+        "src/link",
+        "src/pipe",
+        "src/sub/key",
+        "src/ok",
+        "secret/key",
+    ] {
+        fs::write(root.join(name), name).unwrap();
+    }
+    let job = FileJobConfig {
+        folders: vec![root.join("src")],
+        ..FileJobConfig::default()
+    };
+    let scanned = scan(&job, &[], None, &AtomicBool::new(false)).unwrap();
+    fs::remove_file(root.join("src/link")).unwrap();
+    std::os::unix::fs::symlink(root.join("secret/key"), root.join("src/link")).unwrap();
+    fs::remove_dir_all(root.join("src/sub")).unwrap();
+    std::os::unix::fs::symlink(root.join("secret"), root.join("src/sub")).unwrap();
+    fs::remove_file(root.join("src/pipe")).unwrap();
+    let made = std::process::Command::new("mkfifo")
+        .arg(root.join("src/pipe"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let request = PackRequest {
+        scan: scanned,
+        base: None,
+        index: FileIndex {
+            version: INDEX_VERSION,
+            job_name: "x".to_string(),
+            created_at_utc: Utc::now(),
+            base_backup_id: None,
+            folders: Vec::new(),
+            entries: Vec::new(),
+        },
+        cancel: Arc::new(AtomicBool::new(false)),
+        min_free_bytes: 0,
+    };
+    let (packed, _) = super::pack::pack(request, &root.join("out.tar")).unwrap();
+    let files: Vec<_> = packed
+        .index
+        .entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::File)
+        .map(|e| e.path.rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(files, ["ok"]);
+    assert_eq!(packed.problems.len(), 3, "{:?}", packed.problems);
 }

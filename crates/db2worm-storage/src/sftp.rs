@@ -233,10 +233,11 @@ impl SftpStorageBackend {
             connection: Mutex::new(None),
             resumes: AtomicU32::new(0),
         };
-        backend
-            .with_reconnect(|_, _| async { Ok::<(), OpError>(()) })
-            .await?;
-        Ok(backend)
+        // Without waiting for the end of an outage: the caller does that, with its own time limit.
+        match backend.connection().await {
+            Ok(_) => Ok(backend),
+            Err(OpError::Fatal(err) | OpError::Lost(err)) => Err(err),
+        }
     }
 
     fn full_path(&self, norm: &str) -> String {
@@ -337,16 +338,15 @@ impl SftpStorageBackend {
                 if is_dir(&conn, &full).await? {
                     return Ok(());
                 }
-                let mut prefix = String::new();
-                for segment in full.split('/') {
-                    if !prefix.is_empty() || full.starts_with('/') {
-                        prefix.push('/');
+                // From the inside out: a hoster may refuse to show the folders above its own.
+                let mut missing = Vec::new();
+                for prefix in parent_paths(&full) {
+                    if is_dir(&conn, prefix).await? {
+                        break;
                     }
-                    prefix = prefix.replace("//", "/");
-                    prefix.push_str(segment);
-                    if segment.is_empty() || is_dir(&conn, &prefix).await.unwrap_or(false) {
-                        continue;
-                    }
+                    missing.push(prefix.to_string());
+                }
+                for prefix in missing.into_iter().rev() {
                     // Another job may have created the folder in the meantime.
                     if let Err(err) = conn.sftp.create_dir(prefix.clone()).await
                         && !is_dir(&conn, &prefix).await.unwrap_or(false)
@@ -504,6 +504,15 @@ fn normalize_file_path(rel_path: &str) -> Result<String, StorageError> {
 fn is_regular_file(meta: &Metadata) -> bool {
     let kind = meta.file_type();
     !kind.is_dir() && !kind.is_symlink()
+}
+
+/// `full` and all folders above it, the innermost first, without the root.
+fn parent_paths(full: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(full.trim_end_matches('/')), |path| {
+        path.rsplit_once('/')
+            .map(|(parent, _)| parent.trim_end_matches('/'))
+    })
+    .filter(|path| !path.is_empty())
 }
 
 /// Looks at `full` itself, not at the target of a symbolic link.

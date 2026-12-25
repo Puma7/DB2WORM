@@ -114,7 +114,9 @@ pub async fn restore_files(
             "'{folder}' is not part of this backup. Next step: check the path, or choose an older backup if it was deleted before this one"
         )));
     }
-    let total: u64 = wanted.iter().map(|e| e.size).sum();
+    let total = wanted
+        .iter()
+        .fold(0u64, |sum, e| sum.saturating_add(e.size));
     check_available_space(
         request.target_dir,
         total.saturating_add(hooks.disk_floor_bytes),
@@ -227,6 +229,7 @@ struct Unpacker {
     done: RestoredFiles,
     /// Created last, so that no file is ever written through a link.
     links: Vec<(String, PathBuf, PathBuf)>,
+    buffer: Vec<u8>,
     /// Folders get their rights and dates last, because writing into them changes both.
     folders: Vec<(PathBuf, u32, i64)>,
 }
@@ -238,6 +241,7 @@ impl Unpacker {
             cancel,
             done: RestoredFiles::default(),
             links: Vec::new(),
+            buffer: vec![0u8; COPY_BUFFER_BYTES],
             folders: Vec::new(),
         }
     }
@@ -279,11 +283,11 @@ impl Unpacker {
             };
             match written {
                 Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                    return Err(RestoreError::Cancelled);
-                }
                 Err(err) if err.kind() == io::ErrorKind::StorageFull => return Err(err.into()),
-                Err(err) => self.done.failed.push((known.path.clone(), err.to_string())),
+                Err(err) => {
+                    self.stop_if_cancelled()?;
+                    self.done.failed.push((known.path.clone(), err.to_string()));
+                }
             }
         }
         let mut lost: Vec<&str> = missing.into_values().map(|e| e.path.as_str()).collect();
@@ -324,6 +328,12 @@ impl Unpacker {
                     ));
                 }
             }
+        }
+        if dest == self.target {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the entry has no name",
+            ));
         }
         Ok(dest)
     }
@@ -378,18 +388,20 @@ impl Unpacker {
         Ok(())
     }
 
-    fn copy(&self, from: &mut impl Read, to: &mut File) -> io::Result<u64> {
-        let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    fn copy(&mut self, from: &mut impl Read, to: &mut File) -> io::Result<u64> {
         let mut total = 0u64;
         loop {
-            if self.stop_if_cancelled().is_err() {
-                return Err(io::ErrorKind::Interrupted.into());
-            }
-            let n = from.read(&mut buffer)?;
+            self.stop_if_cancelled().map_err(io::Error::other)?;
+            let n = match from.read(&mut self.buffer) {
+                Ok(n) => n,
+                // The system asks to try again.
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
             if n == 0 {
                 return Ok(total);
             }
-            to.write_all(&buffer[..n])?;
+            to.write_all(&self.buffer[..n])?;
             total += n as u64;
         }
     }
@@ -414,9 +426,28 @@ impl Unpacker {
     }
 }
 
-/// Windows treats `a:b` as a hidden stream of the file `a`, and rejects the other characters.
 fn is_unusable_name(name: &str) -> bool {
-    cfg!(windows) && name.contains(['<', '>', ':', '"', '|', '?', '*'])
+    cfg!(windows) && is_unusable_on_windows(name)
+}
+
+/// Windows treats `a:b` as a hidden stream of the file `a`, removes a dot or space at the end, opens
+/// a device for names such as `NUL.txt`, and rejects the other characters.
+fn is_unusable_on_windows(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let is_device = ["CON", "PRN", "AUX", "NUL"]
+        .iter()
+        .any(|device| stem.eq_ignore_ascii_case(device))
+        || stem
+            .get(..3)
+            .is_some_and(|s| s.eq_ignore_ascii_case("COM") || s.eq_ignore_ascii_case("LPT"))
+            && matches!(
+                &stem[3..],
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+            );
+    is_device
+        || name.ends_with(['.', ' '])
+        || name.contains(['<', '>', ':', '"', '|', '?', '*'])
+        || name.chars().any(|c| c.is_ascii_control())
 }
 
 fn set_mode(path: &Path, mode: u32) {
@@ -453,6 +484,48 @@ mod tests {
     use tempfile::tempdir;
 
     use super::*;
+
+    #[test]
+    fn names_that_windows_cannot_store_are_refused() {
+        for name in [
+            "NUL", "nul.txt", "Com1", "LPT9.log", "a.", "a ", "a:b", "a\u{1}",
+        ] {
+            assert!(is_unusable_on_windows(name), "{name}");
+        }
+        for name in [
+            "null",
+            "COM",
+            "COM10",
+            "console.txt",
+            ".env",
+            "a.b",
+            "Äpfel",
+        ] {
+            assert!(!is_unusable_on_windows(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_repeated() {
+        struct Shaky(u8);
+        impl Read for Shaky {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.0 += 1;
+                match self.0 {
+                    1 => Err(io::ErrorKind::Interrupted.into()),
+                    2 => {
+                        buf[0] = b'x';
+                        Ok(1)
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+        let dir = tempdir().unwrap();
+        let mut unpacker = Unpacker::new(dir.path().to_path_buf(), None);
+        let mut out = File::create(dir.path().join("x")).unwrap();
+        assert_eq!(unpacker.copy(&mut Shaky(0), &mut out).unwrap(), 1);
+    }
 
     fn entry(path: &str, kind: EntryKind, size: u64) -> IndexEntry {
         IndexEntry {

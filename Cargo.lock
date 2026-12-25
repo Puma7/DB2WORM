@@ -863,6 +863,7 @@ dependencies = [
  "db2worm-watch",
  "hex",
  "iana-time-zone",
+ "libc",
  "reqwest",
  "ring",
  "rusqlite",

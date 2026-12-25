@@ -415,8 +415,7 @@ pub struct JobOptionsConfig {
 
 impl JobOptionsConfig {
     /// The second copy this job writes, if it has a folder for it.
-    #[must_use]
-    pub fn local_copy_target(&self) -> Option<crate::pipeline::LocalCopyTarget> {
+    fn local_copy_target(&self) -> Option<crate::pipeline::LocalCopyTarget> {
         let root = self
             .local_backup_copy_dir
             .clone()
@@ -430,6 +429,7 @@ impl JobOptionsConfig {
             content: self.local_copy_content,
             only_on_failure: self.local_copy_only_on_failure,
             verify_after_write: self.local_copy_verify,
+            full_max_age_hours: None,
         })
     }
 }
@@ -506,6 +506,17 @@ pub struct BackupJobConfig {
 }
 
 impl BackupJobConfig {
+    /// The second copy this job writes, if it has a folder for it.
+    #[must_use]
+    pub fn local_copy_target(&self) -> Option<crate::pipeline::LocalCopyTarget> {
+        self.options
+            .local_copy_target()
+            .map(|target| crate::pipeline::LocalCopyTarget {
+                full_max_age_hours: Some(self.schedule.full_max_age_hours()),
+                ..target
+            })
+    }
+
     /// Whether DIFF and LOG runs have anything to do: only SQL Server has them, and its system
     /// databases get FULL backups only.
     #[must_use]
@@ -522,6 +533,29 @@ impl BackupJobConfig {
             && selected.peek().is_some()
             && selected.all(|name| is_system_database(DatabaseEngine::MsSql, name));
         !is_postgres && !has_only_system_databases
+    }
+
+    /// When `action` really runs next. The schedule alone also names DIFF and LOG runs that a job
+    /// for PostgreSQL never has.
+    #[must_use]
+    pub fn next_run(
+        &self,
+        cfg: &DaemonConfig,
+        action: ScheduledAction,
+        after: DateTime<Utc>,
+    ) -> Option<DateTime<Utc>> {
+        if matches!(action, ScheduledAction::Diff | ScheduledAction::Log)
+            && !self.takes_diff_and_log(cfg)
+        {
+            return None;
+        }
+        crate::schedule_clock::next_job_run(
+            &self.schedule,
+            cfg.mode,
+            action,
+            cfg.schedule_clock(),
+            after,
+        )
     }
 }
 
@@ -849,8 +883,15 @@ pub fn due_job_actions_at(
     actions
 }
 
+/// A weekly or monthly FULL is made up even after a longer pause, because the next one is far away.
+pub(crate) const MISSED_FULL_DAYS: i64 = 31;
+/// How late the scheduler may look, for example under high load, without losing a run.
+pub(crate) const LATE_CHECK_MINUTES: i64 = 5;
+
 /// Evaluates coalesced scheduled actions across `(after_exclusive_utc, through_inclusive_utc]`.
-/// When `run_missed_backups` is `false`, evaluates only `through_inclusive_utc`.
+///
+/// DIFF, LOG and restore tests count for a day, a FULL for [`MISSED_FULL_DAYS`]. When
+/// `run_missed_backups` is `false`, only the last [`LATE_CHECK_MINUTES`] count.
 #[must_use]
 pub fn due_job_actions_in_range(
     sched: &JobScheduleConfig,
@@ -866,12 +907,24 @@ pub fn due_job_actions_in_range(
     if end_min <= prev_min {
         return Vec::new();
     }
-    if !sched.run_missed_backups {
-        return due_job_actions_at(sched, mode, through_inclusive_utc);
-    }
     let start_min = prev_min + 1;
-    let capped_start = start_min.max(end_min - 1439);
     let mut actions = Vec::new();
+    let capped_start = if sched.run_missed_backups {
+        let full = match mode {
+            OperatingMode::Test => ScheduledAction::FullCopyOnly,
+            OperatingMode::Production => ScheduledAction::FullRegular,
+        };
+        let since = after_exclusive_utc
+            .max(through_inclusive_utc - chrono::Duration::days(MISSED_FULL_DAYS));
+        if next_job_action_after(sched, mode, full, since)
+            .is_some_and(|due| due <= through_inclusive_utc)
+        {
+            actions.push(full);
+        }
+        start_min.max(end_min - 1439)
+    } else {
+        start_min.max(end_min - LATE_CHECK_MINUTES + 1)
+    };
     for m in capped_start..=end_min {
         if let Some(ts) = DateTime::<Utc>::from_timestamp(m * 60, 0) {
             for act in due_job_actions_at(sched, mode, ts) {
@@ -882,6 +935,32 @@ pub fn due_job_actions_in_range(
         }
     }
     actions
+}
+
+impl JobScheduleConfig {
+    /// How old the newest FULL of a healthy job can get: the longest pause in its schedule and a day
+    /// for a run that failed, but at least two days.
+    #[must_use]
+    pub fn full_max_age_hours(&self) -> i64 {
+        // Enough to see every pause of a schedule by weekdays or by days of the month.
+        const RUNS: usize = 8;
+        let next = |after: &DateTime<Utc>| {
+            next_job_action_after(
+                self,
+                OperatingMode::Production,
+                ScheduledAction::FullRegular,
+                *after,
+            )
+        };
+        let runs: Vec<DateTime<Utc>> = std::iter::successors(next(&Utc::now()), next)
+            .take(RUNS)
+            .collect();
+        runs.windows(2)
+            .map(|pair| (pair[1] - pair[0]).num_hours() + 24)
+            .max()
+            .unwrap_or(0)
+            .max(db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS)
+    }
 }
 
 /// Computes the next scheduled UTC timestamp strictly after `after_utc` for `target` (searches up to 366 days).
@@ -2739,6 +2818,19 @@ mod tests {
 
     fn utc(y: i32, mo: u32, d: u32, h: u32, m: u32) -> DateTime<Utc> {
         Utc.with_ymd_and_hms(y, mo, d, h, m, 0).unwrap()
+    }
+
+    #[test]
+    fn a_healthy_full_can_be_as_old_as_the_longest_pause_in_the_schedule() {
+        let age = |change: fn(&mut JobScheduleConfig)| {
+            let mut schedule = JobScheduleConfig::default();
+            change(&mut schedule);
+            schedule.full_max_age_hours()
+        };
+        assert_eq!(age(|_| ()), 48);
+        assert_eq!(age(|s| s.full_interval_hours = 168), 192);
+        assert_eq!(age(|s| s.run_weekdays = vec![7]), 192);
+        assert_eq!(age(|s| s.run_weekdays = vec![1, 2, 3, 4, 5]), 96);
     }
 
     #[test]

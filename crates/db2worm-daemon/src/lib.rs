@@ -1186,8 +1186,20 @@ impl CommandRun {
         kind: run_profile::RunKind,
         name: Option<String>,
     ) -> Self {
-        let recorder = RunRecorder::start(action, kind, None, name.clone());
-        let mut status = BackgroundJobStatus::new_queued(op_id, action, None, name, false);
+        Self::start_job(op_id, action, kind, None, name)
+    }
+
+    /// Like [`Self::start`], for a backup job: its pages find the run by the ID.
+    #[must_use]
+    pub fn start_job(
+        op_id: OperationId,
+        action: ScheduledAction,
+        kind: run_profile::RunKind,
+        id: Option<String>,
+        name: Option<String>,
+    ) -> Self {
+        let recorder = RunRecorder::start(action, kind, id.clone(), name.clone());
+        let mut status = BackgroundJobStatus::new_queued(op_id, action, id, name, false);
         status.recorder = Some(Arc::clone(&recorder));
         Self {
             jobs: Arc::new(Mutex::new(HashMap::from([(op_id.to_string(), status)]))),
@@ -3138,7 +3150,8 @@ pub fn validate_bind_addr_for_profile(
 }
 
 const SCHEDULER_WATERMARK_FILE: &str = "scheduler_watermark.json";
-const SCHEDULER_CATCHUP_MAX_HOURS: i64 = 24;
+/// The schedule itself decides how far back each kind of backup is made up.
+const SCHEDULER_CATCHUP_MAX_DAYS: i64 = jobs::MISSED_FULL_DAYS;
 
 /// A smaller backward clock step pauses the scheduler until the clock has caught up, which avoids
 /// duplicate runs. After a larger one, a few repeated backups are better than hours without any.
@@ -3310,7 +3323,7 @@ pub(crate) fn load_scheduler_watermark(
             return None;
         }
     };
-    let min_allowed = now - chrono::Duration::hours(SCHEDULER_CATCHUP_MAX_HOURS);
+    let min_allowed = now - chrono::Duration::days(SCHEDULER_CATCHUP_MAX_DAYS);
     if parsed.last_evaluated_utc <= now {
         Some(parsed.last_evaluated_utc.max(min_allowed))
     } else {
@@ -3858,11 +3871,10 @@ mod watermark_tests {
         let loaded = load_scheduler_watermark(dir.path(), now).unwrap();
         assert_eq!(loaded, two_hours_ago);
 
-        // Downtime longer than 24h must cap catch-up lookback to now - 24h (#67).
-        let five_days_ago = now - chrono::Duration::days(5);
-        save_scheduler_watermark(dir.path(), five_days_ago).unwrap();
+        // A long pause counts for a month at most (#67).
+        save_scheduler_watermark(dir.path(), now - chrono::Duration::days(90)).unwrap();
         let capped = load_scheduler_watermark(dir.path(), now).unwrap();
-        assert_eq!(capped, now - chrono::Duration::hours(24));
+        assert_eq!(capped, now - chrono::Duration::days(31));
 
         // Corrupt JSON recovers safely to None.
         std::fs::write(dir.path().join(SCHEDULER_WATERMARK_FILE), b"{corrupt").unwrap();

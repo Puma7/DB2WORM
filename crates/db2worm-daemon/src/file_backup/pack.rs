@@ -231,7 +231,7 @@ impl TarWriter {
             written.map_err(|err| PackError::Fatal(err.into()))?;
             return Ok(entry);
         }
-        let file = File::open(&found.source).map_err(PackError::Source)?;
+        let file = open_scanned(&found.source).map_err(PackError::Source)?;
         let meta = file.metadata().map_err(PackError::Source)?;
         // Taken before reading: a change during the backup then counts as new in the next one.
         entry.size = meta.len();
@@ -285,6 +285,41 @@ impl TarWriter {
         out.flush()?;
         Ok(out.get_ref().metadata()?.len())
     }
+}
+
+/// Opens a file that the scan found. Who may write to the folder could have replaced it, or a folder
+/// above it, meanwhile: with a link to a file that only the service may read, or with a pipe that
+/// blocks forever.
+fn open_scanned(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() || !is_still_at(&file, path)? {
+        return Err(io::Error::other(
+            "it was replaced or moved during the backup",
+        ));
+    }
+    Ok(file)
+}
+
+/// Whether `path`, which had no links in it, still leads to `file` itself.
+#[cfg(target_os = "linux")]
+fn is_still_at(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    match std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
+        Ok(opened) => Ok(opened == path),
+        Err(_) => Ok(std::fs::canonicalize(path)? == path),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn is_still_at(_file: &File, path: &Path) -> io::Result<bool> {
+    Ok(!std::fs::symlink_metadata(path)?.is_symlink())
 }
 
 /// The name inside the archive, exactly as the system has it.

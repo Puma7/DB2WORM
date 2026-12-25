@@ -93,6 +93,8 @@ pub struct PipelineExecutionOptions {
     /// Optional observed network data-plane path label (e.g. `Direct (203.0.113.25:41641)` or
     /// `DERP Relay (fra)`) recorded into `backup.complete` audit logs for instant diagnostics.
     pub network_path_label: Option<String>,
+    /// Old backups are only removed if the newest regular FULL is not older than this.
+    pub full_max_age_hours: i64,
 }
 
 impl Default for PipelineExecutionOptions {
@@ -115,6 +117,7 @@ impl Default for PipelineExecutionOptions {
             lzlab: None,
             override_stuck_part_breaker: false,
             network_path_label: None,
+            full_max_age_hours: db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS,
         }
     }
 }
@@ -1641,7 +1644,7 @@ pub async fn execute_backup_pipeline_with_options(
         let policy = RetentionPolicy {
             retention_days: cfg.storage.retention_days,
             worm_lock_days: cfg.storage.worm_lock_days,
-            require_fresh_full_hours: 48,
+            require_fresh_full_hours: opts.full_max_age_hours,
         };
         let ret_plan = plan_retention(&all_manifests, &policy, Utc::now());
         retention_aborted_no_fresh_full = ret_plan.aborted_no_fresh_full;
@@ -1649,15 +1652,16 @@ pub async fn execute_backup_pipeline_with_options(
             warn!(
                 operation_id = %op_id,
                 db = %manifest.database_name,
-                "Retention cleanup skipped for regular backups: no fresh regular FULL within 48h (#67)"
+                max_age_hours = opts.full_max_age_hours,
+                "Retention cleanup skipped for regular backups: no fresh regular FULL (#67)"
             );
             if let Ok(cat) = catalog.lock() {
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
                     "retention.skipped",
                     format!(
-                        "{}: retention deferred for regular chain (no fresh regular FULL within 48h)",
-                        manifest.database_name
+                        "{}: retention deferred for regular chain (no fresh regular FULL within {}h)",
+                        manifest.database_name, opts.full_max_age_hours
                     ),
                 ));
             }

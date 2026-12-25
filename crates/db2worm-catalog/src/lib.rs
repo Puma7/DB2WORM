@@ -2094,7 +2094,10 @@ mod tests {
 
         // Lightweight SQL forecast samples, single-transaction batch insert & pruning (#104)
         let samples = store
-            .list_forecast_samples_since((now - Duration::days(FORECAST_WINDOW_DAYS)).timestamp())
+            .list_forecast_samples_since(
+                (now - Duration::days(FORECAST_WINDOW_DAYS)).timestamp(),
+                None,
+            )
             .unwrap();
         assert_eq!(samples.len(), 42);
         let f_sql = compute_storage_forecast_from_samples(&samples, 15 * GIB, 100 * GIB, 35, now);
@@ -3324,7 +3327,7 @@ mod tests {
         let (_, _, stamp_bytes) = store.active_catalog_stamp().unwrap();
         assert_eq!(stamp_bytes, 1250);
         let samples = store
-            .list_forecast_samples_since((now - Duration::days(1)).timestamp())
+            .list_forecast_samples_since((now - Duration::days(1)).timestamp(), None)
             .unwrap();
         assert_eq!(samples.len(), 1);
         assert_eq!(samples[0].1, 1250);

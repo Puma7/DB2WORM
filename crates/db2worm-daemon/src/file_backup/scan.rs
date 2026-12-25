@@ -112,6 +112,7 @@ pub(super) fn scan(
         }
         // Nothing at all, so not only because of the exclusions.
         let is_empty = std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none());
+        let known = result.found.len();
         walk(root, in_archive.clone(), &own, &rules, &mut result, cancel)?;
         let had_files = base.is_some_and(|b| {
             b.entries
@@ -119,7 +120,9 @@ pub(super) fn scan(
                 .any(|e| e.kind == EntryKind::File && is_below(&e.path, &in_archive))
         });
         if is_empty && had_files {
-            // Typical for a drive that is not connected: only its empty mount point is left.
+            // Typical for a drive that is not connected: only its empty mount point is left. The
+            // folder itself comes from the base then, like all below it.
+            result.found.truncate(known);
             result.add_unreadable(
                 folder,
                 &in_archive,

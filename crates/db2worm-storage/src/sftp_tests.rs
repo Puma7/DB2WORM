@@ -902,3 +902,24 @@ async fn unreachable_or_foreign_servers_give_a_clear_error() {
         Err(StorageError::Sftp(_))
     ));
 }
+
+#[tokio::test]
+async fn connecting_does_not_wait_for_the_end_of_an_outage() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = TestServer::start(Behavior::new()).await;
+    let mut cfg = server.config();
+    cfg.port = listener.local_addr().unwrap().port();
+    drop(listener);
+    let started = Instant::now();
+    assert!(SftpStorageBackend::connect(&cfg).await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn folders_are_looked_up_from_the_inside_out() {
+    let paths = |full| super::parent_paths(full).collect::<Vec<_>>();
+    assert_eq!(paths("/a/b/c"), ["/a/b/c", "/a/b", "/a"]);
+    assert_eq!(paths("a/b"), ["a/b", "a"]);
+    assert_eq!(paths("//a//b/"), ["//a//b", "//a"]);
+    assert!(paths("/").is_empty());
+}

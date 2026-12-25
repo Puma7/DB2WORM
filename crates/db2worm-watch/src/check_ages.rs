@@ -43,6 +43,11 @@ impl CheckAges {
             .or_insert(verified_at_epoch);
     }
 
+    /// Whether the file changed since its last check or was never checked.
+    pub(crate) fn is_waiting(&self, key: &str) -> bool {
+        self.waiting_since.contains_key(key)
+    }
+
     /// Compares the last check of every file with the limit, at the end of an audit. `checked_at`
     /// gives the time of the last check from the cache, `seen` holds the keys that still exist.
     pub(crate) fn summarize(

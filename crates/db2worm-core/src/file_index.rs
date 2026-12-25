@@ -149,15 +149,14 @@ pub fn is_at_or_below(path: &str, folder: &str) -> bool {
     if folder.is_empty() {
         return true;
     }
-    let Some(head) = path.get(..folder.len()) else {
-        return false;
-    };
-    let is_same = if is_windows_archive_path(folder) {
-        head.to_lowercase() == folder.to_lowercase()
-    } else {
-        head == folder
-    };
-    is_same && matches!(path.as_bytes().get(folder.len()), None | Some(b'/'))
+    let ignores_case = is_windows_archive_path(folder);
+    let mut parts = path.split('/');
+    folder.split('/').all(|expected| {
+        parts.next().is_some_and(|part| {
+            // Whole names: upper and lower case of a letter can differ in length.
+            part == expected || (ignores_case && part.to_lowercase() == expected.to_lowercase())
+        })
+    })
 }
 
 /// Name of the tar file inside the archive. For a DIFF it names the FULL that it builds on, so that
@@ -173,6 +172,15 @@ pub fn tar_file_name(job_id: &str, base: Option<BackupId>) -> String {
 const DIFF_MARK: &str = "_DIFF_";
 const TAR_SUFFIX: &str = ".tar";
 
+/// The id of the FULL that the DIFF `of` was made from, as [`tar_file_name`] wrote it.
+#[must_use]
+pub fn base_id_of_diff(of: &BackupManifest) -> Option<&str> {
+    of.original_file_name
+        .strip_suffix(TAR_SUFFIX)
+        .and_then(|name| name.rsplit_once(DIFF_MARK))
+        .map(|(_, id)| id)
+}
+
 /// The FULL that is needed to restore the file backup `of`: itself, or the one that a DIFF builds on.
 /// `None` when it is missing.
 #[must_use]
@@ -186,12 +194,7 @@ pub fn full_for<'a>(
     if of.backup_kind == BackupKind::Full {
         return fulls.find(|m| m.backup_id == of.backup_id);
     }
-    let base = of
-        .original_file_name
-        .strip_suffix(TAR_SUFFIX)
-        .and_then(|name| name.rsplit_once(DIFF_MARK))
-        .map(|(_, id)| id);
-    match base {
+    match base_id_of_diff(of) {
         Some(id) => fulls.find(|m| m.backup_id.to_string() == id),
         None => fulls
             .filter(|m| m.created_at_utc < of.created_at_utc)
@@ -261,6 +264,10 @@ mod tests {
         assert!(!is_at_or_below("srv/ab", "srv/a"));
         assert!(is_at_or_below("D/Images/x", "D/images"));
         assert!(is_at_or_below("UNC/nas/A", "UNC/NAS/a"));
+        // `ẞ` has three bytes, `ß` two.
+        assert!(is_at_or_below("D/Straße/x", "D/STRAẞE"));
+        assert!(is_at_or_below("D/STRAẞE/x", "D/straße"));
+        assert!(!is_at_or_below("D", "D/a"));
         for (path, folder) in [("srv/A", "srv/a"), ("Srv/A", "Srv/a"), ("s/A", "s/a")] {
             assert!(!is_at_or_below(path, folder), "{path}");
         }

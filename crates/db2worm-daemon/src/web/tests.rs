@@ -2232,6 +2232,7 @@ async fn metrics_recovery_sheet_and_restore_chains_enforce_auth_and_redact_secre
         ..Default::default()
     };
     cfg.server.server_name = "DR-<Prod>&01".to_string();
+    cfg.storage.target_id = "nas".to_string();
     cfg.storage.smb_unc = Some(r"\\100.64.0.10\worm".to_string());
     cfg.storage.smb_username = Some("db2worm".to_string());
     cfg.storage.worm_lock_days = 30;

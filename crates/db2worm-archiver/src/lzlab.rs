@@ -10,7 +10,7 @@ use db2worm_core::{
     LZLAB_MAX_ZSTD_LEVEL, LZLAB_MIN_RECOMMEND_BLOCKS, LZLAB_MIN_ZSTD_LEVEL, LzLabArchiveVariant,
     LzLabCodec, LzLabProfile, OperationId, SecretString, Sha256StreamHasher, atomic_replace_file,
     available_space_bytes, is_valid_lzlab_parity_k, is_valid_sha256_hex, sha256_file,
-    sha256_file_until, sha256_file_with_cancel,
+    sha256_file_until,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -958,6 +958,15 @@ impl StopOnDrop {
     fn stop(&self) {
         self.0.store(true, Ordering::Release);
     }
+
+    /// Whether a blocking thread has to end: after `stop` or when the user cancelled.
+    fn condition(&self, hooks: &ArchiveProgressHooks<'_>) -> impl Fn() -> bool + Send + 'static {
+        let (cancel, stop) = (hooks.cancel_flag.clone(), Arc::clone(&self.0));
+        move || {
+            stop.load(Ordering::Acquire)
+                || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+        }
+    }
 }
 
 impl Drop for StopOnDrop {
@@ -1379,6 +1388,7 @@ impl LzLabArchiver {
         validate_parity_k(parity_k)?;
         let (_, caps) = self.probe_capabilities().await?;
         check_pack_capabilities(profile, codec, &caps)?;
+        check_encryption(encrypted, &caps)?;
         self.fit_pack_threads(
             &caps,
             profile,
@@ -1772,11 +1782,23 @@ impl LzLabArchiver {
 
         // Comparing the reported hashes with our own binds the result of LZLab to these files.
         let hash_pair = async {
-            let archive = hash_file_with_cancel(job.lzl, hooks);
-            let sidecar = hash_file_with_cancel(job.lzr, hooks);
+            let stop = StopOnDrop::default();
+            let hash = async |path: &Path| {
+                let result = hash_file_until(path, hooks, &stop).await;
+                if result.is_err() {
+                    stop.stop();
+                }
+                result
+            };
+            let (archive, sidecar) = (hash(job.lzl), hash(job.lzr));
             let ((archive_sha256, archive_bytes), (sidecar_sha256, sidecar_bytes)) = if side_by_side
             {
-                tokio::try_join!(archive, sidecar)?
+                // Waits for both, so that no thread still reads a file that is removed next.
+                match tokio::join!(archive, sidecar) {
+                    // The second error may only say that this one was stopped.
+                    (Err(LzLabError::Cancelled), Err(err)) => return Err(err),
+                    (archive, sidecar) => (archive?, sidecar?),
+                }
             } else {
                 (archive.await?, sidecar.await?)
             };
@@ -1879,8 +1901,13 @@ impl LzLabArchiver {
         } else {
             usize::from(job.threads)
         };
+        let has_failed = &AtomicBool::new(false);
         futures_util::stream::iter(reopened_ranges(job.source_bytes, &packed.archive_sha256))
             .map(|(offset, length)| async move {
+                // One error decides already, for example a full disk: start no further part.
+                if has_failed.load(Ordering::Acquire) {
+                    return Ok(());
+                }
                 let part = build_temp_lzlab_path(job.lzl, "part");
                 let result = self
                     .compare_range(
@@ -1895,10 +1922,13 @@ impl LzLabArchiver {
                     )
                     .await;
                 remove_file_with_retry(&part).await;
+                if result.is_err() {
+                    has_failed.store(true, Ordering::Release);
+                }
                 result
             })
             .buffered(at_once)
-            // An error does not stop the other parts, because a killed LZLab leaves a
+            // An error does not stop the parts that run already, because a killed LZLab leaves a
             // temporary file behind.
             .fold(Ok(()), |first, result| async { first.and(result) })
             .await
@@ -2486,9 +2516,7 @@ impl LzLabArchiver {
         let audit_threads = self.audit_threads_for_caps(&caps)?;
         let decode_threads = self.check_decode_threads_for_caps(&caps)?;
 
-        if let Some(parent) = output_file.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
+        create_parent_dir(output_file).await?;
         let tmp_out = build_temp_lzlab_path(output_file, "unpacked");
         let _ = tokio::fs::remove_file(&tmp_out).await;
 
@@ -2674,9 +2702,7 @@ impl LzLabArchiver {
         let (_, caps) = self.probe_capabilities().await?;
         let audit_threads = self.audit_threads_for_caps(&caps)?;
 
-        if let Some(parent) = output_repaired.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
+        create_parent_dir(output_repaired).await?;
         let tmp_repaired = build_temp_lzlab_path(output_repaired, "repaired");
         let _ = tokio::fs::remove_file(&tmp_repaired).await;
 
@@ -3362,7 +3388,11 @@ fn check_password(
     {
         return Err(LzLabError::InvalidPassword);
     }
-    if !caps.supports_encryption() {
+    check_encryption(true, caps)
+}
+
+fn check_encryption(encrypted: bool, caps: &LzLabCapabilities) -> Result<(), LzLabError> {
+    if encrypted && !caps.supports_encryption() {
         return Err(LzLabError::ContractMismatch(format!(
             "encrypted .lzl archives need LZLab 0.9.0+ (found v{}); use the LZLab program that ships with DB2WORM",
             caps.version
@@ -3627,10 +3657,7 @@ async fn hash_source(
     stop: &StopOnDrop,
 ) -> Result<String, LzLabError> {
     let path = job.source.to_path_buf();
-    let (cancel, stop) = (hooks.cancel_flag.clone(), Arc::clone(&stop.0));
-    let is_stopped = move || {
-        stop.load(Ordering::Acquire) || cancel.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
-    };
+    let is_stopped = stop.condition(hooks);
     let (sha256, bytes) = tokio::task::spawn_blocking(move || sha256_file_until(&path, is_stopped))
         .await
         .map_err(|e| LzLabError::ProcessIo(std::io::Error::other(e.to_string())))??
@@ -3682,13 +3709,30 @@ fn check_pair_on_disk(
     }
 }
 
+/// A plain file name such as `repaired.7z` has the empty path as parent, which cannot be created.
+async fn create_parent_dir(file: &Path) -> std::io::Result<()> {
+    match file.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => tokio::fs::create_dir_all(dir).await,
+        None => Ok(()),
+    }
+}
+
 async fn hash_file_with_cancel(
     path: &Path,
     hooks: &ArchiveProgressHooks<'_>,
 ) -> Result<(String, u64), LzLabError> {
+    hash_file_until(path, hooks, &StopOnDrop::default()).await
+}
+
+/// Also ends when `stop` is dropped, so that no thread keeps the file open after an error.
+async fn hash_file_until(
+    path: &Path,
+    hooks: &ArchiveProgressHooks<'_>,
+    stop: &StopOnDrop,
+) -> Result<(String, u64), LzLabError> {
     let p = path.to_path_buf();
-    let cancel = hooks.cancel_flag.clone();
-    match tokio::task::spawn_blocking(move || sha256_file_with_cancel(&p, cancel.as_deref()))
+    let is_stopped = stop.condition(hooks);
+    match tokio::task::spawn_blocking(move || sha256_file_until(&p, is_stopped))
         .await
         .map_err(|e| LzLabError::ProcessIo(std::io::Error::other(e.to_string())))?
     {

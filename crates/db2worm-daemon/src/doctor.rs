@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -33,7 +34,7 @@ use crate::jobs::{
 use crate::pipeline::{
     check_network_gate, effective_smb_require_encryption, open_configured_storage_interactive,
 };
-use crate::schedule_clock::{next_job_run, next_run};
+use crate::schedule_clock::next_run;
 use crate::scheduler::ScheduledAction;
 use crate::secrets::{ADMIN_TOKEN_VAULT_KEY, SecretVault, vault_file_path};
 
@@ -213,6 +214,7 @@ pub async fn run_doctor_with_options(
     let is_hotspare = cfg.server.role == ServerRole::Hotspare;
     let enabled_legacy_dbs = cfg.databases.iter().filter(|d| d.enabled).count();
     let enabled_jobs = cfg.jobs.iter().filter(|j| j.enabled).count();
+    let enabled_file_jobs = cfg.file_jobs.iter().filter(|j| j.enabled).count();
     let enabled_restore_tasks = cfg.restore_tasks.iter().filter(|t| t.enabled).count();
     match cfg.validate() {
         Ok(()) if is_hotspare && enabled_restore_tasks == 0 => checks.push(DoctorCheck {
@@ -223,16 +225,22 @@ pub async fn run_doctor_with_options(
                 cfg.mode
             ),
         }),
-        Ok(()) if enabled_legacy_dbs > 0 || enabled_jobs > 0 || enabled_restore_tasks > 0 => {
+        Ok(())
+            if enabled_legacy_dbs > 0
+                || enabled_jobs > 0
+                || enabled_file_jobs > 0
+                || enabled_restore_tasks > 0 =>
+        {
             checks.push(DoctorCheck {
                 name: "config".to_string(),
                 status: CheckStatus::Ok,
                 detail: format!(
-                    "Valid (role={}, {:?} mode, {} enabled database(s), {} enabled job(s), {} restore task(s), {} connection(s))",
+                    "Valid (role={}, {:?} mode, {} enabled database(s), {} enabled job(s), {} file job(s), {} restore task(s), {} connection(s))",
                     cfg.server.role.as_str(),
                     cfg.mode,
                     enabled_legacy_dbs,
                     enabled_jobs,
+                    enabled_file_jobs,
                     enabled_restore_tasks,
                     cfg.connections.iter().filter(|c| c.enabled).count()
                 ),
@@ -242,7 +250,7 @@ pub async fn run_doctor_with_options(
             name: "config".to_string(),
             status: CheckStatus::Warn,
             detail: format!(
-                "Valid (role={}, {:?} mode), but 0 enabled databases under [[databases]], 0 enabled jobs under [[jobs]], and 0 enabled [[restore_tasks]]",
+                "Valid (role={}, {:?} mode), but 0 enabled databases under [[databases]], 0 enabled jobs under [[jobs]] or [[file_jobs]], and 0 enabled [[restore_tasks]]",
                 cfg.server.role.as_str(),
                 cfg.mode
             ),
@@ -310,7 +318,7 @@ pub async fn run_doctor_with_options(
 
     for job in cfg.jobs.iter().filter(|j| j.enabled) {
         let fmt_job_next = |act: ScheduledAction| -> String {
-            next_job_run(&job.schedule, cfg.mode, act, cfg.schedule_clock(), now)
+            job.next_run(cfg, act, now)
                 .map_or_else(|| "none".to_string(), |t| clock.minute(t))
         };
         let jf = fmt_job_next(full_action);
@@ -326,7 +334,10 @@ pub async fn run_doctor_with_options(
             .is_some_and(|c| c.enabled);
         let status = if !conn_enabled
             || jf == "none"
-            || (cfg.mode == OperatingMode::Production && job.schedule.log_enabled && jl == "none")
+            || (cfg.mode == OperatingMode::Production
+                && job.schedule.log_enabled
+                && job.takes_diff_and_log(cfg)
+                && jl == "none")
         {
             CheckStatus::Fail
         } else {
@@ -342,6 +353,22 @@ pub async fn run_doctor_with_options(
             status,
             detail: format!(
                 "Next runs — FULL: {jf}, DIFF: {jd}, LOG: {jl}, RestoreTest: {jrt} ({rt_target}){conn_note}"
+            ),
+        });
+    }
+
+    for job in cfg.file_jobs.iter().filter(|j| j.enabled && !is_hotspare) {
+        let next = crate::file_jobs::next_run(job, cfg, now);
+        checks.push(DoctorCheck {
+            name: format!("file_job:{}", job.id),
+            status: if next.is_some() {
+                CheckStatus::Ok
+            } else {
+                CheckStatus::Fail
+            },
+            detail: format!(
+                "Next run: {}",
+                next.map_or_else(|| "none".to_string(), |t| clock.minute(t))
             ),
         });
     }
@@ -482,6 +509,8 @@ pub async fn run_doctor_with_options(
                     j.enabled
                         && j.compression.format == crate::jobs::ArchiveFormat::LzLab
                         && !j.compression.encrypt
+                }) || cfg.file_jobs.iter().any(|j| {
+                    j.enabled && j.format == crate::jobs::ArchiveFormat::LzLab && !j.encrypt
                 });
                 let mut fatal_errors = Vec::new();
                 for j in cfg.jobs.iter().filter(|j| {
@@ -534,6 +563,16 @@ pub async fn run_doctor_with_options(
                             j.name,
                             j.compression.lzlab_profile.as_str(),
                             report.capabilities.version
+                        ));
+                    }
+                }
+                for j in cfg.file_jobs.iter().filter(|j| {
+                    j.enabled && j.format == crate::jobs::ArchiveFormat::LzLab && j.encrypt
+                }) {
+                    if !report.capabilities.supports_encryption() {
+                        fatal_errors.push(format!(
+                            "file job '{}' is encrypted, but lzlab {} cannot encrypt (needs 0.9.0)",
+                            j.name, report.capabilities.version
                         ));
                     }
                 }
@@ -805,12 +844,12 @@ pub async fn run_doctor_with_options(
         {
             let cd = custom_dir.clone();
             let (write_err, space_res) = tokio::task::spawn_blocking(move || {
-                let w_err = std::fs::create_dir_all(&cd).err().or_else(|| {
-                    let probe_file = cd.join(format!(".doctor_{op_id}.tmp"));
-                    let r = std::fs::write(&probe_file, b"ok").err();
-                    let _ = std::fs::remove_file(&probe_file);
-                    r
-                });
+                if is_missing_folder(&cd) {
+                    return (None, None);
+                }
+                let probe_file = cd.join(format!(".doctor_{op_id}.tmp"));
+                let w_err = std::fs::write(&probe_file, b"ok").err();
+                let _ = std::fs::remove_file(&probe_file);
                 let s_res = if w_err.is_none() {
                     Some(check_available_space(&cd, min_req))
                 } else {
@@ -861,6 +900,12 @@ pub async fn run_doctor_with_options(
                         ),
                     }),
                 }
+            } else {
+                checks.push(DoctorCheck {
+                    name: format!("job_staging:{}", job.id),
+                    status: CheckStatus::Warn,
+                    detail: missing_folder_text("Custom staging", custom_dir),
+                });
             }
         }
     }
@@ -1106,10 +1151,10 @@ pub async fn run_doctor_with_options(
             missing.push(trimmed.to_string());
         }
     };
-    if cfg.encrypt_archives
-        && cfg.server.role != crate::jobs::ServerRole::Hotspare
-        && (enabled_legacy_dbs > 0 || enabled_jobs == 0)
-    {
+    let file_jobs_encrypt = !is_hotspare && cfg.file_jobs.iter().any(|j| j.enabled && j.encrypt);
+    let legacy_encrypts = cfg.encrypt_archives
+        && (enabled_legacy_dbs > 0 || (enabled_jobs == 0 && enabled_file_jobs == 0));
+    if !is_hotspare && (legacy_encrypts || file_jobs_encrypt) {
         check_env_missing("DB2WORM_7Z_PASSWORD", &mut missing_required_secrets);
     }
     for job in cfg.jobs.iter().filter(|j| j.enabled) {
@@ -1240,8 +1285,7 @@ pub async fn run_doctor_with_options(
 
     // 6b. Explicit encryption hygiene notice when backups run unencrypted (never a false secret Fail).
     let any_job_encrypts = cfg.jobs.iter().any(|j| j.enabled && j.compression.encrypt);
-    let legacy_encrypts = cfg.encrypt_archives && (enabled_legacy_dbs > 0 || enabled_jobs == 0);
-    if !is_hotspare && !any_job_encrypts && !legacy_encrypts {
+    if !is_hotspare && !any_job_encrypts && !legacy_encrypts && !file_jobs_encrypt {
         checks.push(DoctorCheck {
             name: "encryption_policy".to_string(),
             status: CheckStatus::Warn,
@@ -2362,6 +2406,24 @@ async fn check_all_non_system_job_target(
     }
 }
 
+/// Whether the folder could still be created. Below a file it cannot.
+fn is_missing_folder(folder: &Path) -> bool {
+    !folder.exists()
+        && folder
+            .ancestors()
+            .find(|dir| dir.exists())
+            .is_none_or(Path::is_dir)
+}
+
+/// The check does not create the folder: on a drive that is not connected it would end up on the
+/// system drive and look fine.
+fn missing_folder_text(label: &str, folder: &Path) -> String {
+    format!(
+        "{label} '{}' does not exist. Next step: if it is on another drive, connect the drive; otherwise nothing, the next backup creates the folder",
+        folder.display()
+    )
+}
+
 /// Whether the next full backup of each enabled job fits, and whether its copy folder is usable.
 fn check_job_space(cfg: &DaemonConfig, op_id: OperationId) -> Vec<DoctorCheck> {
     let cat_path = cfg.data_dir.join("catalog.db");
@@ -2391,11 +2453,15 @@ fn check_job_space(cfg: &DaemonConfig, op_id: OperationId) -> Vec<DoctorCheck> {
                 ),
             });
         }
-        if let Some(target) = job.options.local_copy_target() {
+        if let Some(target) = job.local_copy_target() {
             let root = target.root.display();
             let probe_file = target.root.join(format!(".doctor_{op_id}.tmp"));
-            let written = std::fs::create_dir_all(&target.root)
-                .and_then(|()| std::fs::write(&probe_file, b"ok"));
+            let is_missing = is_missing_folder(&target.root);
+            let written = if is_missing {
+                Ok(())
+            } else {
+                std::fs::write(&probe_file, b"ok")
+            };
             let _ = std::fs::remove_file(&probe_file);
             let conflict = crate::pipeline::local_copy_folder_conflict(
                 cfg,
@@ -2420,6 +2486,11 @@ fn check_job_space(cfg: &DaemonConfig, op_id: OperationId) -> Vec<DoctorCheck> {
                     format!(
                         "Copy folder '{root}' belongs to {service}, but the job does not encrypt, so the databases are readable in the cloud. Next step: switch on encryption or choose another folder"
                     ),
+                )
+            } else if is_missing {
+                (
+                    CheckStatus::Warn,
+                    missing_folder_text("Copy folder", &target.root),
                 )
             } else {
                 (CheckStatus::Ok, format!("Copy folder '{root}' is writable"))
@@ -3107,6 +3178,7 @@ mod tests {
         cfg.jobs.push(job);
         assert!(check_job_space(&cfg, OperationId::new()).is_empty());
 
+        std::fs::create_dir(dir.path().join("copies")).unwrap();
         cfg.server.min_free_disk_gb = 0;
         for (size, status) in [(1, CheckStatus::Ok), (1_000_000, CheckStatus::Warn)] {
             cfg.jobs[0].estimated_db_size_gb = Some(size);
@@ -3116,6 +3188,7 @@ mod tests {
         }
         for (folder, status, text) in [
             ("copies", CheckStatus::Ok, "is writable"),
+            ("unplugged/copies", CheckStatus::Warn, "does not exist"),
             ("OneDrive", CheckStatus::Warn, "does not encrypt"),
             ("nas/x", CheckStatus::Fail, "inside the backup storage"),
             ("file/x", CheckStatus::Fail, "not writable"),
@@ -3125,6 +3198,7 @@ mod tests {
             assert_eq!(checks[1].status, status, "{}", checks[1].detail);
             assert!(checks[1].detail.contains(text), "{}", checks[1].detail);
         }
+        assert!(!dir.path().join("unplugged").exists());
     }
 
     #[tokio::test]

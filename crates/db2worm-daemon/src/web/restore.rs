@@ -764,7 +764,7 @@ pub(super) async fn render_standby_page(
             default_worm_subdir: cfg.storage.subdir.clone(),
             setup_facts: if cfg.server.role == ServerRole::Backup
                 && cfg.restore_tasks.is_empty()
-                && !cfg.is_unused()
+                && !cfg.has_no_databases()
             {
                 second_server_facts(&cfg, locale)
             } else {

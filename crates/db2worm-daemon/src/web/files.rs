@@ -9,10 +9,11 @@ use db2worm_core::BackupKind;
 use db2worm_core::file_index::restorable_file_backups;
 
 use crate::file_backup::{
-    FILE_SCAN_KEY, FileRestore, default_restore_target, open_catalog, spawn_file_backup,
-    spawn_file_catalog_scan, spawn_file_restore,
+    FILE_SCAN_KEY, FileRestore, default_restore_target, forget_base, open_catalog,
+    spawn_file_backup, spawn_file_catalog_scan, spawn_file_restore,
 };
 use crate::file_jobs::{FILE_JOB_SCOPE, FileJobConfig, MAX_FULL_EVERY_DAYS};
+use crate::pipeline::is_inside;
 
 const PAGE: &str = "/files";
 /// Backups offered for a restore, newest first.
@@ -138,7 +139,12 @@ fn form_view(job: &FileJobConfig, locale: Locale) -> FileFormView {
             .collect::<Vec<_>>()
             .join("\n"),
         exclude: job.exclude.join("\n"),
-        start_time: format!("{:02}:{:02}", job.start_hour, job.start_minute),
+        // Empty after a wrong entry.
+        start_time: if job.start_hour < 24 && job.start_minute < 60 {
+            format!("{:02}:{:02}", job.start_hour, job.start_minute)
+        } else {
+            String::new()
+        },
         weekdays: weekday_views(&job.weekdays, locale),
         full_every_days: job.full_every_days,
         is_lzlab: job.format == ArchiveFormat::LzLab,
@@ -464,6 +470,21 @@ fn free_id(name: &str, jobs: &[FileJobConfig]) -> String {
         .unwrap_or(base)
 }
 
+/// Whether restored files would lie among the working files of DB2WORM, which are cleaned up, or
+/// among the backups. A path with `..` counts as such, because it hides where it leads.
+fn is_own_folder(cfg: &DaemonConfig, target: &Path) -> bool {
+    let restored = cfg.data_dir.join("restored-files");
+    target
+        .components()
+        .any(|part| part == std::path::Component::ParentDir)
+        || (is_inside(target, &cfg.data_dir) && !is_inside(target, &restored))
+        || cfg
+            .storage
+            .local_path
+            .as_deref()
+            .is_some_and(|storage| is_inside(target, storage))
+}
+
 /// Folders that the service cannot read right now, with the reason.
 fn unreadable_folders(folders: &[PathBuf]) -> Vec<String> {
     folders
@@ -565,9 +586,18 @@ pub(super) async fn delete_file_job_handler(
     let mut candidate = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&candidate, &headers, Some(&params));
     let name = job_name(&candidate, &id).to_string();
+    // From the configuration: the form could send any path.
+    let job_id = candidate
+        .file_jobs
+        .iter()
+        .find(|j| j.id == id)
+        .map(|j| j.id.clone());
     candidate.file_jobs.retain(|j| j.id != id);
     let notice = match save_config_async(candidate.clone(), state.config_path.clone()).await {
         Ok(()) => {
+            if let Some(job) = job_id {
+                forget_base(&candidate.data_dir, &job);
+            }
             state.replace_config(candidate);
             if let Ok(cat) = state.catalog.lock() {
                 let _ = cat.record_audit_event(&AuditEvent::success(
@@ -676,15 +706,21 @@ pub(super) async fn restore_files_handler(
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
     };
-    let chosen = field("backup_id").and_then(|id| {
-        let rows = open_catalog(&cfg.data_dir)
+    let data_dir = cfg.data_dir.clone();
+    let wanted = field("backup_id");
+    let chosen = tokio::task::spawn_blocking(move || {
+        let id = wanted?;
+        let rows = open_catalog(&data_dir)
             .ok()?
             .list_backups(None, usize::MAX)
             .ok()?;
         rows.into_iter()
             .map(|r| r.manifest)
             .find(|m| m.backup_id.to_string() == id)
-    });
+    })
+    .await
+    .ok()
+    .flatten();
     let Some(chosen) = chosen else {
         let notice = Notice::error(
             OperationId::new(),
@@ -712,6 +748,18 @@ pub(super) async fn restore_files_handler(
         );
         return back_to_page(&state, notice, locale, theme);
     }
+    if is_own_folder(&cfg, &target_dir) {
+        let shown = target_dir.display();
+        let notice = Notice::error(
+            OperationId::new(),
+            say!(
+                locale,
+                "Nichts gestartet: „{shown}“ gehört DB2WORM selbst oder ist der Backup-Speicher. Wähle einen anderen Ordner oder lass das Feld leer.",
+                "Nothing started: '{shown}' belongs to DB2WORM itself or is the backup storage. Choose another folder, or leave the field empty."
+            ),
+        );
+        return back_to_page(&state, notice, locale, theme);
+    }
     let shown = target_dir.display().to_string();
     let op = spawn_file_restore(
         &state,
@@ -728,4 +776,34 @@ pub(super) async fn restore_files_handler(
         "The restore is running (op={op}). The files go to {shown}. The history shows whether everything worked."
     ));
     back_to_page(&state, notice, locale, theme)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_files_never_go_among_the_files_of_db2worm() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            ..DaemonConfig::default()
+        };
+        cfg.storage.local_path = Some(dir.path().join("nas"));
+        for (target, is_own) in [
+            ("out", false),
+            ("data/restored-files/x", false),
+            ("data", true),
+            ("data/standby_work/x", true),
+            ("nas/DB2WORM", true),
+            ("out/../data/staging", true),
+        ] {
+            assert_eq!(
+                is_own_folder(&cfg, &dir.path().join(target)),
+                is_own,
+                "{target}"
+            );
+        }
+    }
 }

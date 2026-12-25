@@ -678,6 +678,7 @@ pub fn sanitize_identifier(input: &str) -> String {
         .iter()
         .any(|reserved| cleaned.eq_ignore_ascii_case(reserved))
         || is_internal_storage_dir(&cleaned)
+        || cleaned.eq_ignore_ascii_case(FILE_BACKUP_DIR)
     {
         return format!("db_{cleaned}");
     }
