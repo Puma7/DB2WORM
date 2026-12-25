@@ -1817,10 +1817,8 @@ pub(super) async fn save_backup_job_handler(
                 Locale::De => format!("Backup-Job '{name}' gespeichert (op={op_id})."),
                 Locale::En => format!("Saved backup job '{name}' (op={op_id})."),
             };
-            render_backup_jobs_page(
-                &candidate, &state, ui_locale, ui_theme, None, false, msg, false,
-            )
-            .into_response()
+            let flash_id = state.push_flash(msg, false);
+            build_prg_redirect("/backup-jobs", ui_locale, ui_theme, &flash_id, None)
         }
         Err(err) => render_backup_jobs_page_with_draft(
             &current,
@@ -1870,21 +1868,13 @@ pub(super) async fn delete_backup_job_handler(
                     format!("Deleted backup job '{id}'"),
                 ));
             }
-            render_backup_jobs_page(
-                &candidate,
-                &state,
+            let msg = say!(
                 ui_locale,
-                ui_theme,
-                None,
-                false,
-                say!(
-                    ui_locale,
-                    "Backup-Job '{id}' gelöscht (op={op_id}).",
-                    "Deleted backup job '{id}' (op={op_id})."
-                ),
-                false,
-            )
-            .into_response()
+                "Backup-Job '{id}' gelöscht (op={op_id}).",
+                "Deleted backup job '{id}' (op={op_id})."
+            );
+            let flash_id = state.push_flash(msg, false);
+            build_prg_redirect("/backup-jobs", ui_locale, ui_theme, &flash_id, None)
         }
         Err(err) => render_backup_jobs_page(
             &state.config_snapshot(),

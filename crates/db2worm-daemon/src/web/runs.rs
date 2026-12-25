@@ -718,9 +718,7 @@ pub(super) fn load_run_rows(
     include_logs: bool,
 ) -> Vec<(String, RunProfile)> {
     let mut runs = state.coordinator.live_run_profiles();
-    runs.retain(|(_, run)| {
-        run.is_backup() == backups && (include_logs || run.action != ScheduledAction::Log)
-    });
+    runs.retain(|(_, run)| run.is_backup() == backups && (include_logs || !run.is_minor()));
     let finished = state
         .catalog
         .lock()

@@ -285,6 +285,7 @@ pub(super) async fn dashboard_handler(
             DbRowView {
                 name_url: percent_encode_query_value(&s.database_name),
                 engine_url: eng_str,
+                source_url: percent_encode_query_value(s.source_id.as_deref().unwrap_or_default()),
                 name: display_name,
                 latest_full: time_cell(s.latest_full_utc),
                 latest_diff: time_cell(s.latest_diff_utc),

@@ -107,6 +107,11 @@ impl EffectiveSecrets {
         }
     }
 
+    /// Only what was typed for this check.
+    fn typed(&self, key: &str) -> Option<&SecretString> {
+        self.overrides.get(&key.trim().to_ascii_uppercase())
+    }
+
     fn resolve(&self, key: &str) -> Option<SecretString> {
         let trimmed = key.trim();
         let canonical = trimmed.to_ascii_uppercase();
@@ -926,7 +931,15 @@ pub async fn run_doctor_with_options(
             detail: "Skipped storage connection because network_gate failed (#70)".to_string(),
         });
     } else {
-        match open_configured_storage_interactive(cfg, smb_pw.as_ref(), None).await {
+        let s3_key = |configured: &Option<String>, default: &str| {
+            let name = configured.as_deref().filter(|s| !s.trim().is_empty());
+            secrets.typed(name.unwrap_or(default))
+        };
+        let s3_keys = s3_key(&cfg.storage.s3_access_key_env, "DB2WORM_S3_ACCESS_KEY").zip(s3_key(
+            &cfg.storage.s3_secret_key_env,
+            "DB2WORM_S3_SECRET_KEY",
+        ));
+        match open_configured_storage_interactive(cfg, smb_pw.as_ref(), s3_keys).await {
             Ok(backend) => {
                 if is_hotspare {
                     // Dedicated Hotspare Server B is encouraged to use Read-Only WORM credentials;

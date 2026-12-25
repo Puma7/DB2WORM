@@ -4865,3 +4865,227 @@ fn open_file_catalog(state: &AppState) -> Vec<db2worm_catalog::CatalogBackupRow>
         .list_backups(None, 10)
         .unwrap()
 }
+
+#[tokio::test]
+async fn the_restore_page_keeps_servers_with_the_same_database_name_apart() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let at = Utc::now() - chrono::Duration::hours(2);
+    let manifest = |host: Option<&str>, age_hours: i64| -> db2worm_core::BackupManifest {
+        let at = at - chrono::Duration::hours(age_hours);
+        serde_json::from_value(serde_json::json!({
+            "schema_version": db2worm_core::MANIFEST_SCHEMA_VERSION,
+            "backup_id": db2worm_core::BackupId::new(),
+            "engine": "mssql",
+            "database_name": "shop",
+            "backup_kind": "FULL",
+            "is_copy_only": false,
+            "created_at_utc": at,
+            "created_at_epoch": at.timestamp(),
+            "archive_file_name": format!("shop_{}.7z", host.unwrap_or("old")),
+            "archive_size_bytes": 1,
+            "archive_sha256": "0".repeat(64),
+            "original_file_name": "shop.bak",
+            "original_size_bytes": 1,
+            "encrypted": true,
+            "header_encrypted": true,
+            "compression_level": 5,
+            "server_free_bytes": 1,
+            "worm_level_at_upload": "verified",
+            "source_id": host.map(|h| format!("mssql:{h}:1433:-:shop")),
+            "tool_version": "1.0.0",
+        }))
+        .unwrap()
+    };
+    let backups = [
+        manifest(Some("sql-a"), 5),
+        manifest(Some("sql-b"), 1),
+        manifest(None, 9),
+    ];
+    {
+        let batch: Vec<_> = backups
+            .iter()
+            .map(|m| ("nas", m.archive_file_name.as_str(), m))
+            .collect();
+        let cat = state.catalog.lock().unwrap();
+        cat.record_backups_batch(&batch).unwrap();
+    }
+    let page = |query: &str| {
+        let url = format!("{base}/restore?lang=en&db=shop{query}");
+        async move { reqwest::get(url).await.unwrap().text().await.unwrap() }
+    };
+    let a = page("&source=mssql:sql-a:1433:-:shop").await;
+    assert!(a.contains("shop (mssql:sql-a:1433:-:shop)"), "{a}");
+    assert!(a.contains("shop (mssql:sql-b:1433:-:shop)"));
+    // The list of backups offers its own server's and the old ones without a server.
+    let rows = |html: &str| html.matches("<a class=\"restore-row\" ").count();
+    let link = |index: usize| {
+        let at = backups[index].created_at_utc.format("%Y-%m-%dT%H%%3A%M");
+        format!("&stop_at={at}")
+    };
+    assert_eq!(rows(&a), 2, "{a}");
+    assert!(a.contains(&link(2)) && !a.contains(&link(1)), "{a}");
+    // Without a choice the server with the newest backup is shown.
+    let newest = page("").await;
+    assert_eq!(rows(&newest), 2);
+    assert!(newest.contains(r#"name="source" value="mssql:sql-b:1433:-:shop""#));
+    assert!(newest.contains(&link(2)) && !newest.contains(&link(0)));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn running_the_standby_wizard_again_keeps_the_settings_of_the_mirror() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let apply = || async {
+        let body: serde_json::Value = reqwest::Client::new()
+            .post(format!("{base}/api/wizard/hotspare/apply"))
+            .json(&serde_json::json!({
+                "csrf_token": state.csrf_token,
+                "engine": "mssql",
+                "host": "spare",
+                "username": "standby",
+                "storage_type": "local",
+                "network_profile": "offline_lan",
+                "local_path": "/tmp/db2worm-wizard-test",
+                "source_database": "shop",
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(body["ok"], true, "{body}");
+    };
+    apply().await;
+    let mut cfg = state.config_snapshot();
+    let task = &mut cfg.restore_tasks[0];
+    task.name = "Shop mirror".to_string();
+    task.relocate_data_dir = Some("/data/mirror".into());
+    task.pause_on_corruption = true;
+    task.checkdb_hour_utc = Some(3);
+    let before = task.clone();
+    state.replace_config(cfg);
+    apply().await;
+    let tasks = state.config_snapshot().restore_tasks;
+    assert_eq!(tasks.len(), 1);
+    assert_eq!(tasks[0].name, before.name);
+    assert_eq!(tasks[0].relocate_data_dir, before.relocate_data_dir);
+    assert!(tasks[0].pause_on_corruption);
+    assert_eq!(tasks[0].checkdb_hour_utc, Some(3));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn resuming_a_mirror_that_is_gone_is_an_error() {
+    let (base, state, handle, _dir, _) = standby_server().await;
+    let html = post_form(
+        &state,
+        format!("{base}/standby/takeover/resume?lang=en"),
+        "id=nope",
+    )
+    .await;
+    assert!(
+        html.contains("&#39;nope&#39; not found")
+            || html.contains("'nope' not found")
+            || html.contains("&#x27;nope&#x27; not found"),
+        "{html}"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn the_wizard_check_uses_typed_s3_keys_for_a_new_target() {
+    let (base, state, handle, _dir) = spawn_test_web(None).await;
+    let mut cfg = state.config_snapshot();
+    cfg.network_profile = NetworkProfile::OfflineLan;
+    state.replace_config(cfg);
+    let check = |keys: bool| {
+        let mut body = serde_json::json!({
+            "csrf_token": state.csrf_token,
+            "engine": "mssql",
+            "host": "127.0.0.1",
+            "port": "1",
+            "username": "sa",
+            "wizard_mode": "backup",
+            "storage_type": "s3",
+            "network_profile": "offline_lan",
+            "s3_endpoint": "http://127.0.0.1:1",
+            "s3_region": "us-east-1",
+            "s3_bucket": "backups",
+        });
+        if keys {
+            body["s3_access_key_once"] = "access".into();
+            body["s3_secret_key_once"] = "secret-value".into();
+        }
+        let request = reqwest::Client::new()
+            .post(format!("{base}/api/wizard/doctor"))
+            .header("accept-language", "en")
+            .json(&body);
+        async move {
+            let report: serde_json::Value = request.send().await.unwrap().json().await.unwrap();
+            let checks = report["checks"].as_array().unwrap().clone();
+            let storage = checks.iter().find(|c| c["name"] == "storage").unwrap();
+            storage["detail"].as_str().unwrap().to_string()
+        }
+    };
+    let without_keys = check(false).await;
+    assert!(without_keys.contains("(#92)"), "{without_keys}");
+    let with_keys = check(true).await;
+    // The keys were accepted, so the check gets as far as the unencrypted address.
+    assert!(with_keys.contains("http://127.0.0.1:1"), "{with_keys}");
+    assert!(!with_keys.contains("secret-value"));
+    handle.abort();
+}
+
+#[tokio::test]
+async fn reloading_after_an_action_does_not_repeat_it_and_backup_now_includes_files() {
+    let dir = tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let mut cfg = state.config_snapshot();
+    let source = dir.path().join("docs");
+    std::fs::create_dir_all(&source).unwrap();
+    cfg.mode = OperatingMode::Test;
+    cfg.file_jobs = vec![crate::file_jobs::FileJobConfig {
+        id: "docs".to_string(),
+        name: "Docs".to_string(),
+        folders: vec![source],
+        ..Default::default()
+    }];
+    state.replace_config(cfg);
+    let resp = backup_now_action_handler(
+        State(Arc::clone(&state)),
+        csrf_headers(&state),
+        german(),
+        String::new(),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    let location = resp.headers()[header::LOCATION].to_str().unwrap();
+    let flash = location
+        .split("flash_id=")
+        .nth(1)
+        .map(|rest| rest.split('#').next().unwrap());
+    let (message, is_error) = state.take_flash(flash);
+    assert!(message.starts_with("2 Sicherungen laufen"), "{message}");
+    assert!(!is_error);
+
+    for resp in [
+        reconstruct_action_handler(
+            State(Arc::clone(&state)),
+            csrf_headers(&state),
+            german(),
+            String::new(),
+        )
+        .await,
+        delete_backup_job_handler(
+            State(Arc::clone(&state)),
+            csrf_headers(&state),
+            german(),
+            "id=erp".to_string(),
+        )
+        .await,
+    ] {
+        assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    }
+    assert!(state.config_snapshot().jobs.is_empty());
+}

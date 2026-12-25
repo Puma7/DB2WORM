@@ -941,6 +941,8 @@ pub struct UiParams {
     pub dir: Option<String>,
     pub db: Option<String>,
     pub engine: Option<String>,
+    /// Server of `db`, as the source ID of its backups.
+    pub source: Option<String>,
     pub stop_at: Option<String>,
     pub edit: Option<String>,
     pub new: Option<String>,
@@ -1500,6 +1502,7 @@ struct DbRowView {
     name: String,
     name_url: String,
     engine_url: String,
+    source_url: String,
     latest_full: TimeCell,
     latest_diff: TimeCell,
     latest_log: TimeCell,
@@ -1748,7 +1751,11 @@ struct PlanStepView {
 
 struct RestoreDbOption {
     name: String,
+    /// `name`, with the server if several have a database of this name.
+    label: String,
     engine: String,
+    source_id: String,
+    latest_full: Option<DateTime<Utc>>,
     backup_count: usize,
     recoverable_until: String,
     selected: bool,
@@ -1800,6 +1807,8 @@ struct RestoreTemplate {
     selected_db: String,
     selected_db_url: String,
     selected_engine: String,
+    selected_source: String,
+    selected_source_url: String,
     stop_at: String,
     /// `stop_at` for the date and time picker; empty when the picker cannot show it.
     stop_at_input: String,

@@ -2412,6 +2412,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           s3_region: document.getElementById('w1_s3_region')?.value ?? null,
           s3_bucket: document.getElementById('w1_s3_bucket')?.value ?? null,
           s3_ca_cert_path: document.getElementById('w1_s3_ca_cert_path')?.value ?? null,
+          s3_access_key_once: getWizardPasswordValue('w1_s3_ak'),
+          s3_secret_key_once: getWizardPasswordValue('w1_s3_sk'),
           local_path: document.getElementById('w1_local_path')?.value || null,
           subdir: document.getElementById('w1_subdir')?.value.trim(),
           quota_gb: Number(document.getElementById('w1_quota_gb')?.value || 0) || null,

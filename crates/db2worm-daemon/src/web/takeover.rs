@@ -99,6 +99,14 @@ fn find_task<'a>(cfg: &'a DaemonConfig, id: &str) -> Option<&'a RestoreMirrorTas
         .find(|t| t.id.eq_ignore_ascii_case(id.trim()))
 }
 
+fn unknown_mirror(id: &str, op_id: OperationId, locale: Locale) -> String {
+    say!(
+        locale,
+        "Den Eintrag '{id}' gibt es nicht mehr (op={op_id}).",
+        "Standby restore task '{id}' not found (op={op_id})."
+    )
+}
+
 /// Going back to a point in time needs log backups, which only SQL Server has here.
 fn has_points_in_time(cfg: &DaemonConfig, task: &RestoreMirrorTaskConfig) -> bool {
     cfg.connections.iter().any(|c| {
@@ -422,7 +430,7 @@ pub(super) async fn takeover_page_handler(
             nav_history: chrome.nav_history,
             nav_settings: chrome.nav_settings,
             css_version: chrome.css_version,
-            current_path: "/standby".to_string(),
+            current_path: "/standby/takeover".to_string(),
             csrf_token: state.csrf_token.clone(),
             auth_active: state.admin_token.is_some(),
             status_message,
@@ -470,14 +478,7 @@ pub(super) async fn stop_mirror_handler(
     let cfg = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     if find_task(&cfg, &id).is_none() {
-        let flash = state.push_flash(
-            say!(
-                locale,
-                "Den Eintrag '{id}' gibt es nicht mehr (op={op_id}).",
-                "Standby restore task '{id}' not found (op={op_id})."
-            ),
-            true,
-        );
+        let flash = state.push_flash(unknown_mirror(&id, op_id, locale), true);
         return build_prg_redirect("/standby", locale, theme, &flash, None);
     }
     let (message, is_error) = match stop_mirror(&state, &id).await {
@@ -533,8 +534,20 @@ pub(super) async fn resume_mirror_handler(
     let id = extract_urlencoded_field(&body, "id").unwrap_or_default();
     let cfg = state.config_snapshot();
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
+    if find_task(&cfg, &id).is_none() {
+        let flash = state.push_flash(unknown_mirror(&id, op_id, locale), true);
+        return build_prg_redirect("/standby", locale, theme, &flash, None);
+    }
     let (message, is_error) = match set_mirror_enabled(&state, &id, true).await {
-        Ok(_) => {
+        Ok(false) => (
+            say!(
+                locale,
+                "Nichts geändert: Die Spiegelung läuft bereits.",
+                "Nothing changed: the mirror already runs."
+            ),
+            false,
+        ),
+        Ok(true) => {
             if let Ok(cat) = state.catalog.lock() {
                 let _ = cat.record_audit_event(&AuditEvent::success(
                     op_id,
@@ -717,7 +730,14 @@ pub(super) async fn enable_backups_after_takeover_handler(
             ),
         }
     } else {
-        (String::new(), false)
+        (
+            say!(
+                locale,
+                "Nichts geändert: Dieser Server darf bereits Backups machen.",
+                "Nothing changed: this server may already run backups."
+            ),
+            false,
+        )
     };
     let flash = state.push_flash(message, is_error);
     redirect_to_takeover(&id, None, Some(&flash), locale, theme)

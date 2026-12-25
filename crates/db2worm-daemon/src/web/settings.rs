@@ -1487,12 +1487,24 @@ pub(super) async fn apply_update_handler(
         return err.into_response();
     }
     let op_id = OperationId::new();
+    let (locale, _) = resolve_ui_prefs(&state.config_snapshot(), &headers, None);
+    let busy = |running: usize| {
+        say!(
+            locale,
+            "Kein Update möglich, solange noch {running} Sicherung(en) oder Wiederherstellung(en) laufen. Warte, bis sie fertig sind.",
+            "Cannot update while {running} backup or restore job(s) are running. Wait until they have finished."
+        )
+    };
     // Serialize manual updates against both concurrent apply requests and active backup jobs
     // (eliminates TOCTOU race where a scheduled backup starts mid-update, #117, #126).
     let Ok(_update_guard) = state.update_lock.try_lock() else {
         return Json(serde_json::json!({
             "ok": false,
-            "error": "Another software update apply operation is already in progress.",
+            "error": say!(
+                locale,
+                "Ein anderes Update läuft bereits. Warte, bis es fertig ist.",
+                "Another update is already running. Wait until it has finished."
+            ),
             "operation_id": op_id.to_string(),
         }))
         .into_response();
@@ -1500,10 +1512,7 @@ pub(super) async fn apply_update_handler(
     let Some(_exec_guard) = state.coordinator.lanes().try_exclusive() else {
         return Json(serde_json::json!({
             "ok": false,
-            "error": format!(
-                "Cannot apply update while {} backup/restore job(s) are running",
-                state.coordinator.running_jobs_count().max(1)
-            ),
+            "error": busy(state.coordinator.running_jobs_count().max(1)),
             "operation_id": op_id.to_string(),
         }))
         .into_response();
@@ -1512,7 +1521,7 @@ pub(super) async fn apply_update_handler(
     if running > 0 {
         return Json(serde_json::json!({
             "ok": false,
-            "error": format!("Cannot apply update while {running} backup/restore job(s) are running"),
+            "error": busy(running),
             "operation_id": op_id.to_string(),
         }))
         .into_response();
@@ -4126,21 +4135,25 @@ pub(super) async fn discover_databases_handler(
             .into_response();
         }
     };
-    let default_port = match conn.engine {
-        DatabaseEngine::MsSql => 1433,
-        DatabaseEngine::PostgreSql | DatabaseEngine::Files => DEFAULT_POSTGRES_PORT,
+    let server = DatabaseTargetConfig {
+        name: String::new(),
+        engine: conn.engine,
+        host: conn.host.clone(),
+        port: conn.port,
+        instance_name: conn.instance_name.clone(),
+        username: None,
+        password_env: None,
+        windows_auth: conn.windows_auth,
+        trust_server_certificate: conn.trust_server_certificate,
+        ca_cert_path: None,
+        sql_server_staging_dir: None,
+        msdb_cleanup_retention_days: None,
+        require_pg_globals: false,
+        pg_backup_mode: Default::default(),
+        sql_compress: true,
+        enabled: true,
     };
-    let req_port = conn.port.unwrap_or(default_port);
-    let configured_names: BTreeSet<String> = cfg
-        .databases
-        .iter()
-        .filter(|d| {
-            d.engine == conn.engine
-                && d.host.eq_ignore_ascii_case(&conn.host)
-                && d.port.unwrap_or(default_port) == req_port
-        })
-        .map(|d| db2worm_core::db_name_key(d.engine, &d.name))
-        .collect();
+    let is_backed_up = |name: &str| crate::coverage::is_backed_up(&cfg, &server, name);
 
     let result: Result<(String, Vec<DiscoveredDbItem>), String> = match conn.engine {
         DatabaseEngine::MsSql => {
@@ -4162,7 +4175,7 @@ pub(super) async fn discover_databases_handler(
                         let is_system =
                             matches!(lower.as_str(), "master" | "model" | "msdb" | "tempdb");
                         DiscoveredDbItem {
-                            already_configured: configured_names.contains(&lower),
+                            already_configured: is_backed_up(&d.name),
                             name: d.name,
                             engine: "mssql".to_string(),
                             recovery_model: d.recovery_model,
@@ -4198,7 +4211,7 @@ pub(super) async fn discover_databases_handler(
                 let items = dbs
                     .into_iter()
                     .map(|d| DiscoveredDbItem {
-                        already_configured: configured_names.contains(&d.name),
+                        already_configured: is_backed_up(&d.name),
                         is_system: d.name == "postgres",
                         name: d.name,
                         engine: "postgresql".to_string(),
@@ -4763,7 +4776,12 @@ pub(super) async fn backup_now_action_handler(
                 .to_string(),
         );
     }
-    if enabled_dbs || enabled_jobs.is_empty() {
+    if cfg.runs_file_jobs() {
+        for job in cfg.file_jobs.iter().filter(|j| j.enabled) {
+            op_ids.push(crate::file_backup::spawn_file_backup(&state, &job.id).to_string());
+        }
+    }
+    if enabled_dbs || op_ids.is_empty() {
         op_ids.push(
             state
                 .coordinator
@@ -4771,7 +4789,7 @@ pub(super) async fn backup_now_action_handler(
                 .to_string(),
         );
     }
-    let has_targets = enabled_dbs || !enabled_jobs.is_empty();
+    let has_targets = enabled_dbs || !enabled_jobs.is_empty() || cfg.runs_file_jobs();
     let first_op = op_ids.first().cloned().unwrap_or_default();
     let msg = if has_targets {
         if op_ids.len() == 1 {
@@ -4781,10 +4799,11 @@ pub(super) async fn backup_now_action_handler(
                 "Backup started in background (op={first_op}). Track live progress at /jobs/{first_op}."
             )
         } else {
-            format!(
-                "{} backup job(s) started in background (ops={}). Track live progress at /jobs/{first_op}.",
-                op_ids.len(),
-                op_ids.join(", ")
+            let (count, ops) = (op_ids.len(), op_ids.join(", "));
+            say!(
+                ui_locale,
+                "{count} Sicherungen laufen im Hintergrund. Den Fortschritt siehst du unter Backup-Jobs (ops={ops}).",
+                "{count} backups started in background (ops={ops}). Track live progress at /jobs/{first_op}."
             )
         }
     } else {
@@ -5312,9 +5331,8 @@ pub(super) async fn cutover_action_handler(
             "Guided 3-step cutover (regular FULL + first LOG) started in background (op={cutover_op_id}). Track live progress at /jobs/{cutover_op_id} or History."
         ),
     };
-    render_settings_page_async(current, Arc::clone(&state), ui_locale, ui_theme, msg, false)
-        .await
-        .into_response()
+    let flash_id = state.push_flash(msg, false);
+    build_prg_redirect("/settings", ui_locale, ui_theme, &flash_id, None)
 }
 
 /// Records the time and server load of a check or test that ran for one request.
@@ -5324,7 +5342,25 @@ fn start_check(op_id: OperationId, kind: RunKind, phase: &str) -> crate::Command
     run
 }
 
+/// Finishes a request even if the browser leaves the page, so that no test file and no open
+/// connection stays behind.
+async fn run_to_end(work: impl Future<Output = Response> + Send + 'static) -> Response {
+    tokio::spawn(work).await.unwrap_or_else(|err| {
+        tracing::error!(error = %err, "A request ended unexpectedly");
+        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+    })
+}
+
 pub(super) async fn worm_probe_action_handler(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    params: Query<UiParams>,
+    body: String,
+) -> Response {
+    run_to_end(worm_probe_action(state, headers, params, body)).await
+}
+
+async fn worm_probe_action(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<UiParams>,
@@ -5513,6 +5549,15 @@ pub(super) async fn worm_probe_action_handler(
 }
 
 pub(super) async fn test_upload_action_handler(
+    state: State<Arc<AppState>>,
+    headers: HeaderMap,
+    params: Query<UiParams>,
+    form: Form<TestUploadForm>,
+) -> Response {
+    run_to_end(test_upload_action(state, headers, params, form)).await
+}
+
+async fn test_upload_action(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(params): Query<UiParams>,

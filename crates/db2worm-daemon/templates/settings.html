@@ -1658,7 +1658,7 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
     <div class="sub-panel" style="margin-top:0;">
       <h4>{{ btn_backup_now }} <span class="badge badge-info">{{ backup_now_tier_label }}</span></h4>
       <p class="small muted" style="margin-bottom:12px;">
-        {% if is_de %}Startet sofort eine native <strong>{{ backup_now_tier_label }}</strong>-Vollsicherung für alle aktivierten Datenbanken/Jobs (Test: <code>COPY_ONLY FULL</code> ohne LOG-Ketten-Eingriff; Produktion: reguläres <code>FULL</code>).{% else %}Immediately runs a native <strong>{{ backup_now_tier_label }}</strong> backup for all enabled databases/jobs (Test: <code>COPY_ONLY FULL</code> without affecting foreign log chains; Production: regular <code>FULL</code>).{% endif %}
+        {% if is_de %}Startet sofort eine native <strong>{{ backup_now_tier_label }}</strong>-Vollsicherung für alle aktivierten Datenbanken/Jobs (Test: <code>COPY_ONLY FULL</code> ohne LOG-Ketten-Eingriff; Produktion: reguläres <code>FULL</code>). Aktive Datei-Backups laufen mit.{% else %}Immediately runs a native <strong>{{ backup_now_tier_label }}</strong> backup for all enabled databases/jobs (Test: <code>COPY_ONLY FULL</code> without affecting foreign log chains; Production: regular <code>FULL</code>). Enabled file backups run too.{% endif %}
       </p>
       <form method="post" action="/actions/backup-now">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
@@ -2524,14 +2524,8 @@ GRANT pg_read_all_data TO db2worm_backup;</pre>
           copyBtn.className = 'btn-secondary btn-sm';
           copyBtn.textContent = IS_DE ? 'Kopieren' : 'Copy';
           copyBtn.addEventListener('click', function () {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-              navigator.clipboard.writeText(step.command).then(function () {
-                copyBtn.textContent = IS_DE ? '✓ Kopiert' : '✓ Copied';
-                setTimeout(function () {
-                  copyBtn.textContent = IS_DE ? 'Kopieren' : 'Copy';
-                }, 1800);
-              }).catch(function () {});
-            }
+            // Also works without HTTPS, where the browser has no clipboard access.
+            window.db2wormCopyText(step.command, copyBtn);
           });
           row.appendChild(copyBtn);
           card.appendChild(row);

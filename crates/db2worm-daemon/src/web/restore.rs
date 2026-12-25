@@ -33,20 +33,24 @@ pub(super) fn render_restore_page(
         .map(|c| state.cached_database_summaries(&c, None))
         .unwrap_or_default();
 
-    let mut db_map: std::collections::BTreeMap<(String, String), RestoreDbOption> =
+    // Servers can have databases of the same name, and their backups must never mix.
+    let mut db_map: std::collections::BTreeMap<(String, String, String), RestoreDbOption> =
         std::collections::BTreeMap::new();
-    let db_id_key = |engine: DatabaseEngine, name: &str| match engine {
-        DatabaseEngine::MsSql => name.to_ascii_lowercase(),
-        DatabaseEngine::PostgreSql | DatabaseEngine::Files => name.to_string(),
-    };
     for s in summaries {
         let eng = format!("{:?}", s.engine);
-        let id_key = db_id_key(s.engine, &s.database_name);
+        let source_id = s.source_id.unwrap_or_default().trim().to_string();
         db_map.insert(
-            (eng.clone(), id_key),
+            (
+                eng.clone(),
+                db2worm_core::db_name_key(s.engine, &s.database_name),
+                db2worm_core::source_id_key(s.engine, &source_id),
+            ),
             RestoreDbOption {
+                label: s.database_name.clone(),
                 name: s.database_name,
                 engine: eng,
+                source_id,
+                latest_full: s.latest_full_utc,
                 backup_count: s.backup_count,
                 recoverable_until: fmt_opt_time(&clock, s.recoverable_until_utc),
                 selected: false,
@@ -55,17 +59,41 @@ pub(super) fn render_restore_page(
     }
     for d in &cfg.databases {
         let eng = format!("{:?}", d.engine);
-        let id_key = db_id_key(d.engine, &d.name);
-        db_map
-            .entry((eng.clone(), id_key))
-            .or_insert_with(|| RestoreDbOption {
+        let id_key = db2worm_core::db_name_key(d.engine, &d.name);
+        if db_map.keys().any(|(e, n, _)| *e == eng && *n == id_key) {
+            continue;
+        }
+        db_map.insert(
+            (eng.clone(), id_key, String::new()),
+            RestoreDbOption {
                 name: d.name.clone(),
+                label: d.name.clone(),
                 engine: eng,
+                source_id: String::new(),
+                latest_full: None,
                 backup_count: 0,
                 recoverable_until: "—".to_string(),
                 selected: false,
-            });
+            },
+        );
     }
+    let mut servers: HashMap<(String, String), usize> = HashMap::new();
+    for (eng, name, source) in db_map.keys() {
+        if !source.is_empty() {
+            *servers.entry((eng.clone(), name.clone())).or_default() += 1;
+        }
+    }
+    // Old backups have no source. They stay with every server of that name.
+    db_map.retain(|(eng, name, source), opt| {
+        let known = servers
+            .get(&(eng.clone(), name.clone()))
+            .copied()
+            .unwrap_or(0);
+        if known > 1 {
+            opt.label = format!("{} ({})", opt.name, opt.source_id);
+        }
+        !source.is_empty() || known == 0
+    });
 
     let mut selected_db = params.db.clone().unwrap_or_default().trim().to_string();
     let requested_engine = params
@@ -107,16 +135,30 @@ pub(super) fn render_restore_page(
             })
             .map(|d| d.engine.clone());
     }
-    let available_databases: Vec<RestoreDbOption> = db_map
-        .into_values()
-        .map(|mut opt| {
-            opt.selected = opt_matches_db(&opt.engine, &opt.name, &selected_db)
+    let mut available_databases: Vec<RestoreDbOption> = db_map.into_values().collect();
+    let requested_source = params.source.as_deref().unwrap_or_default().trim();
+    let chosen = available_databases
+        .iter()
+        .enumerate()
+        .filter(|(_, opt)| {
+            opt_matches_db(&opt.engine, &opt.name, &selected_db)
                 && selected_engine
                     .as_deref()
-                    .is_none_or(|e| e.eq_ignore_ascii_case(&opt.engine));
-            opt
+                    .is_none_or(|e| e.eq_ignore_ascii_case(&opt.engine))
         })
-        .collect();
+        // Without a known server, the one with the newest backup.
+        .max_by_key(|(_, opt)| {
+            (
+                !requested_source.is_empty() && opt.source_id == requested_source,
+                opt.latest_full,
+            )
+        })
+        .map(|(index, _)| index);
+    let mut selected_source = String::new();
+    if let Some(opt) = chosen.and_then(|index| available_databases.get_mut(index)) {
+        opt.selected = true;
+        selected_source.clone_from(&opt.source_id);
+    }
 
     let stop_at = params.stop_at.clone().unwrap_or_default();
     let typed_stop = clock.parse(&stop_at).ok();
@@ -147,6 +189,11 @@ pub(super) fn render_restore_page(
         if let Some(ref eng) = selected_engine {
             rows.retain(|r| format!("{:?}", r.manifest.engine).eq_ignore_ascii_case(eng));
         }
+        rows.retain(|r| {
+            let source = r.manifest.source_id.as_deref().unwrap_or_default().trim();
+            let key = |source| db2worm_core::source_id_key(r.manifest.engine, source);
+            source.is_empty() || key(source) == key(&selected_source)
+        });
         has_backups = !rows.is_empty();
         is_postgres = rows
             .first()
@@ -614,6 +661,8 @@ pub(super) fn render_restore_page(
         selected_db_url: percent_encode_query_value(&selected_db),
         selected_db,
         selected_engine: selected_engine.unwrap_or_default(),
+        selected_source_url: percent_encode_query_value(&selected_source),
+        selected_source,
         stop_at_input: typed_stop
             .map(|t| clock.picker_value(t))
             .unwrap_or_default(),
@@ -840,10 +889,11 @@ pub(super) async fn restore_test_action_handler(
                 "Restore test started in background (op={first_op}). Track live progress at /jobs/{first_op}."
             )
         } else {
-            format!(
-                "{} restore test(s) started in background (ops={}). Track live progress at /jobs/{first_op}.",
-                op_ids.len(),
-                op_ids.join(", ")
+            let (count, ops) = (op_ids.len(), op_ids.join(", "));
+            say!(
+                ui_locale,
+                "{count} Restore-Tests laufen im Hintergrund. Den Fortschritt siehst du unter Backup-Jobs (ops={ops}).",
+                "{count} restore tests started in background (ops={ops}). Track live progress at /jobs/{first_op}."
             )
         }
     } else {
@@ -1028,9 +1078,8 @@ pub(super) async fn reconstruct_action_handler(
             "Catalog reconstruction from NAS started in background (op={recon_op_id}). Track progress at /jobs/{recon_op_id} or History."
         ),
     };
-    render_settings_page_async(cfg, Arc::clone(&state), ui_locale, ui_theme, msg, false)
-        .await
-        .into_response()
+    let flash_id = state.push_flash(msg, false);
+    build_prg_redirect("/settings", ui_locale, ui_theme, &flash_id, None)
 }
 
 pub(super) fn build_restore_task_views(cfg: &DaemonConfig, locale: Locale) -> Vec<RestoreTaskView> {
