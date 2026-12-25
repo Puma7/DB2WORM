@@ -851,7 +851,7 @@ impl BackupProducer for PostgresBackupProducer {
         }
 
         if is_physical {
-            let base_dir = staging_dir.join("basebackup");
+            let base_dir = staging_dir.join(crate::pipeline::PG_BASEBACKUP_DIR);
             std::fs::create_dir_all(&base_dir)?;
             run_basebackup_and_verify(&pg_cfg, &base_dir)
                 .await

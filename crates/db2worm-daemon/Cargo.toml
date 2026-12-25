@@ -51,6 +51,7 @@ zeroize.workspace = true
 windows-service.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 db2worm-archiver = { workspace = true, features = ["test-utils"] }
 db2worm-storage = { workspace = true, features = ["test-utils"] }
 db2worm-watch.workspace = true

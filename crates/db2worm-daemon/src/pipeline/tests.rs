@@ -3974,6 +3974,14 @@ async fn archive_postgres_wal_segment_validates_archives_idempotently_and_matche
     multi_cfg.jobs[1].selected_databases = vec!["pg_cluster".to_string()];
     assert!(resolve_pg_wal_job_context(&multi_cfg, "pg_cluster").is_err());
 
+    // A job that was switched off does not count next to an active one.
+    let mut replaced = multi_cfg.clone();
+    replaced.jobs[0].enabled = false;
+    let ctx = resolve_pg_wal_job_context(&replaced, "pg_cluster").unwrap();
+    assert_eq!(ctx.password_env, "PG_CUSTOM_7Z_PW");
+    replaced.jobs[1].enabled = false;
+    assert!(resolve_pg_wal_job_context(&replaced, "pg_cluster").is_err());
+
     // Incompatible job `compression.encrypt = true` + `ArchiveFormat::None` fails closed even when global `encrypt_archives = false`!
     let mut enc_conflict = multi_cfg.clone();
     enc_conflict.jobs.pop();

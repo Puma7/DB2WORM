@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Fixed
+- **A Backup That Was Not Uploaded No Longer Blocks Later Backups (`db2worm-daemon`):** If the storage already holds a different file under the name of a waiting backup, the waiting one is now uploaded under a new name instead of failing every later run. An error that concerns only one waiting file does not stop new uploads. Waiting backups of another server or another PostgreSQL job are left to their own run.
+- **Fewer Lost or Missing Entries After an Interruption (`db2worm-daemon`):** The local copy of a backup is only removed once the catalog knows the backup. A full backup that may have finished before it was cancelled is kept and stored. A half-finished PostgreSQL cluster copy is removed at the next start. Backups that fail before the upload, for example because of a missing base backup, now appear in the history as failed.
+- **Cancelled Jobs Do Not Start Any More (`db2worm-daemon`):** A job cancelled at the moment it left the queue could still run. Several mirrors on a standby server no longer clear each other's "running" mark, and the cleanup at start waits for a running standby task.
+- **Test Backups Stay Test Backups During the Guided Cutover (`db2worm-daemon`):** Jobs set to copy-only stay copy-only while the switch to production runs. The schedule skips DIFF and LOG for jobs that never take them. Restore tests find the archive password even if encryption was switched off later.
+
 ## [1.0.0-rc.33] - 2026-12-24
 
 ### Added

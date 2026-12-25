@@ -243,6 +243,10 @@ pub async fn execute_backup_pipeline_with_options(
         .await?
     };
     let mut missed_copies = Vec::new();
+    // Another server may have a database of the same name, with a backup of its own under way.
+    let own_source_id = producer
+        .source_identity(database_name)
+        .map(|(_, source_id)| source_id);
     // With a copy folder the new backup is worth taking during an outage; the older file stays in
     // the journal and is uploaded first once the storage is back.
     let is_bridged_outage = |err: &PipelineError| {
@@ -261,7 +265,7 @@ pub async fn execute_backup_pipeline_with_options(
                 backend,
                 catalog,
                 Some(database_name),
-                None,
+                own_source_id.as_deref(),
                 archive_password,
                 observed_worm_level,
                 Some(disk_guard),
@@ -285,7 +289,7 @@ pub async fn execute_backup_pipeline_with_options(
                 backend,
                 catalog,
                 Some(database_name),
-                None,
+                own_source_id.as_deref(),
                 archive_password,
                 observed_worm_level,
                 Some(disk_guard),
@@ -317,7 +321,7 @@ pub async fn execute_backup_pipeline_with_options(
                 backend,
                 catalog,
                 Some(database_name),
-                None,
+                own_source_id.as_deref(),
                 archive_password,
                 observed_worm_level,
                 Some(disk_guard),
@@ -451,7 +455,9 @@ pub async fn execute_backup_pipeline_with_options(
     } else {
         produce_fut.await
     };
-    staging_guard.set_producing(false);
+    // After a cancellation nobody knows whether SQL Server had just finished the FULL. The guard then
+    // keeps it, and the next run looks into the file.
+    staging_guard.set_producing(matches!(produce_result, Err(PipelineError::Cancelled)));
     let produced = match produce_result {
         Ok(p) => p,
         Err(err) => {
@@ -1486,22 +1492,36 @@ pub async fn execute_backup_pipeline_with_options(
     }
     stored?;
     staging_guard.disarm();
+    // The catalog must know the backup before its journal goes away. If the write fails, the journal
+    // stays, and the next run finds the uploaded file and records it.
+    let recorded = catalog
+        .lock()
+        .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))
+        .and_then(|cat| {
+            cat.record_backup(
+                &cfg.storage.target_id,
+                &uploaded.archive_rel_path,
+                &manifest,
+            )
+            .map_err(PipelineError::from)
+        });
+    if let Err(err) = recorded {
+        if pending_rec.is_none() {
+            let _ = std::fs::remove_dir_all(&staging_dir);
+        }
+        return Err(err);
+    }
     // Remove pending journal BEFORE staging directory so a crash between calls cannot wedge the LOG chain (#24).
     if pending_rec.is_some() {
         let _ = std::fs::remove_file(pending_record_path(&cfg.data_dir, backup_id));
     }
     let staging_cleaned = std::fs::remove_dir_all(&staging_dir).is_ok();
 
-    // 7. Record backup & audit event in reconstructible SQLite catalog (never hold Mutex across `.await`)
+    // 7. Record the audit event in reconstructible SQLite catalog (never hold Mutex across `.await`)
     let (existing, all_manifests, pending_rows) = {
         let cat = catalog
             .lock()
             .map_err(|_| PipelineError::Producer("Catalog mutex poisoned".to_string()))?;
-        cat.record_backup(
-            &cfg.storage.target_id,
-            &uploaded.archive_rel_path,
-            &manifest,
-        )?;
         if verified_worm != honest_worm {
             let _ =
                 cat.update_worm_level(manifest.backup_id, &cfg.storage.target_id, verified_worm);
@@ -1838,6 +1858,12 @@ struct StaticPgWalProducer {
 
 #[async_trait]
 impl BackupProducer for StaticPgWalProducer {
+    fn source_identity(&self, _database_name: &str) -> Option<(DatabaseEngine, String)> {
+        self.source_id
+            .clone()
+            .map(|source_id| (DatabaseEngine::PostgreSql, source_id))
+    }
+
     async fn produce_backup(
         &self,
         database_name: &str,
@@ -1885,21 +1911,16 @@ fn push_unique_wal_ctx(list: &mut Vec<PgWalJobContext>, item: PgWalJobContext) {
     }
 }
 
-/// Resolves the deterministic PostgreSQL job context matching `db_name` so `pg_basebackup` FULLs
-/// and archived WAL/history `LOG` items reconstruct into one unified timeline with matching
-/// encryption credentials, folder layout, and optional LZLab parity sidecars. Fails closed when
-/// multiple distinct connections or conflicting archive configurations ambiguously match `db_name`.
-pub(super) fn resolve_pg_wal_job_context(
+/// The configured databases and jobs, active or switched off, that `db_name` belongs to. Only the most
+/// specific kind of match counts.
+fn matching_pg_wal_contexts(
     cfg: &DaemonConfig,
     db_name: &str,
-) -> Result<PgWalJobContext, PipelineError> {
-    let default_format = if cfg.encrypt_archives {
-        ArchiveFormat::SevenZip
-    } else {
-        ArchiveFormat::None
-    };
+    default_format: ArchiveFormat,
+    is_enabled: bool,
+) -> Vec<PgWalJobContext> {
     let mut tier1: Vec<PgWalJobContext> = Vec::new();
-    for d in &cfg.databases {
+    for d in cfg.databases.iter().filter(|d| d.enabled == is_enabled) {
         if d.engine == DatabaseEngine::PostgreSql && d.name == db_name {
             push_unique_wal_ctx(
                 &mut tier1,
@@ -1916,7 +1937,7 @@ pub(super) fn resolve_pg_wal_job_context(
     }
     let mut tier2: Vec<PgWalJobContext> = Vec::new();
     let mut tier3: Vec<PgWalJobContext> = Vec::new();
-    for job in &cfg.jobs {
+    for job in cfg.jobs.iter().filter(|j| j.enabled == is_enabled) {
         let Some(conn) = cfg
             .connections
             .iter()
@@ -1954,13 +1975,34 @@ pub(super) fn resolve_pg_wal_job_context(
         }
     }
 
-    let chosen = if !tier1.is_empty() {
+    if !tier1.is_empty() {
         tier1
     } else if !tier2.is_empty() {
         tier2
     } else {
         tier3
+    }
+}
+
+/// Resolves the deterministic PostgreSQL job context matching `db_name` so `pg_basebackup` FULLs
+/// and archived WAL/history `LOG` items reconstruct into one unified timeline with matching
+/// encryption credentials, folder layout, and optional LZLab parity sidecars. Fails closed when
+/// multiple distinct connections or conflicting archive configurations ambiguously match `db_name`.
+pub(super) fn resolve_pg_wal_job_context(
+    cfg: &DaemonConfig,
+    db_name: &str,
+) -> Result<PgWalJobContext, PipelineError> {
+    let default_format = if cfg.encrypt_archives {
+        ArchiveFormat::SevenZip
+    } else {
+        ArchiveFormat::None
     };
+    // A job that is switched off counts only when no active one matches, so that a replaced job does
+    // not stop PostgreSQL from archiving.
+    let mut chosen = matching_pg_wal_contexts(cfg, db_name, default_format, true);
+    if chosen.is_empty() {
+        chosen = matching_pg_wal_contexts(cfg, db_name, default_format, false);
+    }
     match chosen.len() {
         0 => Ok(PgWalJobContext {
             source_id: None,
@@ -2340,7 +2382,7 @@ pub async fn archive_postgres_wal_segment(
     };
     let observed_worm =
         crate::executor::load_observed_worm_level(&cfg.data_dir, &cfg.storage.target_id);
-    archive_postgres_wal_segment_with_backend(
+    let outcome = archive_postgres_wal_segment_with_backend(
         cfg,
         backend.as_ref(),
         archiver.as_ref(),
@@ -2353,5 +2395,7 @@ pub async fn archive_postgres_wal_segment(
         op_id,
         progress,
     )
-    .await
+    .await;
+    let _ = backend.close().await;
+    outcome
 }
