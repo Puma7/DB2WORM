@@ -32,7 +32,7 @@ pub const LZLAB_EXPECTED_VERSION: &str = "0.7.2";
 /// Latest reviewed LZLab release version supported by DB2WORM.
 ///
 /// This release also ships inside the DB2WORM packages (`vendor/lzlab`).
-pub const LZLAB_LATEST_REVIEWED_VERSION: &str = "0.9.6";
+pub const LZLAB_LATEST_REVIEWED_VERSION: &str = "0.9.7";
 /// Exit-code schema version for LZLab `0.7.2` (`exit_codes = 1`, codes `0` and `2..=8`).
 pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// Reviewed `(version, cli, exit_codes)` contract allowlist accepted by DB2WORM:
@@ -44,9 +44,10 @@ pub const LZLAB_EXPECTED_EXIT_CODES: u32 = 1;
 /// - `0.9.3`: CLI 4, Exit Schema 2 (`cipher_auto`: takes the faster cipher on this machine)
 /// - `0.9.4`: CLI 4, Exit Schema 2 (new options for BLAKE3 repair data and `pack-delta` stay unused, older programs cannot read their files)
 /// - `0.9.6`: CLI 4, Exit Schema 2 (repairs scattered 4 KiB damage; `max_audit_threads=16`, DB2WORM keeps its limit of 6)
+/// - `0.9.7`: CLI 4, Exit Schema 2 (fixes for repair and reading, `unpack-range` compares encrypted blocks with the repair data)
 ///
 /// Unreviewed versions or mismatched `(version, exit_codes)` pairs are rejected fail-closed.
-pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 8] = [
+pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 9] = [
     ("0.7.2", 3, 1),
     ("0.7.3", 3, 2),
     ("0.7.4", 3, 2),
@@ -55,6 +56,7 @@ pub const LZLAB_SUPPORTED_CONTRACTS: [(&str, u32, u32); 8] = [
     ("0.9.3", 4, 2),
     ("0.9.4", 4, 2),
     ("0.9.6", 4, 2),
+    ("0.9.7", 4, 2),
 ];
 /// Archive block methods required for LZ4 support in LZLab 0.7+.
 pub const LZLAB_LZ4_REQUIRED_METHODS: [u8; 4] = [0, 6, 7, 8];
@@ -466,7 +468,7 @@ impl LzLabCapabilities {
             });
         if !contract_allowed {
             return Err(LzLabError::ContractMismatch(format!(
-                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — supported: 0.7.2 to 0.7.5 (CLI 3) and 0.9.0, 0.9.3, 0.9.4, 0.9.6 (CLI 4)",
+                "unsupported LZLab (version='{}', cli={}, exit_codes={}) — supported: 0.7.2 to 0.7.5 (CLI 3) and 0.9.0, 0.9.3, 0.9.4, 0.9.6, 0.9.7 (CLI 4)",
                 self.version, self.cli, self.exit_codes
             )));
         }

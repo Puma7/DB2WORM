@@ -9,6 +9,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 - **Unencrypted SMB Over Tailscale for the Recovery Tool (`db2worm-restore`):** `--smb-allow-unencrypted-in-tailscale` connects to a share without SMB3 encryption, but only if the NAS is given by its Tailscale IP address. The service could already do this, the recovery tool could not.
 
 ### Changed
+- **LZLab 0.9.7 Is Included (`packaging`, `db2worm-archiver`):** It replaces 0.9.6 in all packages. More damaged archives can be repaired, because one intact copy of the index in the repair data is enough in more cases, and reading a part of an encrypted archive now refuses a foreign archive with the same key. The archive format is unchanged, so existing `.lzl` archives stay readable and older programs can read new ones.
 - **The Path to LZLab Is Limited in the Web Interface (`db2worm-daemon`):** The settings only accept a program named `lzlab` in the program folder or in a folder of `PATH`, because the service runs it with its own rights. Any other path has to be entered in `db2worm.toml` on the server. A path that is already saved keeps working. The settings no longer show the test of a path that was not saved as the state of the configured program.
 - **A Storage Without File Lock Needs a Confirmation (`db2worm-daemon`):** Moving from a storage that can lock files to one that cannot now asks for the same confirmation as a shorter lock period and sends the same alert. Restoring an older configuration asks before it weakens the lock; before, it only sent the alert afterwards.
 

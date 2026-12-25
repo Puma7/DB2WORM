@@ -1656,7 +1656,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows doctor failed after automatic staging ACL grant:`n$docOut" }
           Write-Host $docOut
           # The installed service must find the LZLab from the MSI without any setting.
-          if ($docOut -notmatch "\[OK\]\s+lzlab\s+LZLab v0\.9\.6") { throw "doctor did not accept the bundled LZLab" }
+          if ($docOut -notmatch "\[OK\]\s+lzlab\s+LZLab v0\.9\.7") { throw "doctor did not accept the bundled LZLab" }
 
           # Re-verify C:\ProgramData\DB2WORM still excludes SQL Server & BUILTIN\Users (Vault stays locked!)
           $postDataAcl = (icacls "C:\ProgramData\DB2WORM") -join "`n"
