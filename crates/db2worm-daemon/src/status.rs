@@ -2740,8 +2740,10 @@ mod tests {
             name: "Images".to_string(),
             ..Default::default()
         }];
+        // A fixed time, because several kinds of backup can be due in the same minute.
+        let now: DateTime<Utc> = "2026-12-23T12:06:00Z".parse().unwrap();
         let labels = |cfg: &DaemonConfig| {
-            let mut labels: Vec<String> = compute_next_runs(cfg, Utc::now())
+            let mut labels: Vec<String> = compute_next_runs(cfg, now)
                 .into_iter()
                 .map(|run| run.label)
                 .collect();
