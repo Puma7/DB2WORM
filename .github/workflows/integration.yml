@@ -1731,8 +1731,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = "Stop"
-          $tag = gh release list --repo $env:GITHUB_REPOSITORY --limit 1 --json tagName --jq ".[0].tagName"
-          if (-not $tag) { throw "No published release found" }
+          # Windows Installer only replaces programs of an older version, so this version itself does not count.
+          $current = "v" + (.\target\debug\db2wormd.exe --version).Split(" ")[1]
+          $tag = gh release list --repo $env:GITHUB_REPOSITORY --limit 10 --json tagName --jq ".[].tagName" |
+            Where-Object { $_ -ne $current } | Select-Object -First 1
+          if (-not $tag) { throw "No older release found" }
           gh release download $tag --repo $env:GITHUB_REPOSITORY --pattern "*.msi" --dir last-release
           if ($LASTEXITCODE -ne 0) { throw "Download of the last release failed" }
           $old = Get-ChildItem last-release -Filter *.msi | Select-Object -First 1 -ExpandProperty FullName

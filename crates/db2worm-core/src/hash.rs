@@ -80,30 +80,28 @@ pub fn sha256_file_until(
     })?;
 
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; HASH_BUFFER_SIZE_BYTES];
+    let mut buf = Vec::with_capacity(HASH_BUFFER_SIZE_BYTES);
     let mut total_bytes: u64 = 0;
 
     loop {
         if is_cancelled() {
             return Ok(None);
         }
-        let read = match file.read(&mut buf) {
-            Ok(read) => read,
-            // A signal, for example on a network drive: the system asks to try again.
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(source) => {
-                return Err(CoreError::Io {
-                    path: path.display().to_string(),
-                    source,
-                });
-            }
-        };
-        let Some(chunk_len) = NonZeroUsize::new(read) else {
+        buf.clear();
+        // `read_to_end` tries again by itself after a signal, for example on a network drive.
+        let read = file
+            .by_ref()
+            .take(HASH_BUFFER_SIZE_BYTES as u64)
+            .read_to_end(&mut buf)
+            .map_err(|source| CoreError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        let Some(read) = NonZeroUsize::new(read) else {
             break;
         };
-        let n = chunk_len.get();
-        hasher.update(&buf[..n]);
-        total_bytes = total_bytes.saturating_add(n as u64);
+        hasher.update(&buf);
+        total_bytes = total_bytes.saturating_add(read.get() as u64);
     }
 
     let digest = hex::encode(hasher.finalize());

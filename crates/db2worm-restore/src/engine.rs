@@ -2552,6 +2552,32 @@ mod tests {
         assert!(!script.contains("MOVE N'PrimaryData'"));
     }
 
+    #[test]
+    fn only_a_restore_to_a_time_that_ends_online_may_finish_early() {
+        let steps = vec![
+            (BackupKind::Full, "/b/f.bak".to_string()),
+            (BackupKind::Log, "/b/1.trn".to_string()),
+            (BackupKind::Log, "/b/2.trn".to_string()),
+        ];
+        let finishes_early = |stop_at_utc, recovery_clause| {
+            generate_mssql_restore_script_with_options(
+                "App_RestoreTest",
+                &steps,
+                &MsSqlRestoreScriptOptions {
+                    stop_at_utc,
+                    recovery_clause,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .contains("= 'RESTORING'")
+        };
+        let time = Some(Utc::now());
+        assert!(finishes_early(time, MsSqlRecoveryClause::Recovery));
+        assert!(!finishes_early(None, MsSqlRecoveryClause::Recovery));
+        assert!(!finishes_early(time, MsSqlRecoveryClause::NoRecovery));
+    }
+
     #[tokio::test]
     async fn stage_and_decrypt_precommit_cancel_aborts_and_cleans_all_temp_files() {
         let dir = tempfile::tempdir().unwrap();

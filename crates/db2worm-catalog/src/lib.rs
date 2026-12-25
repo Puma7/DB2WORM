@@ -281,6 +281,19 @@ mod tests {
                 .deletable
                 .is_empty()
         );
+
+        // A DIFF names its full backup, which is not always the one right before it.
+        let mut manifests = vec![
+            file_backup(BackupKind::Full, 120),
+            file_backup(BackupKind::Full, 60),
+            file_backup(BackupKind::Diff, 5),
+            file_backup(BackupKind::Full, 0),
+        ];
+        manifests[2].original_file_name =
+            db2worm_core::file_index::tar_file_name("images", Some(manifests[0].backup_id));
+        let plan = plan_retention(&manifests, &policy, now);
+        let deletable: Vec<_> = plan.deletable.iter().map(|m| m.backup_id).collect();
+        assert_eq!(deletable, [manifests[1].backup_id]);
     }
 
     #[test]
