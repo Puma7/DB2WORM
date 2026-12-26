@@ -1,12 +1,15 @@
 //! Finds the files of a job.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use db2worm_core::file_index::{EntryKind, IndexEntry, archive_name, archive_path, mtime_ns};
 
 use super::BaseState;
+use super::frozen::{SourceView, may_hide_changes};
+use super::sqlite;
 use crate::file_jobs::FileJobConfig;
 
 /// One file, folder or link that belongs into the backup.
@@ -14,6 +17,8 @@ use crate::file_jobs::FileJobConfig;
 pub(super) struct FoundEntry {
     pub(super) source: PathBuf,
     pub(super) entry: IndexEntry,
+    /// A journal of SQLite lies next to the file, so its size and date do not show every change.
+    pub(super) has_journal: bool,
 }
 
 /// Path and reason of something that could not be read.
@@ -25,6 +30,8 @@ pub(super) struct Scan {
     pub(super) problems: Vec<Problem>,
     /// Archive paths of folders that could not be read. What the base has below them still counts.
     pub(super) unreadable: Vec<String>,
+    /// Where the files are read.
+    pub(super) view: SourceView,
 }
 
 impl Scan {
@@ -43,7 +50,8 @@ impl Scan {
                 let new = &item.entry;
                 (old.kind, old.size, old.mtime_ns, old.mode)
                     == (new.kind, new.size, new.mtime_ns, new.mode)
-            });
+            }) && !(item.entry.kind == EntryKind::File
+                && may_hide_changes(&item.source, item.entry.size, item.entry.mtime_ns));
         }
     }
 
@@ -61,7 +69,7 @@ impl Scan {
     pub(super) fn bytes_to_read(&self) -> u64 {
         self.found
             .iter()
-            .filter(|f| !f.entry.is_in_base)
+            .filter(|f| !f.entry.is_in_base || f.has_journal)
             .map(|f| f.entry.size)
             .sum()
     }
@@ -78,6 +86,7 @@ fn is_below(path: &str, folder: &str) -> bool {
 pub(super) fn scan(
     job: &FileJobConfig,
     own_folders: &[PathBuf],
+    view: SourceView,
     base: Option<&BaseState>,
     cancel: &AtomicBool,
 ) -> Option<Scan> {
@@ -86,7 +95,10 @@ pub(super) fn scan(
         .map(|dir| std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone()))
         .collect();
     let rules: Vec<Rule> = job.exclude.iter().filter_map(|p| Rule::new(p)).collect();
-    let mut result = Scan::default();
+    let mut result = Scan {
+        view,
+        ..Scan::default()
+    };
     for folder in &job.folders {
         let Some(in_archive) = archive_path(&folder.to_string_lossy()) else {
             continue; // refused by `validate_file_jobs`
@@ -111,7 +123,8 @@ pub(super) fn scan(
             continue;
         }
         // Nothing at all, so not only because of the exclusions.
-        let is_empty = std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none());
+        let is_empty = std::fs::read_dir(result.view.path(&root))
+            .is_ok_and(|mut entries| entries.next().is_none());
         let known = result.found.len();
         walk(root, in_archive.clone(), &own, &rules, &mut result, cancel)?;
         let had_files = base.is_some_and(|b| {
@@ -141,12 +154,12 @@ fn walk(
     result: &mut Scan,
     cancel: &AtomicBool,
 ) -> Option<()> {
-    let mut open = vec![(root, root_in_archive)];
-    while let Some((source, in_archive)) = open.pop() {
+    let mut open = vec![(root, root_in_archive, false)];
+    while let Some((source, in_archive, has_journal)) = open.pop() {
         if cancel.load(Ordering::Acquire) {
             return None;
         }
-        let meta = match std::fs::symlink_metadata(&source) {
+        let meta = match std::fs::symlink_metadata(result.view.path(&source)) {
             Ok(meta) => meta,
             // Deleted since its folder was listed.
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
@@ -168,21 +181,28 @@ fn walk(
             continue; // sockets, pipes and devices have no content
         };
         if kind == EntryKind::Folder {
-            let listed = std::fs::read_dir(&source)
+            let listed = std::fs::read_dir(result.view.path(&source))
                 .and_then(|entries| entries.collect::<Result<Vec<_>, _>>());
             match listed {
                 Ok(mut children) => {
                     children.sort_by_key(|c| std::cmp::Reverse(c.file_name()));
+                    let is_frozen = result.view.is_frozen(&source);
+                    let with_journal: HashSet<OsString> = children
+                        .iter()
+                        .filter(|_| !is_frozen)
+                        .filter_map(|c| sqlite::database_of_journal(&c.file_name()))
+                        .collect();
                     for child in children {
-                        let name = archive_name(child.file_name().as_encoded_bytes());
+                        let file_name = child.file_name();
+                        let name = archive_name(file_name.as_encoded_bytes());
                         let path = if in_archive.is_empty() {
                             name
                         } else {
                             format!("{in_archive}/{name}")
                         };
-                        let child = child.path();
+                        let child = source.join(&file_name);
                         if !own.contains(&child) && !is_excluded(rules, &path) {
-                            open.push((child, path));
+                            open.push((child, path, with_journal.contains(&file_name)));
                         }
                     }
                 }
@@ -208,7 +228,9 @@ fn walk(
                 mtime_ns: meta.modified().map_or(0, mtime_ns),
                 mode: mode(&meta),
                 is_in_base: false,
+                sha256: None,
             },
+            has_journal: has_journal && kind == EntryKind::File,
         });
     }
     Some(())

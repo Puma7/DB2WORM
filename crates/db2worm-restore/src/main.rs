@@ -1449,6 +1449,7 @@ mod tests {
                             mtime_ns: 1,
                             mode: None,
                             is_in_base: *is_in_base,
+                            sha256: None,
                         })
                         .collect(),
                 };

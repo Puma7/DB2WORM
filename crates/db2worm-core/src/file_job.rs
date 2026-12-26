@@ -69,6 +69,12 @@ pub struct FileJobConfig {
     /// `seven_zip` or `lz_lab`.
     pub format: ArchiveFormat,
     pub encrypt: bool,
+    /// Folder for a second copy of every backup, for example on a USB drive or in OneDrive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_copy_dir: Option<PathBuf>,
+    /// Days to keep the second copies. `None` never deletes any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_copy_retention_days: Option<u32>,
 }
 
 impl Default for FileJobConfig {
@@ -85,6 +91,8 @@ impl Default for FileJobConfig {
             full_every_days: 30,
             format: ArchiveFormat::SevenZip,
             encrypt: true,
+            local_copy_dir: None,
+            local_copy_retention_days: None,
         }
     }
 }
@@ -137,6 +145,12 @@ pub fn validate_file_jobs(jobs: &[FileJobConfig]) -> Result<(), String> {
             ));
         }
         validate_folders(name, &job.folders)?;
+        if let Some(dir) = job.local_copy_dir.as_ref().filter(|dir| !dir.is_absolute()) {
+            return Err(format!(
+                "file backup job '{name}': the folder for the second copy '{}' is not a complete path",
+                dir.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -227,6 +241,7 @@ mod tests {
         assert!(check(|j| j.format = ArchiveFormat::None).contains("format"));
         assert!(check(|j| j.folders.clear()).contains("at least one folder"));
         assert!(check(|j| j.folders = vec!["images".into()]).contains("complete path"));
+        assert!(check(|j| j.local_copy_dir = Some("copies".into())).contains("second copy"));
         assert!(check(|j| j.folders.push(j.folders[0].join("cache"))).contains("overlap"));
         assert!(check(|j| j.folders.insert(0, j.folders[0].join("cache"))).contains("overlap"));
         assert!(

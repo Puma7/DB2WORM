@@ -4,9 +4,11 @@
 //! compress, encrypt, upload, check. A FULL holds everything, a DIFF what changed since the FULL.
 //! These backups have a catalog of their own, so nothing about the databases changes.
 
+mod frozen;
 mod pack;
 mod restore;
 mod scan;
+mod sqlite;
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests;
@@ -20,14 +22,15 @@ use db2worm_archiver::{LzLabArchiver, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::{CatalogBackupRow, CatalogStore};
 use db2worm_core::file_index::{EntryKind, FileIndex, INDEX_VERSION, IndexEntry};
 use db2worm_core::{
-    AuditEvent, BackupId, BackupKind, DiskGuardConfig, FILE_BACKUP_DIR, MANIFEST_FILE_SUFFIX,
-    OperationId, SecretString,
+    AuditEvent, BackupId, BackupKind, BackupManifest, DiskGuardConfig, FILE_BACKUP_DIR, GIB,
+    MANIFEST_FILE_SUFFIX, OperationId, SecretString, available_space_bytes,
 };
 use db2worm_notify::ProblemKey;
 use db2worm_storage::{StorageBackend, join_rel};
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use self::frozen::SourceView;
 use self::pack::{FileProducer, PackRequest};
 pub(crate) use self::restore::{
     FILE_SCAN_KEY, FileRestore, default_restore_target, spawn_file_catalog_scan, spawn_file_restore,
@@ -42,10 +45,11 @@ use crate::executor::{
 use crate::file_jobs::FileJobConfig;
 use crate::jobs::ArchiveFormat;
 use crate::pipeline::{
-    NETWORK_PATH_INTERVAL, PipelineError, PipelineExecutionOptions,
-    execute_backup_pipeline_with_options, observe_network_path, with_live_network_path,
+    LocalCopyTarget, NETWORK_PATH_INTERVAL, PipelineError, PipelineExecutionOptions,
+    execute_backup_pipeline_with_options, has_copy, observe_network_path, with_live_network_path,
+    write_local_copy,
 };
-use crate::run_profile::PHASE_SCANNING_FILES;
+use crate::run_profile::{PHASE_LOCAL_COPY, PHASE_SCANNING_FILES};
 use crate::scheduler::ScheduledAction;
 use crate::web::AppState;
 use crate::{JobProgressHandle, Lane, write_json_atomic};
@@ -53,6 +57,8 @@ use crate::{JobProgressHandle, Lane, write_json_atomic};
 const CATALOG_FILE: &str = "files-catalog.db";
 /// Holds the file list of the last FULL of each job.
 const BASE_DIR: &str = "file_jobs";
+/// Ids of the snapshots that a run made, so that the next one can remove them after a crash.
+const SNAPSHOT_LIST: &str = "snapshots.txt";
 /// Pictures and documents hardly get smaller, so the archive may need as much space as the files.
 const STAGING_PERCENT: u64 = 200;
 /// Keeps a FULL that ran a bit late from moving the next one by a day.
@@ -131,6 +137,19 @@ pub(crate) fn forget_base(data_dir: &Path, job_id: &str) {
     {
         warn!(path = %path.display(), error = %err, "The file list of a deleted job could not be removed");
     }
+}
+
+/// The second copy of the backups of `job`, if it has a folder for it. In the folder they lie apart
+/// from the databases, as on the storage.
+pub(crate) fn local_copy_target(job: &FileJobConfig) -> Option<LocalCopyTarget> {
+    let dir = job.local_copy_dir.as_ref()?;
+    Some(LocalCopyTarget {
+        root: dir.join(FILE_BACKUP_DIR),
+        subfolder_per_database: true,
+        retention_days: job.local_copy_retention_days,
+        full_max_age_hours: Some(full_max_age_hours(job)),
+        ..LocalCopyTarget::default()
+    })
 }
 
 /// How old the newest FULL of a healthy job can get, before the cleanup of old backups stops: the
@@ -219,7 +238,7 @@ fn describe_problems(problems: &[Problem]) -> String {
     let next_step = if cfg!(windows) {
         "check that the drive is connected, that no program locks the files and that the DB2WORM service may read them"
     } else {
-        "check that the drive is connected and that the user db2worm may read the files, for example with: sudo setfacl -R -m u:db2worm:rX <folder>"
+        "check that the drive is connected and that the user db2worm may read the files, for example with: sudo setfacl -R -m u:db2worm:rX,d:u:db2worm:rX <folder>"
     };
     format!(
         "Not readable: {text}. Next step: {next_step}. If something is meant to be missing, remove it from the job"
@@ -279,6 +298,9 @@ struct Stored {
     changed: usize,
     archive: String,
     problems: Vec<Problem>,
+    /// See [`SourceView::failure`].
+    snapshot_failure: Option<String>,
+    local_copy_error: Option<String>,
     /// The next FULL is due, but would lose the folders that cannot be read.
     is_full_waiting: bool,
 }
@@ -306,13 +328,16 @@ async fn run_file_backup(
                 main_catalog,
                 &AuditEvent::success(op_id, "file_backup.complete", detail),
             );
-            (!stored.problems.is_empty()).then(|| {
+            let missing = (!stored.problems.is_empty()).then(|| {
                 Failure::new(
                     "E_FILES_MISSING",
                     format!(
-                        "The backup is stored, but {} file(s) or folder(s) are missing or in an older version. {}{}",
+                        "The backup is stored, but {} file(s) or folder(s) are missing, incomplete or in an older version. {}{}{}",
                         stored.problems.len(),
                         describe_problems(&stored.problems),
+                        stored.snapshot_failure.map_or_else(String::new, |reason| {
+                            format!(". Windows could not make a snapshot of the drive, so files in use could not be read ({reason})")
+                        }),
                         if stored.is_full_waiting {
                             ". The next full backup is due, but waits until all folders can be read. Until then the backups keep growing and old ones are not removed"
                         } else {
@@ -320,7 +345,20 @@ async fn run_file_backup(
                         }
                     ),
                 )
-            })
+            });
+            let copy = stored.local_copy_error.map(|detail| {
+                Failure::new(
+                    "E_LOCAL_COPY",
+                    format!("The backup is stored, but the second copy failed: {detail}. Next step: check the folder and its free space, then start the backup again"),
+                )
+            });
+            match (missing, copy) {
+                (Some(missing), Some(copy)) => Some(Failure::new(
+                    missing.code,
+                    format!("{}. {}", missing.message, copy.message),
+                )),
+                (missing, copy) => missing.or(copy),
+            }
         }
         Err(failure) if failure.is_cancelled() => {
             return cancelled(op_id, "Cancelled by operator".to_string());
@@ -456,6 +494,7 @@ async fn back_up(
         progress: Some(progress.clone()),
         lzlab,
         network_path_label,
+        local_copy: local_copy_target(job),
         full_max_age_hours: full_max_age_hours(job),
         ..PipelineExecutionOptions::default()
     };
@@ -508,6 +547,7 @@ async fn pack_and_store(
         ));
     }
 
+    let snapshot_failure = found.view.failure().map(str::to_string);
     let is_full_waiting = base
         .as_ref()
         .is_some_and(|b| b.is_overdue(job.full_every_days, started_at));
@@ -523,6 +563,10 @@ async fn pack_and_store(
     } else {
         found.found.iter().map(|f| f.entry.size).sum()
     };
+    let full_of_diff = base.as_ref().and_then(|b| {
+        let row = rows.iter().find(|r| r.manifest.backup_id == b.backup_id)?;
+        Some((b.rel_path.clone(), row.manifest.clone()))
+    });
     let producer = FileProducer::new(
         source_id.clone(),
         PackRequest {
@@ -573,7 +617,15 @@ async fn pack_and_store(
         Box::pin(run),
     )
     .await;
-    let outcome = outcome?;
+    let mut outcome = outcome?;
+    if let (None, Some(target), Some((rel_path, full))) =
+        (&outcome.local_copy_error, &options.local_copy, full_of_diff)
+    {
+        outcome.local_copy_error =
+            add_full_to_copy(cfg, target, backend, &rel_path, &full, progress)
+                .await
+                .err();
+    }
     let packed = producer.into_packed().ok_or_else(|| {
         Failure::new(
             "E_PRODUCER",
@@ -594,6 +646,8 @@ async fn pack_and_store(
         changed: files(|e| !e.is_in_base),
         archive: outcome.remote_archive_path.clone(),
         problems: packed.problems,
+        local_copy_error: outcome.local_copy_error,
+        snapshot_failure,
         is_full_waiting,
     };
     if kind == BackupKind::Full {
@@ -612,6 +666,85 @@ async fn pack_and_store(
         }
     }
     Ok(stored)
+}
+
+/// Fetches the FULL of a DIFF from the storage if the second copy lacks it, because the folder is
+/// new or an earlier copy failed. Without it the copied DIFF could not be restored.
+async fn add_full_to_copy(
+    cfg: &DaemonConfig,
+    target: &LocalCopyTarget,
+    backend: &dyn StorageBackend,
+    rel_path: &str,
+    full: &BackupManifest,
+    progress: &JobProgressHandle,
+) -> Result<(), String> {
+    if has_copy(target, full) {
+        return Ok(());
+    }
+    let op_id = progress.operation_id();
+    progress.begin_side_step(PHASE_LOCAL_COPY);
+    let work_dir = cfg
+        .data_dir
+        .join("standby_work")
+        .join(format!("files_{op_id}"));
+    let copy = async {
+        std::fs::create_dir_all(&work_dir).map_err(|err| err.to_string())?;
+        let sidecar = full.recovery_sidecar.as_ref();
+        let needed = full
+            .archive_size_bytes
+            .saturating_add(sidecar.map_or(0, |sc| sc.size_bytes))
+            .saturating_add(cfg.server.min_free_disk_gb.min(5) * GIB);
+        if available_space_bytes(&work_dir).is_ok_and(|free| free < needed) {
+            return Err(format!("not enough free space in '{}'", work_dir.display()));
+        }
+        let archive = work_dir.join(&full.archive_file_name);
+        backend
+            .read_file_to_local(rel_path, &archive)
+            .await
+            .map_err(|err| err.to_string())?;
+        let local_sidecar = match sidecar {
+            Some(sc) => {
+                let dir = rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let local = work_dir.join(&sc.file_name);
+                backend
+                    .read_file_to_local(&join_rel(dir, &sc.file_name), &local)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Some(local)
+            }
+            None => None,
+        };
+        write_local_copy(
+            cfg,
+            None,
+            target,
+            &archive,
+            local_sidecar.as_deref(),
+            full,
+            op_id,
+        )
+        .await
+    };
+    let copied = tokio::select! {
+        biased;
+        () = progress.wait_cancelled() => Err("cancelled".to_string()),
+        copied = copy => copied,
+    };
+    let _ = std::fs::remove_dir_all(&work_dir);
+    progress.end_step(PHASE_LOCAL_COPY);
+    match copied {
+        Ok(_) => {
+            progress.add_step_bytes(&[PHASE_LOCAL_COPY], full.archive_size_bytes);
+            Ok(())
+        }
+        Err(err) => {
+            let err = format!(
+                "the full backup that the changes build on is missing in the folder and could not be added: {err}"
+            );
+            progress.fail_step(&[PHASE_LOCAL_COPY], &err);
+            Err(err)
+        }
+    }
 }
 
 /// The pipeline plans half of a database for a DIFF. Here the size is known, and the archive needs
@@ -660,10 +793,21 @@ async fn scan_in_background(
 ) -> Result<(Scan, Option<BaseState>), Failure> {
     let own_folders: Vec<PathBuf> = std::iter::once(cfg.data_dir.clone())
         .chain(cfg.storage.local_path.clone())
+        // Also those of other jobs. Only the part that DB2WORM fills: the folder itself may be a
+        // whole OneDrive.
+        .chain(
+            cfg.file_jobs
+                .iter()
+                .chain(std::iter::once(job))
+                .filter_map(local_copy_target)
+                .map(|target| target.root),
+        )
         .collect();
     let job = job.clone();
+    let snapshot_list = cfg.data_dir.join(BASE_DIR).join(SNAPSHOT_LIST);
     tokio::task::spawn_blocking(move || {
-        let mut found = scan(&job, &own_folders, base.as_ref(), &cancel)?;
+        let view = SourceView::freeze(&job.folders, snapshot_list);
+        let mut found = scan(&job, &own_folders, view, base.as_ref(), &cancel)?;
         // While a folder is out of reach, a FULL would sooner or later drop its last backup.
         let base = base
             .filter(|b| !b.is_overdue(job.full_every_days, now) || !found.unreadable.is_empty());

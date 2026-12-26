@@ -535,6 +535,7 @@ mod tests {
             mtime_ns: 1_000,
             mode: None,
             is_in_base: false,
+            sha256: None,
         }
     }
 

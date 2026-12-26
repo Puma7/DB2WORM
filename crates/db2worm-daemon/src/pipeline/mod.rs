@@ -753,10 +753,9 @@ pub use self::benchmark::{
     run_storage_ab_upload_benchmark_with_options, upload_target_key, upload_worm_test_file,
     upload_worm_test_file_to_backend,
 };
-use self::local_copy::write_local_copy;
 pub(crate) use self::local_copy::{
     CopyDatabase, OfflineStorage, check_copy_folder_writable, clean_copy_folder,
-    databases_in_copy_folder, is_inside, preview_copy_cleanup,
+    databases_in_copy_folder, has_copy, is_inside, preview_copy_cleanup, write_local_copy,
 };
 pub use self::local_copy::{
     LocalCopyContent, LocalCopyTarget, cloud_sync_service, local_copy_folder_conflict,

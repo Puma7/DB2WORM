@@ -9,11 +9,11 @@ use db2worm_core::BackupKind;
 use db2worm_core::file_index::restorable_file_backups;
 
 use crate::file_backup::{
-    FILE_SCAN_KEY, FileRestore, default_restore_target, forget_base, open_catalog,
-    spawn_file_backup, spawn_file_catalog_scan, spawn_file_restore,
+    FILE_SCAN_KEY, FileRestore, default_restore_target, forget_base, local_copy_target,
+    open_catalog, spawn_file_backup, spawn_file_catalog_scan, spawn_file_restore,
 };
 use crate::file_jobs::{FILE_JOB_SCOPE, FileJobConfig, MAX_FULL_EVERY_DAYS};
-use crate::pipeline::is_inside;
+use crate::pipeline::{is_inside, local_copy_folder_conflict};
 
 const PAGE: &str = "/files";
 /// Backups offered for a restore, newest first.
@@ -71,6 +71,8 @@ struct FileFormView {
     full_every_days: u32,
     is_lzlab: bool,
     encrypt: bool,
+    local_copy_dir: String,
+    local_copy_retention_days: String,
 }
 
 struct FileBackupView {
@@ -149,6 +151,15 @@ fn form_view(job: &FileJobConfig, locale: Locale) -> FileFormView {
         full_every_days: job.full_every_days,
         is_lzlab: job.format == ArchiveFormat::LzLab,
         encrypt: job.encrypt,
+        local_copy_dir: job
+            .local_copy_dir
+            .as_ref()
+            .map(|dir| dir.display().to_string())
+            .unwrap_or_default(),
+        local_copy_retention_days: job
+            .local_copy_retention_days
+            .map(|days| days.to_string())
+            .unwrap_or_default(),
     }
 }
 
@@ -455,6 +466,13 @@ fn job_from_form(body: &str) -> FileJobConfig {
             ArchiveFormat::SevenZip
         },
         encrypt: !field("encrypt").is_empty(),
+        local_copy_dir: Some(field("local_copy_dir"))
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from),
+        local_copy_retention_days: field("local_copy_retention_days")
+            .parse()
+            .ok()
+            .filter(|days| *days > 0),
     }
 }
 
@@ -524,6 +542,19 @@ pub(super) async fn save_file_job_handler(
     } else {
         job.id = free_id(&job.name, &candidate.file_jobs);
         candidate.file_jobs.push(job.clone());
+    }
+    if let Some(target) = local_copy_target(&job)
+        && let Some(reason) = local_copy_folder_conflict(&candidate, None, &target.root)
+    {
+        let notice = Notice::error(
+            op_id,
+            say!(
+                locale,
+                "Nicht gespeichert: Der Ordner für die zweite Kopie liegt im Backup-Speicher selbst oder im Arbeitsordner von DB2WORM. Wähle einen Ordner auf einem anderen Laufwerk.",
+                "Not saved, second copy: {reason}"
+            ),
+        );
+        return render_page(&state, locale, theme, Some(entered), notice).await;
     }
     if let Err(err) = save_config_async(candidate.clone(), state.config_path.clone()).await {
         let notice = Notice::error(
@@ -782,6 +813,23 @@ pub(super) async fn restore_files_handler(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folder_for_the_second_copy_survives_the_form() {
+        let job = job_from_form(
+            "name=A&folders=%2Fsrv%2Fa&start_time=20%3A00&local_copy_dir=+%2Fmnt%2Fusb+&local_copy_retention_days=7",
+        );
+        assert_eq!(job.local_copy_dir.as_deref(), Some(Path::new("/mnt/usb")));
+        assert_eq!(job.local_copy_retention_days, Some(7));
+        let view = form_view(&job, Locale::En);
+        assert_eq!(view.local_copy_dir, "/mnt/usb");
+        assert_eq!(view.local_copy_retention_days, "7");
+        let none = job_from_form("local_copy_dir=+&local_copy_retention_days=0");
+        assert_eq!(
+            (none.local_copy_dir, none.local_copy_retention_days),
+            (None, None)
+        );
+    }
 
     #[test]
     fn restored_files_never_go_among_the_files_of_db2worm() {

@@ -212,7 +212,7 @@ pub fn cloud_sync_service(path: &str) -> Option<&'static str> {
 }
 
 /// Copies a finished backup into the folder and verifies the SHA-256 of what was written.
-pub(super) async fn write_local_copy(
+pub(crate) async fn write_local_copy(
     cfg: &DaemonConfig,
     staging_root: Option<&Path>,
     target: &LocalCopyTarget,
@@ -460,6 +460,20 @@ impl CopyDatabase {
 }
 
 type Copy = (PathBuf, BackupManifest);
+
+/// Whether the folder holds a complete copy of this backup.
+pub(crate) fn has_copy(target: &LocalCopyTarget, manifest: &BackupManifest) -> bool {
+    let dir = target.dir_for(manifest);
+    let has = |name: &str, bytes: u64| {
+        std::fs::metadata(dir.join(name)).is_ok_and(|m| m.is_file() && m.len() == bytes)
+    };
+    dir.join(manifest.manifest_file_name()).is_file()
+        && has(&manifest.archive_file_name, manifest.archive_size_bytes)
+        && manifest
+            .recovery_sidecar
+            .as_ref()
+            .is_none_or(|sc| has(&sc.file_name, sc.size_bytes))
+}
 
 /// All complete copies of `database`, with their folders.
 fn list_copies(target: &LocalCopyTarget, database: &CopyDatabase) -> Vec<Copy> {

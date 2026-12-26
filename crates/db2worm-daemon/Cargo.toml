@@ -33,6 +33,7 @@ db2worm-storage.workspace = true
 db2worm-tailscale.workspace = true
 hex.workspace = true
 reqwest.workspace = true
+rusqlite = { workspace = true, features = ["backup"] }
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -54,7 +55,6 @@ libc = "0.2"
 windows-service.workspace = true
 
 [dev-dependencies]
-rusqlite.workspace = true
 db2worm-archiver = { workspace = true, features = ["test-utils"] }
 db2worm-storage = { workspace = true, features = ["test-utils"] }
 db2worm-watch.workspace = true

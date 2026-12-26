@@ -1709,6 +1709,8 @@ jobs:
           $healthAfter = Invoke-WebRequest -Uri "http://127.0.0.1:8742/health" -UseBasicParsing -TimeoutSec 5
           if ($healthAfter.StatusCode -ne 200) { throw "DB2WORM service /health failed after backups" }
 
+          .\.github\scripts\windows_file_backup.ps1 -SqlCmdTrust ($sqlcmdTrust -join " ")
+
           # 5) Clean MSI uninstall removes Windows Service while preserving C:\ProgramData\DB2WORM\db2worm.toml (Permanent=yes)
           $uninstallLog = Join-Path $PWD "msi-uninstall.log"
           $uninst = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/x `"$msiPath`" /qn /l*v `"$uninstallLog`""

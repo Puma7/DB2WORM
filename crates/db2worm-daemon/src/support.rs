@@ -756,7 +756,7 @@ impl SupportRedactor {
         for job in &cfg.file_jobs {
             let job_alias = self.alias_job(&job.id);
             self.register_known(&job.name, &job_alias);
-            for folder in &job.folders {
+            for folder in job.folders.iter().chain(&job.local_copy_dir) {
                 let _ = self.alias_dir(&folder.display().to_string());
             }
             for path in job.exclude.iter().filter(|p| p.contains(['/', '\\'])) {

@@ -467,7 +467,9 @@ fn a_file_that_shrinks_while_it_is_read_leaves_the_archive_intact() {
                 mtime_ns: 1,
                 mode: None,
                 is_in_base: false,
+                sha256: None,
             },
+            has_journal: false,
         }
     };
     let mut gone = file("gone", "g", 1);
@@ -536,7 +538,14 @@ async fn an_excluded_source_folder_is_left_out() {
         setup.path("private").display().to_string(),
     ] {
         setup.job.exclude = vec![rule];
-        let found = super::scan::scan(&setup.job, &[], None, &AtomicBool::new(false)).unwrap();
+        let found = super::scan::scan(
+            &setup.job,
+            &[],
+            SourceView::default(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         let private = setup.path("private");
         assert!(!found.found.is_empty());
         assert!(found.found.iter().all(|f| !f.source.starts_with(&private)));
@@ -555,15 +564,30 @@ fn exclusions_do_not_make_a_folder_an_unplugged_drive() {
         subdir: String::new(),
         rel_path: String::new(),
         archive_bytes: 0,
-        entries: super::scan::scan(&setup.job, &[], None, &AtomicBool::new(false))
-            .unwrap()
-            .found
-            .into_iter()
-            .map(|f| f.entry)
-            .collect(),
+        entries: super::scan::scan(
+            &setup.job,
+            &[],
+            SourceView::default(),
+            None,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .found
+        .into_iter()
+        .map(|f| f.entry)
+        .collect(),
     };
     setup.job.exclude = vec!["a.txt".to_string(), "2026".to_string()];
-    let scan = || super::scan::scan(&setup.job, &[], Some(&base), &AtomicBool::new(false)).unwrap();
+    let scan = || {
+        super::scan::scan(
+            &setup.job,
+            &[],
+            SourceView::default(),
+            Some(&base),
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+    };
     assert!(scan().problems.is_empty());
 
     fs::remove_dir_all(setup.path("src")).unwrap();
@@ -621,7 +645,14 @@ fn a_file_that_was_replaced_since_the_scan_is_not_read() {
         folders: vec![root.join("src")],
         ..FileJobConfig::default()
     };
-    let scanned = scan(&job, &[], None, &AtomicBool::new(false)).unwrap();
+    let scanned = scan(
+        &job,
+        &[],
+        SourceView::default(),
+        None,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
     fs::remove_file(root.join("src/link")).unwrap();
     std::os::unix::fs::symlink(root.join("secret/key"), root.join("src/link")).unwrap();
     fs::remove_dir_all(root.join("src/sub")).unwrap();
@@ -657,4 +688,336 @@ fn a_file_that_was_replaced_since_the_scan_is_not_read() {
         .collect();
     assert_eq!(files, ["ok"]);
     assert_eq!(packed.problems.len(), 3, "{:?}", packed.problems);
+}
+
+/// Reads a restored database with everything that lies next to it.
+fn rows_in(database: &Path) -> i64 {
+    let db = rusqlite::Connection::open(database).unwrap();
+    let state: String = db
+        .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(state, "ok");
+    db.query_row("SELECT count(*) FROM t", [], |r| r.get(0))
+        .unwrap()
+}
+
+/// A database that stays open, as in a running program.
+fn open_database(path: &Path, journal_mode: &str) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(path).unwrap();
+    db.pragma_update(None, "journal_mode", journal_mode)
+        .unwrap();
+    db.execute_batch(
+        "PRAGMA wal_autocheckpoint = 0; CREATE TABLE t (x); INSERT INTO t VALUES (1);",
+    )
+    .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn sqlite_databases_in_use_are_stored_complete() {
+    let setup = Setup::new();
+    let open: Vec<_> = ["wal", "delete", "persist"]
+        .into_iter()
+        .map(|mode| {
+            let name = format!("{mode} ä%.db");
+            let db = open_database(&setup.path("src").join(&name), mode);
+            (name, db)
+        })
+        .collect();
+    setup.back_up_ok().await;
+    for (_, db) in &open {
+        // Neither the size nor, in WAL mode, the date of the database file changes.
+        db.execute("INSERT INTO t VALUES (2)", []).unwrap();
+    }
+    setup.back_up_ok().await;
+    // Not committed, so not part of the next backup.
+    for (_, db) in &open {
+        db.execute_batch("BEGIN; INSERT INTO t VALUES (3);")
+            .unwrap();
+    }
+    setup.back_up_ok().await;
+
+    let rows = setup.stored();
+    for (row, expected) in rows.iter().zip([2, 2, 1]) {
+        let target = format!("out-{}", row.manifest.backup_id);
+        let done = setup.restore(row, &target).await;
+        assert!(done.failed_dbs.is_empty(), "{done:?}");
+        for (name, _) in &open {
+            assert_eq!(rows_in(&setup.restored(&target, name)), expected, "{name}");
+        }
+    }
+    // The programs go on undisturbed.
+    for (_, db) in &open {
+        db.execute_batch("COMMIT").unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_open_but_unchanged_sqlite_database_is_not_stored_again() {
+    let setup = Setup::new();
+    let db = open_database(&setup.path("src/a.db"), "wal");
+    db.execute_batch("CREATE TABLE big (x); INSERT INTO big VALUES (randomblob(300000));")
+        .unwrap();
+    setup.back_up_ok().await;
+    setup.back_up_ok().await;
+    let base = BaseState::load(&setup.cfg.data_dir, "images").unwrap();
+    assert!(!base.entries.iter().any(|e| e.path.contains(".db-")));
+    assert!(setup.stored()[0].manifest.original_size_bytes < 100_000);
+    // Closing removes the journal and changes the file, but not its content.
+    drop(db);
+    setup.back_up_ok().await;
+    let done = setup.restore(&setup.stored()[0], "out").await;
+    assert!(done.failed_dbs.is_empty(), "{done:?}");
+    assert_eq!(rows_in(&setup.restored("out", "a.db")), 1);
+    // Nothing is left next to the database of the other program.
+    let left: Vec<_> = fs::read_dir(setup.path("src"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("a.db"))
+        .collect();
+    assert_eq!(left, ["a.db"]);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_sqlite_database_that_sqlite_cannot_copy_is_stored_with_an_alert() {
+    let setup = Setup::new();
+    let path = setup.path("src/broken.db");
+    let mut content = b"SQLite format 3\0".to_vec();
+    content.resize(200, 7);
+    fs::write(&path, &content).unwrap();
+    setup.back_up_ok().await; // nobody uses it, so the file is as good as the original
+    fs::write(setup.path("src/broken.db-journal"), "in use").unwrap();
+    let summary = setup.back_up().await;
+    assert!(
+        summary.failed_dbs[0].1.contains("possibly damaged"),
+        "{summary:?}"
+    );
+    let done = setup.restore(&setup.stored()[0], "out").await;
+    assert!(done.failed_dbs.is_empty(), "{done:?}");
+    assert_eq!(
+        fs::read(setup.restored("out", "broken.db")).unwrap(),
+        content
+    );
+    assert!(setup.restored("out", "broken.db-journal").exists());
+}
+
+#[test]
+fn a_sqlite_database_that_changes_all_the_time_is_copied_in_the_end() {
+    use std::sync::atomic::Ordering;
+    let dir = tempdir().unwrap();
+    let path = fs::canonicalize(dir.path()).unwrap().join("busy.db");
+    let db = open_database(&path, "delete");
+    db.execute_batch(
+        "PRAGMA synchronous = OFF;
+         CREATE TABLE a (x); CREATE TABLE b (x); INSERT INTO a VALUES (0); INSERT INTO b VALUES (0);
+         CREATE TABLE big (x); INSERT INTO big VALUES (zeroblob(30000000));",
+    )
+    .unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(20)).unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer = std::thread::spawn({
+        let stop = Arc::clone(&stop);
+        move || {
+            while !stop.load(Ordering::Acquire) {
+                db.execute_batch("BEGIN; UPDATE a SET x = x + 1; UPDATE b SET x = x + 1; COMMIT;")
+                    .unwrap();
+            }
+        }
+    });
+    let copy = dir.path().join("copy");
+    let result = super::sqlite::copy(&path, &copy, false, &AtomicBool::new(false));
+    stop.store(true, Ordering::Release);
+    writer.join().unwrap();
+    assert_eq!(result, Ok(()));
+    let db = rusqlite::Connection::open(&copy).unwrap();
+    let (a, b): (i64, i64) = db
+        .query_row("SELECT a.x, b.x FROM a, b", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(a, b);
+    assert!(a > 0);
+    assert_eq!(
+        super::sqlite::copy(&path, &copy, false, &AtomicBool::new(true)),
+        Err(super::sqlite::CopyError::Cancelled)
+    );
+}
+
+/// Needs the rights of an administrator, which the service has and GitHub's Windows machines too.
+#[cfg(windows)]
+#[tokio::test]
+async fn files_that_other_programs_lock_are_read_from_a_snapshot() {
+    use std::io::Write as _;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let setup = Setup::new();
+    let locked = setup.path("src/locked.dat");
+    fs::write(&locked, "old content").unwrap();
+    // Nobody else may open it, as with an Outlook file.
+    let mut program = fs::File::options()
+        .write(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+    assert!(fs::File::open(&locked).is_err());
+    setup.back_up_ok().await;
+    // The same size, and the file stays open.
+    program.write_all(b"new content").unwrap();
+    setup.back_up_ok().await;
+    fs::write(setup.path("src/a.txt"), "after").unwrap();
+
+    let rows = setup.stored();
+    assert_eq!(setup.kinds(), [BackupKind::Diff, BackupKind::Full]);
+    for (row, target, expected) in [
+        (&rows[1], "out-old", "old content"),
+        (&rows[0], "out-new", "new content"),
+    ] {
+        let done = setup.restore(row, target).await;
+        assert!(done.failed_dbs.is_empty(), "{done:?}");
+        let read = fs::read_to_string(setup.restored(target, "locked.dat"));
+        assert_eq!(read.unwrap(), expected);
+    }
+    assert!(
+        !setup
+            .cfg
+            .data_dir
+            .join(BASE_DIR)
+            .join(SNAPSHOT_LIST)
+            .exists(),
+        "the snapshots are removed"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_snapshot_is_removed_also_after_a_crash() {
+    fn exists(id: &str) -> bool {
+        let output = std::process::Command::new("vssadmin")
+            .args(["list", "shadows"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .to_lowercase()
+            .contains(&id.to_lowercase())
+    }
+    let dir = tempdir().unwrap();
+    let list = dir.path().join("snapshots.txt");
+    let folder = fs::canonicalize(dir.path()).unwrap();
+    let view = SourceView::freeze(std::slice::from_ref(&folder), list.clone());
+    assert_eq!(view.failure(), None);
+    assert!(view.is_frozen(&folder.join("x")));
+    let first = fs::read_to_string(&list).unwrap().trim().to_string();
+    assert!(first.starts_with('{') && exists(&first), "{first}");
+    std::mem::forget(view);
+    let view = SourceView::freeze(&[folder], list.clone());
+    let second = fs::read_to_string(&list).unwrap().trim().to_string();
+    drop(view);
+    assert!(!exists(&first) && !exists(&second), "{first} {second}");
+    assert!(!list.exists());
+}
+
+#[tokio::test]
+async fn the_second_copy_can_be_restored_without_the_storage() {
+    let mut setup = Setup::new();
+    // Inside a folder of the job: the copies must not end up in the next backup.
+    setup.job.local_copy_dir = Some(setup.path("src/usb"));
+    setup.back_up_ok().await;
+    fs::write(setup.path("src/a.txt"), "second").unwrap();
+    setup.back_up_ok().await;
+    let base = BaseState::load(&setup.cfg.data_dir, "images").unwrap();
+    assert!(!base.entries.iter().any(|e| e.path.contains("/usb/_files")));
+
+    let rows = setup.stored();
+    let mut from_copy = setup;
+    from_copy.cfg.storage.local_path = Some(from_copy.path("src/usb"));
+    from_copy.cfg.storage.subdir = String::new();
+    fs::remove_file(from_copy.cfg.data_dir.join(CATALOG_FILE)).unwrap();
+    let count = super::restore::read_catalog_from_storage(
+        &storage_config(&from_copy.cfg),
+        &from_copy.progress(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count, 2);
+    let done = from_copy.restore(&rows[0], "out").await;
+    assert!(done.failed_dbs.is_empty(), "{done:?}");
+    let read = |rel: &str| fs::read_to_string(from_copy.restored("out", rel)).unwrap();
+    assert_eq!(
+        (read("a.txt"), read("2026/b.jpg")),
+        ("second".into(), "picture".into())
+    );
+}
+
+#[tokio::test]
+async fn a_failed_second_copy_raises_an_alert_but_the_backup_counts() {
+    let mut setup = Setup::new();
+    fs::write(setup.path("file"), "").unwrap();
+    setup.job.local_copy_dir = Some(setup.path("file"));
+    let summary = setup.back_up().await;
+    assert!(
+        summary.failed_dbs[0].1.contains("second copy failed"),
+        "{summary:?}"
+    );
+    assert_eq!(setup.kinds(), [BackupKind::Full]);
+}
+
+/// Files below `dir`, without their folders.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_new_copy_folder_also_gets_the_full_of_the_diff() {
+    let mut setup = Setup::new();
+    setup.back_up_ok().await;
+    setup.job.local_copy_dir = Some(setup.path("usb"));
+    let full_dir = setup.path("usb/_files/images/FULL");
+    fs::write(setup.path("src/a.txt"), "second").unwrap();
+    setup.back_up_ok().await;
+    assert_eq!(setup.kinds(), [BackupKind::Diff, BackupKind::Full]);
+    let full = &setup.stored()[1].manifest;
+    let copied = file_names(&full_dir);
+    assert!(copied.contains(&full.archive_file_name), "{copied:?}");
+    assert!(copied.contains(&full.manifest_file_name()), "{copied:?}");
+    assert!(file_names(&setup.cfg.data_dir.join("standby_work")).is_empty());
+
+    // A damaged copy is replaced, and a FULL that cannot be fetched raises an alert.
+    let archive = full_dir.join(&full.archive_file_name);
+    fs::write(&archive, "x").unwrap();
+    setup.back_up_ok().await;
+    assert_eq!(
+        fs::metadata(&archive).unwrap().len(),
+        full.archive_size_bytes
+    );
+    fs::remove_dir_all(&full_dir).unwrap();
+    fs::write(&full_dir, "").unwrap();
+    let summary = setup.back_up().await;
+    let message = &summary.failed_dbs[0].1;
+    assert!(message.contains("the full backup that"), "{message}");
+}
+
+#[tokio::test]
+async fn copies_of_other_jobs_are_left_out_but_not_the_rest_of_their_folder() {
+    let mut setup = Setup::new();
+    fs::create_dir_all(setup.path("src/cloud/_files/other/FULL")).unwrap();
+    fs::write(setup.path("src/cloud/_files/other/FULL/x.7z"), "x").unwrap();
+    fs::write(setup.path("src/cloud/letter.txt"), "x").unwrap();
+    setup.cfg.file_jobs = vec![FileJobConfig {
+        local_copy_dir: Some(setup.path("src/cloud")),
+        ..FileJobConfig::default()
+    }];
+    setup.back_up_ok().await;
+    let base = BaseState::load(&setup.cfg.data_dir, "images").unwrap();
+    let has = |name: &str| base.entries.iter().any(|e| e.path.contains(name));
+    assert!(has("/cloud/letter.txt") && !has("_files"));
 }
