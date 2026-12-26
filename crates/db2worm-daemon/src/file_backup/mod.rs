@@ -22,8 +22,8 @@ use db2worm_archiver::{LzLabArchiver, SevenZipArchiver, SevenZipConfig};
 use db2worm_catalog::{CatalogBackupRow, CatalogStore};
 use db2worm_core::file_index::{EntryKind, FileIndex, INDEX_VERSION, IndexEntry};
 use db2worm_core::{
-    AuditEvent, BackupId, BackupKind, DiskGuardConfig, FILE_BACKUP_DIR, MANIFEST_FILE_SUFFIX,
-    OperationId, SecretString,
+    AuditEvent, BackupId, BackupKind, BackupManifest, DiskGuardConfig, FILE_BACKUP_DIR, GIB,
+    MANIFEST_FILE_SUFFIX, OperationId, SecretString, available_space_bytes,
 };
 use db2worm_notify::ProblemKey;
 use db2worm_storage::{StorageBackend, join_rel};
@@ -46,9 +46,10 @@ use crate::file_jobs::FileJobConfig;
 use crate::jobs::ArchiveFormat;
 use crate::pipeline::{
     LocalCopyTarget, NETWORK_PATH_INTERVAL, PipelineError, PipelineExecutionOptions,
-    execute_backup_pipeline_with_options, observe_network_path, with_live_network_path,
+    execute_backup_pipeline_with_options, has_copy, observe_network_path, with_live_network_path,
+    write_local_copy,
 };
-use crate::run_profile::PHASE_SCANNING_FILES;
+use crate::run_profile::{PHASE_LOCAL_COPY, PHASE_SCANNING_FILES};
 use crate::scheduler::ScheduledAction;
 use crate::web::AppState;
 use crate::{JobProgressHandle, Lane, write_json_atomic};
@@ -562,6 +563,10 @@ async fn pack_and_store(
     } else {
         found.found.iter().map(|f| f.entry.size).sum()
     };
+    let full_of_diff = base.as_ref().and_then(|b| {
+        let row = rows.iter().find(|r| r.manifest.backup_id == b.backup_id)?;
+        Some((b.rel_path.clone(), row.manifest.clone()))
+    });
     let producer = FileProducer::new(
         source_id.clone(),
         PackRequest {
@@ -612,7 +617,15 @@ async fn pack_and_store(
         Box::pin(run),
     )
     .await;
-    let outcome = outcome?;
+    let mut outcome = outcome?;
+    if let (None, Some(target), Some((rel_path, full))) =
+        (&outcome.local_copy_error, &options.local_copy, full_of_diff)
+    {
+        outcome.local_copy_error =
+            add_full_to_copy(cfg, target, backend, &rel_path, &full, progress)
+                .await
+                .err();
+    }
     let packed = producer.into_packed().ok_or_else(|| {
         Failure::new(
             "E_PRODUCER",
@@ -653,6 +666,85 @@ async fn pack_and_store(
         }
     }
     Ok(stored)
+}
+
+/// Fetches the FULL of a DIFF from the storage if the second copy lacks it, because the folder is
+/// new or an earlier copy failed. Without it the copied DIFF could not be restored.
+async fn add_full_to_copy(
+    cfg: &DaemonConfig,
+    target: &LocalCopyTarget,
+    backend: &dyn StorageBackend,
+    rel_path: &str,
+    full: &BackupManifest,
+    progress: &JobProgressHandle,
+) -> Result<(), String> {
+    if has_copy(target, full) {
+        return Ok(());
+    }
+    let op_id = progress.operation_id();
+    progress.begin_side_step(PHASE_LOCAL_COPY);
+    let work_dir = cfg
+        .data_dir
+        .join("standby_work")
+        .join(format!("files_{op_id}"));
+    let copy = async {
+        std::fs::create_dir_all(&work_dir).map_err(|err| err.to_string())?;
+        let sidecar = full.recovery_sidecar.as_ref();
+        let needed = full
+            .archive_size_bytes
+            .saturating_add(sidecar.map_or(0, |sc| sc.size_bytes))
+            .saturating_add(cfg.server.min_free_disk_gb.min(5) * GIB);
+        if available_space_bytes(&work_dir).is_ok_and(|free| free < needed) {
+            return Err(format!("not enough free space in '{}'", work_dir.display()));
+        }
+        let archive = work_dir.join(&full.archive_file_name);
+        backend
+            .read_file_to_local(rel_path, &archive)
+            .await
+            .map_err(|err| err.to_string())?;
+        let local_sidecar = match sidecar {
+            Some(sc) => {
+                let dir = rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                let local = work_dir.join(&sc.file_name);
+                backend
+                    .read_file_to_local(&join_rel(dir, &sc.file_name), &local)
+                    .await
+                    .map_err(|err| err.to_string())?;
+                Some(local)
+            }
+            None => None,
+        };
+        write_local_copy(
+            cfg,
+            None,
+            target,
+            &archive,
+            local_sidecar.as_deref(),
+            full,
+            op_id,
+        )
+        .await
+    };
+    let copied = tokio::select! {
+        biased;
+        () = progress.wait_cancelled() => Err("cancelled".to_string()),
+        copied = copy => copied,
+    };
+    let _ = std::fs::remove_dir_all(&work_dir);
+    progress.end_step(PHASE_LOCAL_COPY);
+    match copied {
+        Ok(_) => {
+            progress.add_step_bytes(&[PHASE_LOCAL_COPY], full.archive_size_bytes);
+            Ok(())
+        }
+        Err(err) => {
+            let err = format!(
+                "the full backup that the changes build on is missing in the folder and could not be added: {err}"
+            );
+            progress.fail_step(&[PHASE_LOCAL_COPY], &err);
+            Err(err)
+        }
+    }
 }
 
 /// The pipeline plans half of a database for a DIFF. Here the size is known, and the archive needs
@@ -701,7 +793,15 @@ async fn scan_in_background(
 ) -> Result<(Scan, Option<BaseState>), Failure> {
     let own_folders: Vec<PathBuf> = std::iter::once(cfg.data_dir.clone())
         .chain(cfg.storage.local_path.clone())
-        .chain(job.local_copy_dir.clone())
+        // Also those of other jobs. Only the part that DB2WORM fills: the folder itself may be a
+        // whole OneDrive.
+        .chain(
+            cfg.file_jobs
+                .iter()
+                .chain(std::iter::once(job))
+                .filter_map(local_copy_target)
+                .map(|target| target.root),
+        )
         .collect();
     let job = job.clone();
     let snapshot_list = cfg.data_dir.join(BASE_DIR).join(SNAPSHOT_LIST);

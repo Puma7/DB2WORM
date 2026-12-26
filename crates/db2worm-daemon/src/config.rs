@@ -913,6 +913,7 @@ impl DaemonConfig {
         });
         let mut paths: Vec<PathBuf> = std::iter::once(self.storage.local_path.as_ref())
             .chain(jobs)
+            .chain(self.file_jobs.iter().map(|job| job.local_copy_dir.as_ref()))
             .flatten()
             .filter(|p| !p.as_os_str().is_empty() && !p.starts_with(&self.data_dir))
             .cloned()
@@ -2573,9 +2574,13 @@ trust_server_certificate = true\n"
         let mut twin = job.clone();
         twin.options.temp_staging_dir = Some(PathBuf::new());
         cfg.jobs = vec![job, twin];
+        cfg.file_jobs = vec![crate::file_jobs::FileJobConfig {
+            local_copy_dir: Some(PathBuf::from("/srv/file-copies")),
+            ..Default::default()
+        }];
         assert_eq!(
             cfg.external_write_paths(),
-            vec![PathBuf::from("/mnt/usb"), PathBuf::from("/srv/copies")]
+            ["/mnt/usb", "/srv/copies", "/srv/file-copies"].map(PathBuf::from)
         );
         cfg.jobs[0].compression.password_env = "ERP_ARCHIVE_KEY".to_string();
         assert!(cfg.is_archive_password_key("erp_archive_key"));
@@ -2583,6 +2588,7 @@ trust_server_certificate = true\n"
         assert!(!cfg.is_archive_password_key("DB2WORM_SMB_PASSWORD"));
         cfg.storage.local_path = None;
         cfg.jobs.clear();
+        cfg.file_jobs.clear();
         assert!(cfg.external_write_paths().is_empty());
     }
 

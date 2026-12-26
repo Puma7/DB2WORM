@@ -927,7 +927,7 @@ async fn the_second_copy_can_be_restored_without_the_storage() {
     fs::write(setup.path("src/a.txt"), "second").unwrap();
     setup.back_up_ok().await;
     let base = BaseState::load(&setup.cfg.data_dir, "images").unwrap();
-    assert!(!base.entries.iter().any(|e| e.path.contains("/usb/")));
+    assert!(!base.entries.iter().any(|e| e.path.contains("/usb/_files")));
 
     let rows = setup.stored();
     let mut from_copy = setup;
@@ -961,4 +961,63 @@ async fn a_failed_second_copy_raises_an_alert_but_the_backup_counts() {
         "{summary:?}"
     );
     assert_eq!(setup.kinds(), [BackupKind::Full]);
+}
+
+/// Files below `dir`, without their folders.
+fn file_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn a_new_copy_folder_also_gets_the_full_of_the_diff() {
+    let mut setup = Setup::new();
+    setup.back_up_ok().await;
+    setup.job.local_copy_dir = Some(setup.path("usb"));
+    let full_dir = setup.path("usb/_files/images/FULL");
+    fs::write(setup.path("src/a.txt"), "second").unwrap();
+    setup.back_up_ok().await;
+    assert_eq!(setup.kinds(), [BackupKind::Diff, BackupKind::Full]);
+    let full = &setup.stored()[1].manifest;
+    let copied = file_names(&full_dir);
+    assert!(copied.contains(&full.archive_file_name), "{copied:?}");
+    assert!(copied.contains(&full.manifest_file_name()), "{copied:?}");
+    assert!(file_names(&setup.cfg.data_dir.join("standby_work")).is_empty());
+
+    // A damaged copy is replaced, and a FULL that cannot be fetched raises an alert.
+    let archive = full_dir.join(&full.archive_file_name);
+    fs::write(&archive, "x").unwrap();
+    setup.back_up_ok().await;
+    assert_eq!(
+        fs::metadata(&archive).unwrap().len(),
+        full.archive_size_bytes
+    );
+    fs::remove_dir_all(&full_dir).unwrap();
+    fs::write(&full_dir, "").unwrap();
+    let summary = setup.back_up().await;
+    let message = &summary.failed_dbs[0].1;
+    assert!(message.contains("the full backup that"), "{message}");
+}
+
+#[tokio::test]
+async fn copies_of_other_jobs_are_left_out_but_not_the_rest_of_their_folder() {
+    let mut setup = Setup::new();
+    fs::create_dir_all(setup.path("src/cloud/_files/other/FULL")).unwrap();
+    fs::write(setup.path("src/cloud/_files/other/FULL/x.7z"), "x").unwrap();
+    fs::write(setup.path("src/cloud/letter.txt"), "x").unwrap();
+    setup.cfg.file_jobs = vec![FileJobConfig {
+        local_copy_dir: Some(setup.path("src/cloud")),
+        ..FileJobConfig::default()
+    }];
+    setup.back_up_ok().await;
+    let base = BaseState::load(&setup.cfg.data_dir, "images").unwrap();
+    let has = |name: &str| base.entries.iter().any(|e| e.path.contains(name));
+    assert!(has("/cloud/letter.txt") && !has("_files"));
 }
