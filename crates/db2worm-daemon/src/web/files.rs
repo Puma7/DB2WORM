@@ -815,6 +815,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_folder_for_the_second_copy_survives_the_form() {
+        let job = job_from_form(
+            "name=A&folders=%2Fsrv%2Fa&start_time=20%3A00&local_copy_dir=+%2Fmnt%2Fusb+&local_copy_retention_days=7",
+        );
+        assert_eq!(job.local_copy_dir.as_deref(), Some(Path::new("/mnt/usb")));
+        assert_eq!(job.local_copy_retention_days, Some(7));
+        let view = form_view(&job, Locale::En);
+        assert_eq!(view.local_copy_dir, "/mnt/usb");
+        assert_eq!(view.local_copy_retention_days, "7");
+        let none = job_from_form("local_copy_dir=+&local_copy_retention_days=0");
+        assert_eq!(
+            (none.local_copy_dir, none.local_copy_retention_days),
+            (None, None)
+        );
+    }
+
+    #[test]
     fn restored_files_never_go_among_the_files_of_db2worm() {
         let dir = tempfile::tempdir().unwrap();
         let mut cfg = DaemonConfig {

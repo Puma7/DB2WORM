@@ -5,6 +5,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 
 ## [Unreleased]
 
+### Added
+- **Files and Folders: Open Files, SQLite and a Second Copy (Beta) (`db2worm-daemon`, `db2worm-core`):**
+  - On Windows, files that another program locks are read from a snapshot of the drive (VSS) instead of being skipped. SQL Server is not involved, so its backup chain stays as it is.
+  - SQLite databases can be backed up while a program uses them. Where there is no snapshot, SQLite itself makes the copy.
+  - A job can keep a second copy of its backups in another folder, for example on a USB drive or in OneDrive, for a chosen number of days.
+
 ## [1.0.0-rc.34] - 2026-12-25
 
 ### Added

@@ -73,6 +73,38 @@ impl Drop for SourceView {
     }
 }
 
+/// Whether the size and date of `live` may hide a change: Windows only writes the date of a file when
+/// the program that changed it closes it. `size` and `mtime_ns` are what the scan saw.
+#[cfg(windows)]
+pub(super) fn may_hide_changes(live: &Path, size: u64, mtime: i64) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_DELETE: u32 = 4;
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    // Without the right for others to write, this fails while a program has the file open for
+    // writing. The file is closed again at once.
+    let opened = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(live);
+    match opened {
+        // The program may have closed the file since the snapshot, and the date is there now.
+        Ok(file) => file.metadata().is_ok_and(|meta| {
+            let now = meta
+                .modified()
+                .map_or(0, db2worm_core::file_index::mtime_ns);
+            (meta.len(), now) != (size, mtime)
+        }),
+        Err(err) => err.raw_os_error() == Some(ERROR_SHARING_VIOLATION),
+    }
+}
+
+/// On other systems the date is always up to date.
+#[cfg(not(windows))]
+pub(super) fn may_hide_changes(_live: &Path, _size: u64, _mtime: i64) -> bool {
+    false
+}
+
 /// What the script that makes the snapshots said about one folder.
 #[cfg(any(windows, test))]
 #[derive(Debug, PartialEq, Eq)]
@@ -177,8 +209,8 @@ for ($i = 0; $i -lt $folders.Count; $i++) {
       for ($try = 1; ; $try++) {
         $result = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = $name; Context = 'ClientAccessible' }
         # 9: another snapshot is just being made.
-        if ($result.ReturnValue -ne 9 -or $try -ge 6) { break }
-        Start-Sleep -Seconds 10
+        if ($result.ReturnValue -ne 9 -or $try -ge 40) { break }
+        Start-Sleep -Seconds 3
       }
       if ($result.ReturnValue -ne 0) {
         $reasons = @{ 1 = 'access denied'; 4 = 'the file system of the drive has no snapshots'; 6 = 'not enough space for the snapshot'; 8 = 'the drive has too many snapshots'; 9 = 'another program is making a snapshot' }

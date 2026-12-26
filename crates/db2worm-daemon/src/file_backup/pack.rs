@@ -265,11 +265,22 @@ impl TarWriter<'_> {
         if found.entry.kind != EntryKind::File {
             return self.add_folder_or_link(found).map(Added::from);
         }
-        let mut file = open_scanned(&self.view.path(&found.source)).map_err(PackError::Source)?;
-        // On a frozen drive the database and its journals belong together as they are.
-        if !self.view.is_frozen(&found.source)
-            && let Some(header) = sqlite::read_header(&mut file).map_err(PackError::Source)?
-        {
+        // On a frozen drive a database and its journals belong together as they are.
+        if self.view.is_frozen(&found.source) {
+            let snapshot = self.view.path(&found.source);
+            let added = open_scanned(&snapshot)
+                .map_err(PackError::Source)
+                .and_then(|file| self.add_file(found, file));
+            match added {
+                Ok(entry) => return Ok(entry.into()),
+                Err(fatal @ PackError::Fatal(_)) => return Err(fatal),
+                // For example a file of OneDrive that is only in the cloud: only the drive itself
+                // can load it.
+                Err(PackError::Source(_)) => {}
+            }
+        }
+        let mut file = open_scanned(&found.source).map_err(PackError::Source)?;
+        if let Some(header) = sqlite::read_header(&mut file).map_err(PackError::Source)? {
             // Closing the file later would end the lock that SQLite needs for its copy.
             drop(file);
             return self.add_sqlite(found, known, header.is_wal);

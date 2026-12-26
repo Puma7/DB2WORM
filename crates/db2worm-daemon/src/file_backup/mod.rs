@@ -237,7 +237,7 @@ fn describe_problems(problems: &[Problem]) -> String {
     let next_step = if cfg!(windows) {
         "check that the drive is connected, that no program locks the files and that the DB2WORM service may read them"
     } else {
-        "check that the drive is connected and that the user db2worm may read the files, for example with: sudo setfacl -R -m u:db2worm:rX <folder>"
+        "check that the drive is connected and that the user db2worm may read the files, for example with: sudo setfacl -R -m u:db2worm:rX,d:u:db2worm:rX <folder>"
     };
     format!(
         "Not readable: {text}. Next step: {next_step}. If something is meant to be missing, remove it from the job"

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use db2worm_core::file_index::{EntryKind, IndexEntry, archive_name, archive_path, mtime_ns};
 
 use super::BaseState;
-use super::frozen::SourceView;
+use super::frozen::{SourceView, may_hide_changes};
 use super::sqlite;
 use crate::file_jobs::FileJobConfig;
 
@@ -50,7 +50,8 @@ impl Scan {
                 let new = &item.entry;
                 (old.kind, old.size, old.mtime_ns, old.mode)
                     == (new.kind, new.size, new.mtime_ns, new.mode)
-            });
+            }) && !(item.entry.kind == EntryKind::File
+                && may_hide_changes(&item.source, item.entry.size, item.entry.mtime_ns));
         }
     }
 

@@ -1,0 +1,8 @@
+# Windows makes one snapshot of a drive at a time; more tests at once would only wait for each other.
+[test-groups]
+drive-snapshots = { max-threads = 1 }
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(db2worm-daemon) & test(/^file_backup::tests::/)'
+test-group = 'drive-snapshots'

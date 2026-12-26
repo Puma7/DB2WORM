@@ -5089,3 +5089,39 @@ async fn reloading_after_an_action_does_not_repeat_it_and_backup_now_includes_fi
     }
     assert!(state.config_snapshot().jobs.is_empty());
 }
+
+#[tokio::test]
+async fn a_second_copy_of_files_never_goes_into_the_backup_storage() {
+    let dir = tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let mut cfg = state.config_snapshot();
+    let nas = dir.path().join("nas");
+    cfg.storage.local_path = Some(nas.clone());
+    let inside = nas.join(&cfg.storage.subdir).join("x");
+    state.replace_config(cfg);
+    for (folder, status) in [
+        (inside, StatusCode::OK),
+        (dir.path().join("usb"), StatusCode::SEE_OTHER),
+    ] {
+        let form = |path: &std::path::Path| {
+            path.display()
+                .to_string()
+                .replace('\\', "%5C")
+                .replace(':', "%3A")
+        };
+        let body = format!(
+            "name=Docs&folders={}&start_time=20%3A00&weekdays=1&full_every_days=30&local_copy_dir={}",
+            form(dir.path()),
+            form(&folder)
+        );
+        let resp = files::save_file_job_handler(
+            State(Arc::clone(&state)),
+            csrf_headers(&state),
+            german(),
+            body,
+        )
+        .await;
+        assert_eq!(resp.status(), status);
+    }
+    assert_eq!(state.config_snapshot().file_jobs.len(), 1);
+}

@@ -893,26 +893,28 @@ async fn files_that_other_programs_lock_are_read_from_a_snapshot() {
 #[cfg(windows)]
 #[test]
 fn a_snapshot_is_removed_also_after_a_crash() {
-    fn count() -> usize {
+    fn exists(id: &str) -> bool {
         let output = std::process::Command::new("vssadmin")
             .args(["list", "shadows"])
             .output()
             .unwrap();
         String::from_utf8_lossy(&output.stdout)
-            .matches("HarddiskVolumeShadowCopy")
-            .count()
+            .to_lowercase()
+            .contains(&id.to_lowercase())
     }
     let dir = tempdir().unwrap();
     let list = dir.path().join("snapshots.txt");
     let folder = fs::canonicalize(dir.path()).unwrap();
-    let before = count();
     let view = SourceView::freeze(std::slice::from_ref(&folder), list.clone());
     assert_eq!(view.failure(), None);
     assert!(view.is_frozen(&folder.join("x")));
-    assert_eq!(count(), before + 1);
+    let first = fs::read_to_string(&list).unwrap().trim().to_string();
+    assert!(first.starts_with('{') && exists(&first), "{first}");
     std::mem::forget(view);
-    drop(SourceView::freeze(&[folder], list.clone()));
-    assert_eq!(count(), before);
+    let view = SourceView::freeze(&[folder], list.clone());
+    let second = fs::read_to_string(&list).unwrap().trim().to_string();
+    drop(view);
+    assert!(!exists(&first) && !exists(&second), "{first} {second}");
     assert!(!list.exists());
 }
 
