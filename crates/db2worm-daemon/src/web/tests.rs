@@ -3323,7 +3323,8 @@ fn state_with_mssql_job(dir: &std::path::Path) -> Arc<AppState> {
 }
 
 async fn wait_for_jobs(state: &AppState, finished: usize) -> Vec<crate::BackgroundJobStatus> {
-    for _ in 0..200 {
+    // A file backup on Windows first waits for a snapshot of the drive.
+    for _ in 0..1200 {
         let jobs = state.coordinator.list_jobs_snapshot(20).jobs;
         if jobs.iter().filter(|j| j.finished_at_utc.is_some()).count() >= finished {
             return jobs;

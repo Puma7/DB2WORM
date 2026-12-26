@@ -4,5 +4,5 @@ drive-snapshots = { max-threads = 1 }
 
 [[profile.default.overrides]]
 platform = 'cfg(windows)'
-filter = 'package(db2worm-daemon) & test(/^file_backup::tests::/)'
+filter = 'package(db2worm-daemon) & (test(/^file_backup::tests::/) | test(=web::tests::files_page_saves_runs_restores_and_deletes_a_job))'
 test-group = 'drive-snapshots'

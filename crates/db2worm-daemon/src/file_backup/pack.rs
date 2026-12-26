@@ -318,11 +318,12 @@ impl TarWriter<'_> {
         let mut failure = None;
         // Without its journal nobody uses a database in WAL mode, and SQLite would create one.
         if !is_wal || before.has_journal() {
-            let size = std::fs::metadata(source).map_err(PackError::Source)?.len();
-            self.check_state(size)?;
+            // Taken before copying: a change meanwhile then counts as new in the next backup.
+            let meta = std::fs::symlink_metadata(source).map_err(PackError::Source)?;
+            self.check_state(meta.len())?;
             let copy = self.path.with_extension("sqlite-copy");
             let added = match sqlite::copy(source, &copy, is_wal, &self.cancel) {
-                Ok(()) => Some(self.add_sqlite_copy(found, known, &copy)),
+                Ok(()) => Some(self.add_sqlite_copy(found, known, &copy, &meta)),
                 Err(CopyError::Cancelled) => Some(Err(PipelineError::Cancelled.into())),
                 Err(CopyError::Failed(reason)) => {
                     failure = Some(reason);
@@ -357,14 +358,14 @@ impl TarWriter<'_> {
         found: &FoundEntry,
         known: Option<&IndexEntry>,
         copy: &Path,
+        meta: &std::fs::Metadata,
     ) -> Result<Added, PackError> {
         let failed = |err: io::Error| PackError::Fatal(err.into());
-        let meta = std::fs::metadata(&found.source).map_err(PackError::Source)?;
         let (sha256, size) = sha256_file(copy).map_err(|err| failed(io::Error::other(err)))?;
         let entry = IndexEntry {
             size,
             mtime_ns: meta.modified().map_or(0, mtime_ns),
-            mode: super::scan::mode(&meta),
+            mode: super::scan::mode(meta),
             is_in_base: false,
             sha256: Some(sha256),
             ..found.entry.clone()
@@ -384,7 +385,7 @@ impl TarWriter<'_> {
         }
         self.check_state(size)?;
         let mut header = tar::Header::new_gnu();
-        header.set_metadata(&meta);
+        header.set_metadata(meta);
         header.set_size(size);
         let name = tar_name(&entry).map_err(PackError::Source)?;
         let content = File::open(copy).map_err(failed)?;
