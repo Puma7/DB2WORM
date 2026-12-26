@@ -41,6 +41,9 @@ pub struct IndexEntry {
     /// Unchanged since the FULL, so its content is only there.
     #[serde(rename = "b", default, skip_serializing_if = "std::ops::Not::not")]
     pub is_in_base: bool,
+    /// SHA-256 of a copied SQLite database, whose size and date do not show every change.
+    #[serde(rename = "h", default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
 }
 
 /// All files that existed when the backup ran.

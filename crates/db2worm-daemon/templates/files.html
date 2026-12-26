@@ -122,7 +122,7 @@
     <div class="field">
       <label class="field-label" for="file_job_folders">{% if is_de %}Ordner auf diesem Server, einer pro Zeile{% else %}Folders on this server, one per line{% endif %}</label>
       <textarea id="file_job_folders" name="folders" rows="4" required placeholder="{% if is_windows %}D:\{% if is_de %}Bilder{% else %}Images{% endif %}&#10;C:\{% if is_de %}Belege{% else %}Receipts{% endif %}{% else %}/srv/{% if is_de %}bilder{% else %}images{% endif %}&#10;/etc/nginx{% endif %}">{{ f.folders }}</textarea>
-      <div class="field-hint">{% if is_de %}Unterordner sind immer dabei. Datenbankdateien gehören nicht hierher, dafür gibt es die Backup-Jobs.{% else %}Subfolders are always included. Do not add database files here, use the backup jobs for them.{% endif %}</div>
+      <div class="field-hint">{% if is_de %}Unterordner sind immer dabei. SQLite-Datenbanken dürfen dabei sein, auch wenn sie gerade benutzt werden. Dateien von SQL Server und PostgreSQL gehören nicht hierher, dafür gibt es die Backup-Jobs.{% else %}Subfolders are always included. SQLite databases may be among them, also while they are in use. Do not add files of SQL Server or PostgreSQL here, use the backup jobs for them.{% endif %}</div>
     </div>
     <div class="field-grid-2">
       <div class="field">
@@ -137,12 +137,24 @@
       </div>
     </div>
     <details class="advanced">
-      <summary>{% if is_de %}Weitere Optionen: Ausnahmen, Vollsicherung, Verschlüsselung{% else %}More options: exclusions, full backup, encryption{% endif %}</summary>
+      <summary>{% if is_de %}Weitere Optionen: Ausnahmen, zweite Kopie, Vollsicherung, Verschlüsselung{% else %}More options: exclusions, second copy, full backup, encryption{% endif %}</summary>
       <div class="form-stack">
       <div class="field">
         <label class="field-label" for="file_job_exclude">{% if is_de %}Nicht sichern, ein Eintrag pro Zeile{% else %}Do not back up, one entry per line{% endif %}</label>
         <textarea id="file_job_exclude" name="exclude" rows="3" placeholder="*.tmp&#10;Thumbs.db">{{ f.exclude }}</textarea>
         <div class="field-hint">{% if is_de %}Ein Name wie *.tmp gilt überall, ein ganzer Pfad nur für diesen Ordner. * steht für beliebigen Text, ? für ein Zeichen.{% else %}A name like *.tmp applies everywhere, a full path only to that folder. * stands for any text, ? for one character.{% endif %}</div>
+      </div>
+      <div class="field-grid-2">
+        <div class="field">
+          <label class="field-label" for="file_job_copy">{% if is_de %}Zweite Kopie in diesem Ordner (optional){% else %}Second copy in this folder (optional){% endif %}</label>
+          <input id="file_job_copy" type="text" name="local_copy_dir" value="{{ f.local_copy_dir }}" placeholder="{% if is_windows %}E:\Backup{% else %}/mnt/usb/backup{% endif %}" />
+          <div class="field-hint">{% if is_de %}Zum Beispiel ein USB-Laufwerk oder dein OneDrive-Ordner. In der Cloud nur verschlüsselt ablegen.{% else %}For example a USB drive or your OneDrive folder. Use encryption for a cloud folder.{% endif %}</div>
+        </div>
+        <div class="field">
+          <label class="field-label" for="file_job_copy_days">{% if is_de %}Zweite Kopien aufbewahren (Tage){% else %}Keep second copies (days){% endif %}</label>
+          <input id="file_job_copy_days" type="number" name="local_copy_retention_days" min="1" max="36500" value="{{ f.local_copy_retention_days }}" placeholder="{% if is_de %}nie löschen{% else %}never delete{% endif %}" />
+          <div class="field-hint">{% if is_de %}Eine Vollsicherung bleibt, solange eine neuere Sicherung sie braucht.{% else %}A full backup stays as long as a newer backup needs it.{% endif %}</div>
+        </div>
       </div>
       <div class="field-grid-2">
         <div class="field">

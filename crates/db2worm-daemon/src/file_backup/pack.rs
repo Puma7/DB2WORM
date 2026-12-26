@@ -1,6 +1,6 @@
 //! Writes the found files into one tar file, with the index as its last entry.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -11,10 +11,13 @@ use async_trait::async_trait;
 use db2worm_core::file_index::{
     EntryKind, FileIndex, INDEX_ENTRY, IndexEntry, archive_name_bytes, mtime_ns, tar_file_name,
 };
+use db2worm_core::hash::sha256_file;
 use db2worm_core::{BackupKind, DatabaseEngine, check_available_space};
 
 use super::BaseState;
+use super::frozen::SourceView;
 use super::scan::{FoundEntry, Problem, Scan, reason};
+use super::sqlite::{self, CopyError, JournalState};
 use crate::pipeline::{BackupProducer, PipelineError, ProducedBackup};
 use crate::run_profile::PHASE_PACKING_FILES;
 
@@ -119,8 +122,28 @@ impl From<PipelineError> for PackError {
     }
 }
 
-struct TarWriter {
+/// One finished entry of the tar file.
+struct Added {
+    entry: IndexEntry,
+    /// The journals of this SQLite database are already part of the entry.
+    includes_journals: bool,
+    /// Why the content may be incomplete.
+    doubt: Option<String>,
+}
+
+impl From<IndexEntry> for Added {
+    fn from(entry: IndexEntry) -> Self {
+        Self {
+            entry,
+            includes_journals: false,
+            doubt: None,
+        }
+    }
+}
+
+struct TarWriter<'a> {
     tar: tar::Builder<BufWriter<File>>,
+    view: &'a SourceView,
     path: PathBuf,
     cancel: Arc<AtomicBool>,
     min_free_bytes: u64,
@@ -148,7 +171,9 @@ pub(super) fn pack(request: PackRequest, target: &Path) -> Result<(Packed, u64),
         index.entries.extend(scan.kept_from(base).map(keep));
     }
     let mut problems = scan.problems;
+    let mut journals_done: HashSet<String> = HashSet::new();
     let mut writer = TarWriter {
+        view: &scan.view,
         tar: tar::Builder::new(BufWriter::with_capacity(
             BUFFER_BYTES,
             File::create(target)?,
@@ -159,20 +184,30 @@ pub(super) fn pack(request: PackRequest, target: &Path) -> Result<(Packed, u64),
         written_since_check: 0,
     };
     for found in &scan.found {
-        if found.entry.is_in_base {
+        if journals_done.contains(&found.entry.path) {
+            continue;
+        }
+        if found.entry.is_in_base && !(found.has_journal && writer.is_sqlite(found)) {
             index.entries.push(found.entry.clone());
             continue;
         }
-        match writer.add(found) {
-            Ok(entry) => index.entries.push(entry),
+        let known = base_entries.get(found.entry.path.as_str()).copied();
+        match writer.add(found, known) {
+            Ok(added) => {
+                if added.includes_journals {
+                    journals_done.extend(sqlite::journal_names(&added.entry.path));
+                }
+                if let Some(doubt) = added.doubt {
+                    problems.push((found.source.display().to_string(), doubt));
+                }
+                index.entries.push(added.entry);
+            }
             // Deleted since the scan.
             Err(PackError::Source(err)) if err.kind() == io::ErrorKind::NotFound => {}
             Err(PackError::Source(err)) => {
                 problems.push((found.source.display().to_string(), reason(&err)));
                 // An older version is better than none.
-                index
-                    .entries
-                    .extend(base_entries.get(found.entry.path.as_str()).map(|e| keep(e)));
+                index.entries.extend(known.map(keep));
             }
             Err(PackError::Fatal(err)) => return Err(err),
         }
@@ -187,14 +222,15 @@ pub(super) fn pack(request: PackRequest, target: &Path) -> Result<(Packed, u64),
     Ok((Packed { index, problems }, size))
 }
 
-impl TarWriter {
-    fn add(&mut self, found: &FoundEntry) -> Result<IndexEntry, PackError> {
+impl TarWriter<'_> {
+    /// `known` is the same file in the FULL.
+    fn add(&mut self, found: &FoundEntry, known: Option<&IndexEntry>) -> Result<Added, PackError> {
         self.check_state(0)?;
-        match self.try_add(found) {
+        match self.try_add(found, known) {
             // Another program shortened the file meanwhile. That is over by now, or it is a file
             // that never holds still.
             Err(PackError::Source(err)) if err.kind() == io::ErrorKind::UnexpectedEof => {
-                self.try_add(found)
+                self.try_add(found, known)
             }
             result => result,
         }
@@ -214,24 +250,144 @@ impl TarWriter {
         Ok(())
     }
 
-    fn try_add(&mut self, found: &FoundEntry) -> Result<IndexEntry, PackError> {
-        let mut entry = found.entry.clone();
+    /// `true` if the file cannot be read, so that adding it reports the reason.
+    fn is_sqlite(&self, found: &FoundEntry) -> bool {
+        open_scanned(&self.view.path(&found.source))
+            .and_then(|mut file| sqlite::read_header(&mut file))
+            .map_or(true, |header| header.is_some())
+    }
+
+    fn try_add(
+        &mut self,
+        found: &FoundEntry,
+        known: Option<&IndexEntry>,
+    ) -> Result<Added, PackError> {
+        if found.entry.kind != EntryKind::File {
+            return self.add_folder_or_link(found).map(Added::from);
+        }
+        let mut file = open_scanned(&self.view.path(&found.source)).map_err(PackError::Source)?;
+        // On a frozen drive the database and its journals belong together as they are.
+        if !self.view.is_frozen(&found.source)
+            && let Some(header) = sqlite::read_header(&mut file).map_err(PackError::Source)?
+        {
+            // Closing the file later would end the lock that SQLite needs for its copy.
+            drop(file);
+            return self.add_sqlite(found, known, header.is_wal);
+        }
+        self.add_file(found, file).map(Added::from)
+    }
+
+    fn add_folder_or_link(&mut self, found: &FoundEntry) -> Result<IndexEntry, PackError> {
+        let source = self.view.path(&found.source);
+        let entry = found.entry.clone();
         let mut header = tar::Header::new_gnu();
         let name = tar_name(&entry).map_err(PackError::Source)?;
-        if entry.kind != EntryKind::File {
-            let meta = std::fs::symlink_metadata(&found.source).map_err(PackError::Source)?;
-            header.set_metadata(&meta);
-            header.set_size(0);
-            let written = if entry.kind == EntryKind::Link {
-                let to = std::fs::read_link(&found.source).map_err(PackError::Source)?;
-                self.tar.append_link(&mut header, name, to)
-            } else {
-                self.tar.append_data(&mut header, name, io::empty())
+        let meta = std::fs::symlink_metadata(&source).map_err(PackError::Source)?;
+        header.set_metadata(&meta);
+        header.set_size(0);
+        let written = if entry.kind == EntryKind::Link {
+            let to = std::fs::read_link(&source).map_err(PackError::Source)?;
+            self.tar.append_link(&mut header, name, to)
+        } else {
+            self.tar.append_data(&mut header, name, io::empty())
+        };
+        written.map_err(|err| PackError::Fatal(err.into()))?;
+        Ok(entry)
+    }
+
+    /// Lets SQLite copy the database, so that another program can keep using it meanwhile.
+    fn add_sqlite(
+        &mut self,
+        found: &FoundEntry,
+        known: Option<&IndexEntry>,
+        is_wal: bool,
+    ) -> Result<Added, PackError> {
+        let source = found.source.as_path();
+        let before = JournalState::of(source);
+        let mut failure = None;
+        // Without its journal nobody uses a database in WAL mode, and SQLite would create one.
+        if !is_wal || before.has_journal() {
+            let size = std::fs::metadata(source).map_err(PackError::Source)?.len();
+            self.check_state(size)?;
+            let copy = self.path.with_extension("sqlite-copy");
+            let added = match sqlite::copy(source, &copy, is_wal, &self.cancel) {
+                Ok(()) => Some(self.add_sqlite_copy(found, known, &copy)),
+                Err(CopyError::Cancelled) => Some(Err(PipelineError::Cancelled.into())),
+                Err(CopyError::Failed(reason)) => {
+                    failure = Some(reason);
+                    None
+                }
             };
-            written.map_err(|err| PackError::Fatal(err.into()))?;
-            return Ok(entry);
+            let _ = std::fs::remove_file(&copy);
+            if let Some(added) = added {
+                return added;
+            }
         }
-        let file = open_scanned(&found.source).map_err(PackError::Source)?;
+        let start = self.position()?;
+        let file = open_scanned(source).map_err(PackError::Source)?;
+        let mut added = Added::from(self.add_file(found, file)?);
+        if before.has_journal() || JournalState::of(source) != before {
+            let Some(reason) = failure else {
+                self.cut_back_to(start)?;
+                return Err(PackError::Source(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "another program keeps changing this file",
+                )));
+            };
+            added.doubt = Some(format!(
+                "SQLite database in use, stored but possibly damaged: {reason}"
+            ));
+        }
+        Ok(added)
+    }
+
+    fn add_sqlite_copy(
+        &mut self,
+        found: &FoundEntry,
+        known: Option<&IndexEntry>,
+        copy: &Path,
+    ) -> Result<Added, PackError> {
+        let failed = |err: io::Error| PackError::Fatal(err.into());
+        let meta = std::fs::metadata(&found.source).map_err(PackError::Source)?;
+        let (sha256, size) = sha256_file(copy).map_err(|err| failed(io::Error::other(err)))?;
+        let entry = IndexEntry {
+            size,
+            mtime_ns: meta.modified().map_or(0, mtime_ns),
+            mode: super::scan::mode(&meta),
+            is_in_base: false,
+            sha256: Some(sha256),
+            ..found.entry.clone()
+        };
+        let finished = |entry| Added {
+            entry,
+            includes_journals: true,
+            doubt: None,
+        };
+        if let Some(known) = known
+            && (known.kind, &known.sha256, known.mode) == (entry.kind, &entry.sha256, entry.mode)
+        {
+            return Ok(finished(IndexEntry {
+                is_in_base: true,
+                ..known.clone()
+            }));
+        }
+        self.check_state(size)?;
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&meta);
+        header.set_size(size);
+        let name = tar_name(&entry).map_err(PackError::Source)?;
+        let content = File::open(copy).map_err(failed)?;
+        self.tar
+            .append_data(&mut header, name, content)
+            .map_err(failed)?;
+        Ok(finished(entry))
+    }
+
+    fn add_file(&mut self, found: &FoundEntry, file: File) -> Result<IndexEntry, PackError> {
+        let mut entry = found.entry.clone();
+        entry.is_in_base = false;
+        let mut header = tar::Header::new_gnu();
+        let name = tar_name(&entry).map_err(PackError::Source)?;
         let meta = file.metadata().map_err(PackError::Source)?;
         // Taken before reading: a change during the backup then counts as new in the next one.
         entry.size = meta.len();
