@@ -156,6 +156,7 @@ pub(crate) fn pipeline_error_code(err: &PipelineError) -> &'static str {
         PipelineError::MissingArchivePassword => "E_MISSING_7Z_PASSWORD",
         PipelineError::UnencryptedArchiveRejected => "E_UNENCRYPTED_ARCHIVE",
         PipelineError::Producer(_) => "E_PRODUCER",
+        PipelineError::ChainRepairBlocked(_) => "E_BACKUP_CHAIN_BROKEN",
         PipelineError::DatabaseSkippedOffline(_) => "I_SKIPPED_OFFLINE",
         PipelineError::RemoteVerificationFailed(_) => "E_REMOTE_VERIFY",
         PipelineError::Archiver(_) => "E_ARCHIVER",
@@ -1341,14 +1342,8 @@ pub async fn execute_scheduled_action_with_job_options(
                             SqlServerCompressionMode::DoNotCompress
                         }),
                     ignore_offline_databases: job_opts.ignore_offline_databases,
-                    // SQL Server makes one FULL at a time, and the running one closes the gap as well.
-                    broken_chain_behavior: if is_beside_data_backup
-                        && job_opts.broken_chain_behavior == BrokenChainBehavior::MakeFullBackup
-                    {
-                        BrokenChainBehavior::GenerateWarning
-                    } else {
-                        job_opts.broken_chain_behavior
-                    },
+                    broken_chain_behavior: job_opts.broken_chain_behavior,
+                    is_beside_data_backup,
                     before_backup_sql: job_opts.before_backup_sql.clone(),
                     after_backup_sql: job_opts.after_backup_sql.clone(),
                     secrets_data_dir: Some(cfg.data_dir.clone()),
@@ -1505,13 +1500,13 @@ pub async fn execute_scheduled_action_with_job_options(
                         }
                         succeeded_dbs.push(db.name.clone());
                     }
-                    // The FULL that starts the LOG chain is still running.
+                    // The chain needs a FULL: the running one, or a new one after it.
                     Err(err)
                         if is_beside_data_backup
-                            && is_log_chain_not_started(&err)
+                            && needs_full_first(&err)
                             && log_deferral.is_some() =>
                     {
-                        info!(operation_id = %op_id, db = %db.name, error = %err, "No LOG chain yet; the LOG backup follows the running backup");
+                        info!(operation_id = %op_id, db = %db.name, error = %err, "The LOG chain needs a FULL; the LOG backup follows the running backup");
                         if let Some(deferral) = log_deferral {
                             deferral.wait_for_data_backup(&database_locks);
                         }
@@ -4681,11 +4676,17 @@ fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
     )
 }
 
-/// `BACKUP LOG` has no FULL to build on, for example after the database was restored or its recovery
-/// model was changed. Either the check before the backup says so or SQL Server itself (error 4214).
-fn is_log_chain_not_started(err: &PipelineError) -> bool {
-    matches!(err, PipelineError::Producer(detail)
-        if detail.contains("pseudo-simple state") || detail.contains("(code: 4214,"))
+/// A LOG backup makes no sense before the next FULL. Another program broke the chain, or `BACKUP LOG`
+/// has no FULL to build on, for example after the database was restored or its recovery model was
+/// changed. The check before the backup says so or SQL Server itself (error 4214).
+fn needs_full_first(err: &PipelineError) -> bool {
+    match err {
+        PipelineError::ChainRepairBlocked(_) => true,
+        PipelineError::Producer(detail) => {
+            detail.contains("pseudo-simple state") || detail.contains("(code: 4214,")
+        }
+        _ => false,
+    }
 }
 
 /// Whether a regular FULL of exactly this database, not of a namesake, waits for its upload.
@@ -5064,7 +5065,7 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_log_chain_is_told_from_other_errors() {
+    fn a_log_that_needs_a_full_first_is_told_from_other_errors() {
         for (detail, is_missing) in [
             (
                 "Database 'shop' is in pseudo-simple state (no initial regular FULL backup yet)",
@@ -5074,9 +5075,11 @@ mod tests {
             ("cannot write 'shop_4214.trn' (code: 3201, state: 1)", false),
         ] {
             let err = PipelineError::Producer(detail.to_string());
-            assert_eq!(is_log_chain_not_started(&err), is_missing, "{detail}");
+            assert_eq!(needs_full_first(&err), is_missing, "{detail}");
         }
-        assert!(!is_log_chain_not_started(&PipelineError::Cancelled));
+        let foreign_log = PipelineError::ChainRepairBlocked("shop".to_string());
+        assert!(needs_full_first(&foreign_log));
+        assert!(!needs_full_first(&PipelineError::Cancelled));
     }
 
     #[tokio::test]
