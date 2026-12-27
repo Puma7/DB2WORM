@@ -270,8 +270,9 @@
               <form method="post" action="/backup-jobs/run" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ j.id }}" />
-                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Diesen Backup-Job sofort im Hintergrund starten{% else %}Run this backup job immediately in the background{% endif %}">{% if is_de %}Starten{% else %}Run{% endif %}</button>
+                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Sofort eine Vollsicherung aller Datenbanken dieses Jobs starten{% else %}Start a full backup of all databases of this job now{% endif %}">{% if is_de %}Starten{% else %}Run{% endif %}</button>
               </form>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?run={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Nur einzelne Datenbanken sichern oder DIFF und LOG statt einer Vollsicherung{% else %}Back up single databases only, or a DIFF or LOG instead of a full backup{% endif %}">{% if is_de %}Auswählen…{% else %}Choose…{% endif %}</a>
               <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
             </div>
           </td>

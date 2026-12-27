@@ -45,6 +45,10 @@ pub struct ScopedIncident {
     /// The operator switched alerts off for this job: shown, but not reported anywhere.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub is_silent: bool,
+    /// What `active_fingerprint` stands for, so a run for some databases settles only its own part.
+    /// Empty in files from before 1.0.0-rc.35.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<ProblemKey>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,6 +347,7 @@ fn evaluate_incident(
             last_notified_utc,
             last_failed_utc: Some(now_utc),
             is_silent: false,
+            problems: Vec::new(),
         })
     };
     if !same_problem {
@@ -422,7 +427,8 @@ pub fn plan_scoped_alert_transition(
     let (decision, next_inc) = evaluate_incident(cur, fp, reminder_hours, now_utc);
     let mut next = current.clone();
     match next_inc {
-        Some(inc) => {
+        Some(mut inc) => {
+            inc.problems = problem_keys.to_vec();
             next.scoped.insert(scope.to_string(), inc);
         }
         None => {
@@ -430,6 +436,45 @@ pub fn plan_scoped_alert_transition(
         }
     }
     (decision, next)
+}
+
+/// Like [`plan_scoped_alert_transition`] for a run that covered only some databases. Problems of
+/// databases that were not part of it stay open and are not reported again.
+#[must_use]
+pub fn plan_partial_alert_transition(
+    current: &AlertState,
+    scope: &str,
+    succeeded: &[String],
+    problem_keys: &[ProblemKey],
+    reminder_hours: i64,
+    now_utc: DateTime<Utc>,
+) -> (AlertDecision, AlertState) {
+    let open = current.scoped.get(scope);
+    let is_retried = |old: &ProblemKey| {
+        succeeded.contains(&old.source) || problem_keys.iter().any(|new| new.source == old.source)
+    };
+    let mut remaining: Vec<ProblemKey> = open
+        .iter()
+        .flat_map(|incident| &incident.problems)
+        .filter(|old| !is_retried(old))
+        .cloned()
+        .collect();
+    if problem_keys.is_empty()
+        && let Some(incident) = open
+        // Nobody knows which databases an incident without a list belongs to.
+        && (incident.problems.is_empty() || !remaining.is_empty())
+    {
+        let mut next = current.clone();
+        if let Some(kept) = next.scoped.get_mut(scope)
+            && !remaining.is_empty()
+        {
+            kept.active_fingerprint = Some(fingerprint_problem_keys(&remaining));
+            kept.problems = remaining;
+        }
+        return (AlertDecision::HealthyNoOp, next);
+    }
+    remaining.extend_from_slice(problem_keys);
+    plan_scoped_alert_transition(current, scope, &remaining, reminder_hours, now_utc)
 }
 
 /// Night-window-aware maximum age for DIFF backups supporting both standard (`start <= end`)
@@ -502,6 +547,56 @@ mod tests {
         let (_, mut recovered) = plan(&told, &[], 20);
         recovered.mark_undelivered(&told, "Log");
         assert_eq!(recovered.scoped, told.scoped);
+    }
+
+    #[test]
+    fn a_partial_run_settles_only_its_own_databases() {
+        let now = Utc::now();
+        let key = |db: &str| ProblemKey::new(db, "Full", "E_X");
+        let full = |state: &AlertState, keys: &[ProblemKey]| {
+            plan_scoped_alert_transition(state, "Full", keys, 6, now)
+        };
+        let partial = |state: &AlertState, ok: &[&str], keys: &[ProblemKey]| {
+            let ok: Vec<String> = ok.iter().map(ToString::to_string).collect();
+            plan_partial_alert_transition(state, "Full", &ok, keys, 6, now)
+        };
+        let healthy = AlertState::default();
+        assert_eq!(
+            partial(&healthy, &["a"], &[]),
+            (AlertDecision::HealthyNoOp, healthy.clone())
+        );
+
+        // "b" still fails after "a" was repeated, and the next full run does not report it anew.
+        let (_, both) = full(&healthy, &[key("a"), key("b")]);
+        let (decision, only_b) = partial(&both, &["a"], &[]);
+        assert_eq!(decision, AlertDecision::HealthyNoOp);
+        assert_eq!(only_b.scoped["Full"].problems, [key("b")]);
+        assert_eq!(
+            full(&only_b, &[key("b")]).0,
+            AlertDecision::SuppressDuplicate
+        );
+        let (decision, settled) = partial(&only_b, &["b"], &[]);
+        assert_eq!(decision, AlertDecision::SendRecovery);
+        assert!(settled.scoped.is_empty());
+
+        // A failure is added to what is open; the same one again is no news.
+        let (decision, added) = partial(&only_b, &[], &[key("c")]);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+        assert_eq!(added.scoped["Full"].problems, [key("b"), key("c")]);
+        assert_eq!(
+            partial(&added, &[], &[key("c")]).0,
+            AlertDecision::SuppressDuplicate
+        );
+
+        // An incident of an older version names no databases, so it waits for a full run.
+        let mut old = both;
+        if let Some(incident) = old.scoped.get_mut("Full") {
+            incident.problems.clear();
+        }
+        assert_eq!(
+            partial(&old, &["a", "b"], &[]),
+            (AlertDecision::HealthyNoOp, old.clone())
+        );
     }
 
     #[test]

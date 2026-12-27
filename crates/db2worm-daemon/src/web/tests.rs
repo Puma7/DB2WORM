@@ -3372,6 +3372,147 @@ async fn log_backup_runs_beside_a_full_and_is_repeated_for_busy_databases() {
 }
 
 #[tokio::test]
+async fn a_partial_run_leaves_the_other_databases_and_their_alerts_alone() {
+    use db2worm_notify::{AlertState, ProblemKey, plan_scoped_alert_transition};
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let mut cfg = state.config_snapshot();
+    cfg.jobs[0].selected_databases = vec!["shop".to_string(), "Unicorn".to_string()];
+    state.replace_config(cfg);
+    let alerts = dir.path().join("daemon_alert_state.json");
+    let scope = "job:erp:FullRegular";
+    let shop_failed = [ProblemKey::new("shop", scope, "E_PRODUCER")];
+    let now = Utc::now();
+    let (_, open) =
+        plan_scoped_alert_transition(&AlertState::default(), scope, &shop_failed, 6, now);
+    open.save(&alerts).unwrap();
+
+    // Neither replaces the other while both wait.
+    let busy = state.coordinator.lanes().enter(crate::Lane::Heavy).await;
+    let spawn = |db: &str| {
+        state.coordinator.spawn_partial_job(
+            Arc::clone(&state),
+            "erp".to_string(),
+            ScheduledAction::FullRegular,
+            vec![db.to_string()],
+        )
+    };
+    let partial = spawn("unicorn");
+    assert_eq!(partial, spawn("unicorn"));
+    let gone = spawn("dropped");
+    let whole = state.coordinator.spawn_named_job(
+        Arc::clone(&state),
+        "erp".to_string(),
+        ScheduledAction::FullRegular,
+    );
+    assert!(partial != whole && partial != gone);
+    let _ = state
+        .coordinator
+        .cancel_job(&whole.to_string(), &state.catalog);
+    drop(busy);
+    wait_for_jobs(&state, 3).await;
+
+    let job = state.coordinator.job_status(partial).unwrap();
+    assert_eq!(job.job_name.as_deref(), Some("ERP (unicorn)"));
+    let failed = job.summary.unwrap().failed_dbs;
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0].0, "Unicorn");
+    let failed = state.coordinator.job_status(gone).unwrap().summary.unwrap();
+    assert!(failed.failed_dbs[0].1.contains("named: dropped"));
+    let sources: Vec<String> = AlertState::load(&alerts).unwrap().scoped[scope]
+        .problems
+        .iter()
+        .map(|p| p.source.clone())
+        .collect();
+    assert_eq!(sources, ["shop", "Unicorn", "dropped"]);
+}
+
+#[tokio::test]
+async fn the_choice_of_a_job_offers_only_backups_that_help() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = state_with_mssql_job(dir.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let router = build_router(Arc::clone(&state));
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    let page = async || {
+        let url = format!("{base}/backup-jobs?run=erp&lang=en");
+        reqwest::get(url).await.unwrap().text().await.unwrap()
+    };
+    let choose = async |fields: &str| {
+        let url = format!("{base}/backup-jobs/run?lang=en");
+        post_form(&state, url, &format!("id=erp&{fields}")).await
+    };
+
+    let first = page().await;
+    assert!(
+        first.contains("value=\"shop\" checked data-blocked-diff=\"Needs a full backup first.\"")
+    );
+    assert!(first.contains("No full backup yet"));
+    for (fields, reason) in [
+        (
+            "kind=DIFF&database=shop",
+            "shop: Needs a full backup first.",
+        ),
+        ("kind=LOG&database=shop", "shop: Needs a full backup first."),
+        ("kind=FULL", "at least one database"),
+        ("kind=FULL&database=other", "not part of this backup job"),
+        ("kind=NONE&database=shop", "choose FULL, DIFF or LOG"),
+    ] {
+        let answer = choose(fields).await;
+        assert!(answer.contains("Nothing was started"), "{fields}");
+        assert!(answer.contains(reason), "{fields}");
+    }
+    assert!(state.coordinator.list_jobs_snapshot(20).jobs.is_empty());
+
+    // For "all databases" the page takes the daily list, without system databases.
+    let mut cfg = state.config_snapshot();
+    cfg.jobs[0].selection_mode = crate::jobs::DatabaseSelectionMode::AllNonSystem;
+    state.replace_config(cfg.clone());
+    assert!(page().await.contains("does not know the databases"));
+    let mut known = crate::coverage::KnownDatabases::default();
+    known.servers.insert(
+        crate::coverage::server_key(&cfg.connections[0]),
+        crate::coverage::KnownServer {
+            checked_at_utc: Utc::now(),
+            databases: vec!["master".to_string(), "crm".to_string()],
+        },
+    );
+    known.save(dir.path()).unwrap();
+    let listed = page().await;
+    assert!(listed.contains("value=\"crm\"") && !listed.contains("value=\"master\""));
+
+    // The whole job says why it has no DIFF or LOG.
+    cfg.jobs[0].selection_mode = crate::jobs::DatabaseSelectionMode::Selected;
+    cfg.jobs[0].schedule.log_enabled = false;
+    cfg.jobs[0].options.copy_only = true;
+    state.replace_config(cfg.clone());
+    let copies = page().await;
+    assert!(copies.contains("A DIFF cannot build on them"));
+    assert!(copies.contains("switched off in this job"));
+    cfg.mode = OperatingMode::Test;
+    state.replace_config(cfg.clone());
+    assert!(page().await.contains("In test mode only full backups run"));
+    cfg.jobs[0].selected_databases = vec!["master".to_string()];
+    state.replace_config(cfg);
+    assert!(page().await.contains("only have full backups"));
+
+    assert!(
+        choose("kind=FULL&database=master")
+            .await
+            .contains("FULL backup started for: master")
+    );
+    wait_for_jobs(&state, 1).await;
+    handle.abort();
+}
+
+#[tokio::test]
 async fn log_backup_of_a_job_with_os_scripts_keeps_waiting_for_the_full() {
     let dir = tempfile::tempdir().unwrap();
     let state = state_with_mssql_job(dir.path());

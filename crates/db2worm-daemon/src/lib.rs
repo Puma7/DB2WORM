@@ -2336,21 +2336,52 @@ impl JobCoordinator {
         action: ScheduledAction,
         allow_cutover_override: bool,
     ) -> OperationId {
-        let job_slug = job_id.trim().to_ascii_lowercase();
-        let dedup_key = format!("job:{job_slug}:{action:?}:{allow_cutover_override}");
-        let non_overlap_key =
-            non_overlap_key_for_action(&format!("job:{job_slug}"), action, allow_cutover_override);
+        self.spawn_job_run(state, job_id, action, allow_cutover_override, None)
+    }
+
+    /// Runs a named job for some of its databases only.
+    pub fn spawn_partial_job(
+        &self,
+        state: Arc<AppState>,
+        job_id: String,
+        action: ScheduledAction,
+        databases: Vec<String>,
+    ) -> OperationId {
+        self.spawn_job_run(state, job_id, action, false, Some(databases))
+    }
+
+    fn spawn_job_run(
+        &self,
+        state: Arc<AppState>,
+        job_id: String,
+        action: ScheduledAction,
+        allow_cutover_override: bool,
+        only_databases: Option<Vec<String>>,
+    ) -> OperationId {
+        let mut scope = format!("job:{}", job_id.trim().to_ascii_lowercase());
+        // A partial run has its own keys: a scheduled run of the whole job must not be dropped
+        // because of it, nor the other way round. The lanes still keep them one after the other.
+        if let Some(databases) = &only_databases {
+            let mut names = databases.clone();
+            names.sort();
+            scope = format!("{scope}:only:{}", names.join("\n"));
+        }
+        let dedup_key = format!("{scope}:{action:?}:{allow_cutover_override}");
+        let non_overlap_key = non_overlap_key_for_action(&scope, action, allow_cutover_override);
         let op_id = match self.reserve_job_slot(&dedup_key, non_overlap_key.as_deref()) {
             Ok(id) => id,
             Err(existing) => return existing,
         };
-        let resolved_job_name = state
+        let mut resolved_job_name = state
             .config_snapshot()
             .jobs
             .iter()
             .find(|j| j.id.eq_ignore_ascii_case(job_id.trim()))
             .map(|j| j.name.clone())
             .unwrap_or_else(|| job_id.clone());
+        if let Some(databases) = &only_databases {
+            resolved_job_name = format!("{resolved_job_name} ({})", databases.join(", "));
+        }
         let cancel_handle = JobCancelHandle::new();
         self.record_job_entry(
             op_id,
@@ -2417,13 +2448,15 @@ impl JobCoordinator {
             .flatten()
             .map(Arc::new);
             let progress = progress.with_real_sample(real_sample.clone());
-            let summary = execute_named_backup_job_with_progress(
+            let summary = execute_named_backup_job_with_override(
                 &cfg_snap,
                 &state.catalog,
                 &job_id,
                 action,
                 op_id,
                 allow_cutover_override,
+                false,
+                only_databases.as_deref(),
                 Some(progress),
             )
             .await;
