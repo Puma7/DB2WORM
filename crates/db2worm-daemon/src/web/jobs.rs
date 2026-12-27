@@ -1950,6 +1950,8 @@ pub(super) async fn run_backup_job_handler(
         let kind = match checked {
             Ok(kind) => kind,
             Err(problem) => {
+                let op_id = OperationId::new();
+                tracing::warn!(%op_id, job_id = %id, %problem, "partial backup run rejected");
                 return render_backup_jobs_page_with_draft_and_db_gb(
                     &cfg,
                     &state,
@@ -1962,8 +1964,8 @@ pub(super) async fn run_backup_job_handler(
                     suggested_projected_db_gb(&state.catalog),
                     say!(
                         ui_locale,
-                        "Es wurde nichts gestartet. {problem}",
-                        "Nothing was started. {problem}"
+                        "Es wurde nichts gestartet. {problem} (op={op_id})",
+                        "Nothing was started. {problem} (op={op_id})"
                     ),
                     true,
                 )

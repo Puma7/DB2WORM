@@ -438,6 +438,9 @@ pub fn plan_scoped_alert_transition(
     (decision, next)
 }
 
+/// Stands for the databases of an incident that was saved without a list of them.
+const UNKNOWN_SOURCE: &str = "*";
+
 /// Like [`plan_scoped_alert_transition`] for a run that covered only some databases. Problems of
 /// databases that were not part of it stay open and are not reported again.
 #[must_use]
@@ -472,6 +475,10 @@ pub fn plan_partial_alert_transition(
             kept.problems = remaining;
         }
         return (AlertDecision::HealthyNoOp, next);
+    }
+    // Such an incident stays open beside the new problems until a run of the whole job settles it.
+    if open.is_some_and(|incident| incident.problems.is_empty()) {
+        remaining.push(ProblemKey::new(UNKNOWN_SOURCE, scope, "E_EARLIER_RUN"));
     }
     remaining.extend_from_slice(problem_keys);
     plan_scoped_alert_transition(current, scope, &remaining, reminder_hours, now_utc)
@@ -597,6 +604,15 @@ mod tests {
             partial(&old, &["a", "b"], &[]),
             (AlertDecision::HealthyNoOp, old.clone())
         );
+        // A new failure is reported, but its repair does not settle the old incident.
+        let (decision, failed) = partial(&old, &[], &[key("a")]);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+        let (decision, repaired) = partial(&failed, &["a"], &[]);
+        assert_eq!(decision, AlertDecision::HealthyNoOp);
+        assert!(repaired.blocks_heartbeat());
+        let (decision, settled) = full(&repaired, &[]);
+        assert_eq!(decision, AlertDecision::SendRecovery);
+        assert!(settled.scoped.is_empty());
     }
 
     #[test]

@@ -3369,6 +3369,20 @@ async fn log_backup_runs_beside_a_full_and_is_repeated_for_busy_databases() {
     assert_eq!(repeated.state, "failed");
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(state.coordinator.list_jobs_snapshot(20).jobs.len(), 2);
+
+    // A run of some databases is repeated for these only.
+    let running_full = state.coordinator.lanes().enter(crate::Lane::Heavy).await;
+    state.coordinator.spawn_partial_job(
+        Arc::clone(&state),
+        "erp".to_string(),
+        ScheduledAction::Log,
+        vec!["shop".to_string()],
+    );
+    wait_for_jobs(&state, 3).await;
+    drop(running_full);
+    let jobs = wait_for_jobs(&state, 4).await;
+    let partial = |j: &&crate::BackgroundJobStatus| j.job_name.as_deref() == Some("ERP (shop)");
+    assert_eq!(jobs.iter().filter(partial).count(), 2, "{jobs:?}");
 }
 
 #[tokio::test]
@@ -3467,6 +3481,7 @@ async fn the_choice_of_a_job_offers_only_backups_that_help() {
     ] {
         let answer = choose(fields).await;
         assert!(answer.contains("Nothing was started"), "{fields}");
+        assert!(answer.contains("(op="), "{fields}");
         assert!(answer.contains(reason), "{fields}");
     }
     assert!(state.coordinator.list_jobs_snapshot(20).jobs.is_empty());

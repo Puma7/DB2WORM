@@ -2292,7 +2292,7 @@ impl JobCoordinator {
             drop(_guard);
             drop(run_guard);
             if let Some(deferral) = deferral {
-                repeat_log_when_free(Arc::clone(&state), None, deferral);
+                repeat_log_when_free(Arc::clone(&state), None, None, deferral);
             }
             if trigger_standby && !state.coordinator.is_shutting_down() {
                 let fresh_cfg = state.config_snapshot();
@@ -2358,14 +2358,7 @@ impl JobCoordinator {
         allow_cutover_override: bool,
         only_databases: Option<Vec<String>>,
     ) -> OperationId {
-        let mut scope = format!("job:{}", job_id.trim().to_ascii_lowercase());
-        // A partial run has its own keys: a scheduled run of the whole job must not be dropped
-        // because of it, nor the other way round. The lanes still keep them one after the other.
-        if let Some(databases) = &only_databases {
-            let mut names = databases.clone();
-            names.sort();
-            scope = format!("{scope}:only:{}", names.join("\n"));
-        }
+        let scope = job_run_scope(&job_id, only_databases.as_deref());
         let dedup_key = format!("{scope}:{action:?}:{allow_cutover_override}");
         let non_overlap_key = non_overlap_key_for_action(&scope, action, allow_cutover_override);
         let op_id = match self.reserve_job_slot(&dedup_key, non_overlap_key.as_deref()) {
@@ -2476,7 +2469,12 @@ impl JobCoordinator {
             drop(_guard);
             drop(run_guard);
             if let Some(deferral) = deferral {
-                repeat_log_when_free(Arc::clone(&state), Some(job_id.clone()), deferral);
+                repeat_log_when_free(
+                    Arc::clone(&state),
+                    Some(job_id.clone()),
+                    only_databases.clone(),
+                    deferral,
+                );
             }
             if let Some((request, sample)) = real_sample {
                 web::spawn_real_benchmark(&state, &request, sample);
@@ -3229,14 +3227,32 @@ fn named_job_lane(cfg: &DaemonConfig, job_id: &str, action: ScheduledAction) -> 
     backup_lane(action, has_os_scripts)
 }
 
+/// A partial run has its own keys: a scheduled run of the whole job must not be dropped because of
+/// it, nor the other way round. The lanes still keep them one after the other.
+fn job_run_scope(job_id: &str, only_databases: Option<&[String]>) -> String {
+    let scope = format!("job:{}", job_id.trim().to_ascii_lowercase());
+    let Some(databases) = only_databases else {
+        return scope;
+    };
+    let mut names = databases.to_vec();
+    names.sort();
+    format!("{scope}:only:{}", names.join("\n"))
+}
+
 /// Repeats a LOG run for the databases that a longer job was using, as soon as they are free.
-fn repeat_log_when_free(state: Arc<AppState>, job_id: Option<String>, deferral: LogDeferral) {
+/// A partial run is repeated for its own databases only.
+fn repeat_log_when_free(
+    state: Arc<AppState>,
+    job_id: Option<String>,
+    only_databases: Option<Vec<String>>,
+    deferral: LogDeferral,
+) {
     if deferral.is_empty() {
         return;
     }
     let key = job_id
         .as_deref()
-        .map(|id| id.trim().to_ascii_lowercase())
+        .map(|id| job_run_scope(id, only_databases.as_deref()))
         .unwrap_or_default();
     if !state
         .coordinator
@@ -3272,7 +3288,13 @@ fn repeat_log_when_free(state: Arc<AppState>, job_id: Option<String>, deferral: 
                     .iter()
                     .any(|j| j.enabled && j.id.eq_ignore_ascii_case(id.trim()))
                 {
-                    coordinator.spawn_named_job(Arc::clone(&state), id, ScheduledAction::Log);
+                    coordinator.spawn_job_run(
+                        Arc::clone(&state),
+                        id,
+                        ScheduledAction::Log,
+                        false,
+                        only_databases,
+                    );
                 }
             }
             None => {
