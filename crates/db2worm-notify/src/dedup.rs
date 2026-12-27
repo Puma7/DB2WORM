@@ -51,6 +51,15 @@ pub struct ScopedIncident {
     pub problems: Vec<ProblemKey>,
 }
 
+impl ScopedIncident {
+    /// `true` if nobody could be told about some of the listed problems yet.
+    fn has_unreported_problems(&self) -> bool {
+        !self.problems.is_empty()
+            && (self.last_notified_utc.is_none()
+                || self.active_fingerprint != Some(fingerprint_problem_keys(&self.problems)))
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AlertState {
     pub active_fingerprint: Option<String>,
@@ -471,10 +480,7 @@ pub fn plan_partial_alert_transition(
         if let Some(kept) = next.scoped.get_mut(scope)
             && !remaining.is_empty()
         {
-            // Problems that nobody could be told about must not count as reported.
-            let was_told =
-                kept.active_fingerprint == Some(fingerprint_problem_keys(&kept.problems));
-            if was_told {
+            if !kept.has_unreported_problems() {
                 kept.active_fingerprint = Some(fingerprint_problem_keys(&remaining));
             }
             kept.problems = remaining;
@@ -485,8 +491,16 @@ pub fn plan_partial_alert_transition(
     if open.is_some_and(|incident| incident.problems.is_empty()) {
         remaining.push(ProblemKey::new(UNKNOWN_SOURCE, scope, "E_EARLIER_RUN"));
     }
+    let keeps_unreported =
+        !remaining.is_empty() && open.is_some_and(ScopedIncident::has_unreported_problems);
     remaining.extend_from_slice(problem_keys);
-    plan_scoped_alert_transition(current, scope, &remaining, reminder_hours, now_utc)
+    let (decision, mut next) =
+        plan_scoped_alert_transition(current, scope, &remaining, reminder_hours, now_utc);
+    // The message names only the problems of this run, so the others must not count as reported.
+    if keeps_unreported && let Some(incident) = next.scoped.get_mut(scope) {
+        incident.active_fingerprint = Some(fingerprint_problem_keys(problem_keys));
+    }
+    (decision, next)
 }
 
 /// Night-window-aware maximum age for DIFF backups supporting both standard (`start <= end`)
@@ -607,6 +621,18 @@ mod tests {
         assert_eq!(waiting.scoped["Full"].problems, [key("b"), key("c")]);
         let (decision, _) = partial(&waiting, &[], &[key("c")]);
         assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+
+        // Neither does a message about another database.
+        let (decision, about_d) = partial(&undelivered, &[], &[key("d")]);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+        let (decision, _) = partial(&about_d, &[], &[key("c")]);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+        let (decision, all) = full(&about_d, &[key("b"), key("c"), key("d")]);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
+        assert_eq!(
+            partial(&all, &[], &[key("c")]).0,
+            AlertDecision::SuppressDuplicate
+        );
 
         // An incident of an older version names no databases, so it waits for a full run.
         let mut old = both;
