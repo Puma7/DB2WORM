@@ -471,7 +471,12 @@ pub fn plan_partial_alert_transition(
         if let Some(kept) = next.scoped.get_mut(scope)
             && !remaining.is_empty()
         {
-            kept.active_fingerprint = Some(fingerprint_problem_keys(&remaining));
+            // Problems that nobody could be told about must not count as reported.
+            let was_told =
+                kept.active_fingerprint == Some(fingerprint_problem_keys(&kept.problems));
+            if was_told {
+                kept.active_fingerprint = Some(fingerprint_problem_keys(&remaining));
+            }
             kept.problems = remaining;
         }
         return (AlertDecision::HealthyNoOp, next);
@@ -594,6 +599,14 @@ mod tests {
             partial(&added, &[], &[key("c")]).0,
             AlertDecision::SuppressDuplicate
         );
+
+        // "c" could not be reported, so the success of others does not make it old news.
+        let (_, mut undelivered) = partial(&only_b, &[], &[key("c")]);
+        undelivered.mark_undelivered(&only_b, "Full");
+        let (_, waiting) = partial(&undelivered, &["d"], &[]);
+        assert_eq!(waiting.scoped["Full"].problems, [key("b"), key("c")]);
+        let (decision, _) = partial(&waiting, &[], &[key("c")]);
+        assert!(matches!(decision, AlertDecision::SendNewAlert { .. }));
 
         // An incident of an older version names no databases, so it waits for a full run.
         let mut old = both;

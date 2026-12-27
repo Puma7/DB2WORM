@@ -3280,14 +3280,12 @@ fn repeat_log_when_free(
             return;
         }
         match job_id {
-            // A job that was deleted or paused meanwhile stays quiet.
+            // A job that was deleted or paused meanwhile stays quiet. A partial run was asked for by
+            // hand, which also works for a paused job.
             Some(id) => {
-                if state
-                    .config_snapshot()
-                    .jobs
-                    .iter()
-                    .any(|j| j.enabled && j.id.eq_ignore_ascii_case(id.trim()))
-                {
+                if state.config_snapshot().jobs.iter().any(|j| {
+                    (j.enabled || only_databases.is_some()) && j.id.eq_ignore_ascii_case(id.trim())
+                }) {
                     coordinator.spawn_job_run(
                         Arc::clone(&state),
                         id,

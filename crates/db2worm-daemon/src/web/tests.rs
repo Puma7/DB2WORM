@@ -3370,7 +3370,10 @@ async fn log_backup_runs_beside_a_full_and_is_repeated_for_busy_databases() {
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     assert_eq!(state.coordinator.list_jobs_snapshot(20).jobs.len(), 2);
 
-    // A run of some databases is repeated for these only.
+    // A run of some databases is repeated for these only, even if the job is paused.
+    let mut cfg = state.config_snapshot();
+    cfg.jobs[0].enabled = false;
+    state.replace_config(cfg);
     let running_full = state.coordinator.lanes().enter(crate::Lane::Heavy).await;
     state.coordinator.spawn_partial_job(
         Arc::clone(&state),
@@ -3472,7 +3475,7 @@ async fn the_choice_of_a_job_offers_only_backups_that_help() {
     for (fields, reason) in [
         (
             "kind=DIFF&database=shop",
-            "shop: Needs a full backup first.",
+            "shop: Needs a full backup first. Please choose FULL",
         ),
         ("kind=LOG&database=shop", "shop: Needs a full backup first."),
         ("kind=FULL", "at least one database"),
@@ -3511,6 +3514,8 @@ async fn the_choice_of_a_job_offers_only_backups_that_help() {
     let copies = page().await;
     assert!(copies.contains("A DIFF cannot build on them"));
     assert!(copies.contains("switched off in this job"));
+    let rejected = choose("kind=LOG&database=shop").await;
+    assert!(rejected.contains("switched off in this job. Please choose FULL instead."));
     cfg.mode = OperatingMode::Test;
     state.replace_config(cfg.clone());
     assert!(page().await.contains("In test mode only full backups run"));

@@ -77,8 +77,13 @@ impl RunChoiceView {
                 "Please choose at least one database."
             ));
         }
-        if !self.blocked.reason(kind).is_empty() {
-            return Err(self.blocked.reason(kind).to_string());
+        let reason = self.blocked.reason(kind);
+        if !reason.is_empty() {
+            return Err(say!(
+                locale,
+                "{reason} Bitte stattdessen FULL wählen.",
+                "{reason} Please choose FULL instead."
+            ));
         }
         for name in databases {
             let Some(db) = self.databases.iter().find(|db| db.name == *name) else {
@@ -88,8 +93,13 @@ impl RunChoiceView {
                     "The database '{name}' is not part of this backup job. Please choose again."
                 ));
             };
-            if !db.blocked.reason(kind).is_empty() {
-                return Err(format!("{name}: {}", db.blocked.reason(kind)));
+            let reason = db.blocked.reason(kind);
+            if !reason.is_empty() {
+                return Err(say!(
+                    locale,
+                    "{name}: {reason} Bitte FULL wählen oder diese Datenbank abwählen.",
+                    "{name}: {reason} Please choose FULL or untick this database."
+                ));
             }
         }
         Ok(())
