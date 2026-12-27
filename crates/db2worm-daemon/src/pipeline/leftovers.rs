@@ -123,7 +123,10 @@ pub(super) async fn adopt_leftovers(
     let staging = staging_base(cfg, opts);
     let mut leftovers = find_leftovers(cfg, &staging, &source_id);
     // The new FULL replaces an old one anyway.
-    leftovers.retain(|l| l.kind == BackupKind::Log || next_kind != BackupKind::Full);
+    // Beside a running FULL, its file is no leftover.
+    leftovers.retain(|l| {
+        l.kind == BackupKind::Log || (next_kind != BackupKind::Full && !opts.is_beside_data_backup)
+    });
     if leftovers.is_empty() {
         return Ok(0);
     }
@@ -466,6 +469,8 @@ mod tests {
         backend: Box<dyn StorageBackend>,
         /// Runs like the scheduler with a second copy in this folder.
         copies: Option<PathBuf>,
+        /// A FULL or DIFF of the database runs at the same time.
+        is_beside_data_backup: bool,
         catalog: Mutex<CatalogStore>,
         server: FakeServer,
     }
@@ -485,6 +490,7 @@ mod tests {
             Self {
                 dir,
                 copies: None,
+                is_beside_data_backup: false,
                 cfg,
                 backend: Box::new(LocalStorageBackend::new(&storage).unwrap()),
                 catalog: Mutex::new(CatalogStore::open_in_memory().unwrap()),
@@ -509,6 +515,7 @@ mod tests {
             let opts = PipelineExecutionOptions {
                 archive_format: ArchiveFormat::None,
                 preflight_already_verified: self.copies.is_some(),
+                is_beside_data_backup: self.is_beside_data_backup,
                 local_copy: self.copies.clone().map(|root| LocalCopyTarget {
                     root,
                     subfolder_per_database: true,
@@ -584,6 +591,70 @@ mod tests {
 
     use BackupKind::{Diff, Full, Log};
     use Outcome::{Cancelled, FailsAfterCommit, NeverReturns, Works};
+
+    #[tokio::test]
+    async fn a_log_beside_a_running_full_leaves_its_files_alone() {
+        let mut fx = Fixture::new();
+        fx.works(Full).await;
+        // The new FULL is still being written: its file has no journal yet.
+        fx.run(Full, false, NeverReturns).await.unwrap();
+        // Another one is done and waits for its upload.
+        let storage = std::mem::replace(
+            &mut fx.backend,
+            Box::new(super::super::local_copy::OfflineStorage::new("offline")),
+        );
+        assert!(fx.run(Full, false, Works).await.is_err());
+        fx.backend = storage;
+        assert_eq!(fx.staged(), ["shop_FULL.bak", "shop_FULL.bak"]);
+
+        fx.is_beside_data_backup = true;
+        fx.works(Log).await;
+        assert_eq!(fx.staged(), ["shop_FULL.bak", "shop_FULL.bak"]);
+        assert_eq!(fx.stored(), 2);
+
+        // Without a FULL beside it, the same files are leftovers.
+        fx.is_beside_data_backup = false;
+        fx.works(Log).await;
+        assert!(fx.staged().is_empty());
+        assert!(fx.stored() >= 4);
+    }
+
+    #[tokio::test]
+    async fn a_full_admits_logs_as_soon_as_its_own_backup_starts() {
+        let fx = Fixture::new();
+        let locks = crate::lanes::DatabaseLocks::default();
+        let guard = locks.lock_all().await;
+        let gate = guard.log_gate();
+        let opts = PipelineExecutionOptions {
+            archive_format: ArchiveFormat::None,
+            log_gate: Some(gate),
+            ..Default::default()
+        };
+        *fx.server.next.lock().unwrap() = NeverReturns;
+        let guard_cfg = DiskGuardConfig::default();
+        let run = execute_backup_pipeline_with_options(
+            &fx.cfg,
+            &fx.server,
+            None,
+            fx.backend.as_ref(),
+            &fx.catalog,
+            DB,
+            Full,
+            false,
+            1024,
+            None,
+            WormProtectionLevel::Configured,
+            &guard_cfg,
+            &opts,
+        );
+        assert!(locks.try_lock_for_log().is_none());
+        tokio::select! {
+            _ = run => panic!("the backup returned"),
+            () = fx.server.hangs.notified() => {}
+        }
+        let log = locks.try_lock_for_log().unwrap();
+        assert!(log.is_beside_data_backup());
+    }
 
     #[tokio::test]
     async fn a_cancelled_full_that_the_server_may_have_finished_is_kept() {

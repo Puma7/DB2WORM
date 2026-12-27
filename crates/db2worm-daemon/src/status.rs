@@ -253,6 +253,29 @@ pub fn build_database_chain_overview(
         HashMap::new();
     let mut current_regular_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
     let mut current_any_full_by_source: HashMap<(DatabaseEngine, String), usize> = HashMap::new();
+    let lsn_position = |m: &BackupManifest| -> Option<(String, u128)> {
+        let lsn = m.mssql_lsn.as_ref()?;
+        Some((
+            lsn.recovery_fork_id.to_ascii_lowercase(),
+            lsn.last_lsn.parse().ok()?,
+        ))
+    };
+    let mssql_fulls: Vec<(usize, usize, String, String, u128)> = sorted
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| !row.manifest.is_copy_only)
+        .filter_map(|(pos, row)| {
+            let gen_idx = full_index_for_sorted_pos[pos]?;
+            let (fork, end) = lsn_position(&row.manifest)?;
+            let src_key = row
+                .manifest
+                .source_id
+                .as_deref()
+                .map(|sid| source_id_key(row.manifest.engine, sid))
+                .unwrap_or_default();
+            Some((pos, gen_idx, src_key, fork, end))
+        })
+        .collect();
     for (pos, row) in sorted.iter().enumerate() {
         let m = &row.manifest;
         let src_key = m
@@ -319,6 +342,19 @@ pub fn build_database_chain_overview(
                     {
                         generations[*idx].push(row);
                     }
+                } else if let Some((fork, end)) = lsn_position(m)
+                    // A FULL is dated after its check. A LOG made during that check looks older, but
+                    // the FULL needs it.
+                    && let Some(&(_, idx, ..)) = mssql_fulls.iter().rev().find(
+                        |(full_pos, _, f_src, f_fork, full_end)| {
+                            *full_pos > pos
+                                && *f_src == src_key
+                                && *f_fork == fork
+                                && *full_end < end
+                        },
+                    )
+                {
+                    generations[idx].push(row);
                 } else if let Some(&idx) = current_regular_by_source
                     .get(&partition_key)
                     .or_else(|| current_any_full_by_source.get(&partition_key))
@@ -2112,10 +2148,40 @@ mod tests {
             None,
             true,
         );
-        let healthy_chains = build_database_chain_overview(&[healthy_full, healthy_log], 30, now);
+        let healthy = [healthy_full, healthy_log];
+        let healthy_chains = build_database_chain_overview(&healthy, 30, now);
         assert_eq!(healthy_chains.len(), 1);
         assert!(!healthy_chains[0].has_lsn_gap);
         assert_eq!(healthy_chains[0].log_count, 1);
+
+        // The next FULL ended before that LOG, but its check took longer, so it is dated later.
+        let [healthy_full, bridge_log] = healthy;
+        let mut next_full = healthy_full.clone();
+        next_full.manifest.backup_id = BackupId::new();
+        next_full.manifest.created_at_utc = hl_created + chrono::Duration::minutes(5);
+        let mut next_log = bridge_log.clone();
+        next_log.manifest.backup_id = BackupId::new();
+        next_log.manifest.archive_file_name = "next_log.7z".to_string();
+        next_log.manifest.created_at_utc = hl_created + chrono::Duration::minutes(8);
+        for (row, guid, first, last) in [
+            (&mut next_full, "hg-full-2", "210", "230"),
+            (&mut next_log, "hg-log-2", "250", "300"),
+        ] {
+            let lsn = row.manifest.mssql_lsn.as_mut().unwrap();
+            lsn.backup_set_guid = guid.to_string();
+            lsn.first_lsn = first.to_string();
+            lsn.last_lsn = last.to_string();
+        }
+        next_full.manifest.archive_file_name = "next_full.7z".to_string();
+        let mut foreign_log = bridge_log.clone();
+        foreign_log.manifest.backup_id = BackupId::new();
+        foreign_log.manifest.archive_file_name = "foreign_log.7z".to_string();
+        foreign_log.manifest.source_id = Some("mssql:other:1433:-:erp".to_string());
+        let rows = [healthy_full, bridge_log, next_full, next_log, foreign_log];
+        let bridged = build_database_chain_overview(&rows, 30, now);
+        assert_eq!(bridged.len(), 2);
+        assert_eq!((bridged[0].log_count, bridged[1].log_count), (2, 0));
+        assert!(!bridged[0].has_lsn_gap && !bridged[1].has_lsn_gap);
 
         // Two distinct SQL servers backing up the same DB name must partition generations by source_id!
         let mut s1_full = mk_row(BackupKind::Full, hf_ts, 300, false, None, None, true);

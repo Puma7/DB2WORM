@@ -11,6 +11,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
   - SQLite databases can be backed up while a program uses them. Where there is no snapshot, SQLite itself makes the copy.
   - A job can keep a second copy of its backups in another folder, for example on a USB drive or in OneDrive, for a chosen number of days.
 
+### Changed
+- **Log Backups Go On During a Full Backup (`db2worm-daemon`):** The `LOG` backups of a database waited until its `FULL` was packed and uploaded, for a large database often close to an hour. If the server was lost in that time, everything since the last `LOG` was lost with it. They now run on schedule beside a `FULL` or `DIFF` of the same database. Only during the very first `FULL` they still wait, because there is no log chain yet. If an earlier `FULL` could not be uploaded, for example because the storage was offline, the `LOG` backups still wait while it is uploaded afterwards.
+
+### Fixed
+- **No False Gap in the Backup Overview (`db2worm-daemon`):** A `LOG` that was made while a new `FULL` was still being verified was counted to the older `FULL`, and the new one was shown with a gap. The restore itself was not affected.
+
 ## [1.0.0-rc.34] - 2026-12-25
 
 ### Added

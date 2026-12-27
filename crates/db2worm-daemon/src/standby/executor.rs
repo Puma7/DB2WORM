@@ -780,9 +780,9 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
             prev_state = Some(marked);
         }
         // An emergency restore into the same database runs in its own lane.
-        let target_lock = {
+        let target_locks = {
             let target = target_conn.to_database_target(&target_db, &Default::default());
-            crate::lanes::database_lock(
+            crate::lanes::database_locks(
                 data_dir,
                 &crate::producers::build_source_id(&target, &target_db),
             )
@@ -798,7 +798,7 @@ pub async fn execute_standby_task_with_executor_and_lzlab(
                 data_dir,
                 &task.id,
                 Some(&target_db),
-                target_lock.lock_owned(),
+                target_locks.lock_all(),
             ) => guard,
         };
         let Some(_target_guard) = target_guard else {
