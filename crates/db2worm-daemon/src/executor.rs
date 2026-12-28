@@ -11,7 +11,7 @@ use db2worm_core::{
 };
 use db2worm_notify::{
     AlertDecision, AlertState, NotificationMessage, Notifier, ProblemKey,
-    plan_scoped_alert_transition,
+    plan_partial_alert_transition, plan_scoped_alert_transition,
 };
 use db2worm_storage::{OutageBudget, OutageRetryPolicy, StorageBackend, StorageError};
 use db2worm_tailscale::PreflightReport;
@@ -71,6 +71,8 @@ pub struct JobExecutionOptions {
     pub before_backup_sql: Option<String>,
     pub after_backup_sql: Option<String>,
     pub notify_on_failure: bool,
+    /// The run covers only these databases of the job, so it says nothing about the others.
+    pub only_databases: Option<Vec<String>>,
     /// Explicit opt-in permitting automated restore tests directly on the source/production server
     /// when no dedicated standby target is configured (default `false`).
     pub allow_restore_test_on_source_server: bool,
@@ -123,6 +125,7 @@ impl Default for JobExecutionOptions {
             before_backup_sql: None,
             after_backup_sql: None,
             notify_on_failure: true,
+            only_databases: None,
             allow_restore_test_on_source_server: false,
             defer_dms_ping: false,
             estimated_db_bytes_fallback: None,
@@ -397,7 +400,7 @@ pub async fn execute_scheduled_action_with_job_options(
             vec![("mode".to_string(), reason.to_string())],
             vec![ProblemKey::new("mode", &action_scope, "E_MODE_BLOCKED")],
             preflight_warnings,
-            job_opts.notify_on_failure,
+            job_opts.alert_policy(),
             false,
         )
         .await;
@@ -430,7 +433,7 @@ pub async fn execute_scheduled_action_with_job_options(
             vec![("*".to_string(), msg)],
             vec![ProblemKey::new("*", &action_scope, "E_NO_DATABASES")],
             preflight_warnings,
-            job_opts.notify_on_failure,
+            job_opts.alert_policy(),
             false,
         )
         .await;
@@ -486,7 +489,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         "E_VAULT_ACCESS",
                     )],
                     preflight_warnings,
-                    job_opts.notify_on_failure,
+                    job_opts.alert_policy(),
                     false,
                 )
                 .await;
@@ -524,7 +527,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     "E_UNENCRYPTED_ARCHIVE",
                 )],
                 preflight_warnings,
-                job_opts.notify_on_failure,
+                job_opts.alert_policy(),
                 false,
             )
             .await;
@@ -554,7 +557,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         "E_VAULT_ACCESS",
                     )],
                     preflight_warnings,
-                    job_opts.notify_on_failure,
+                    job_opts.alert_policy(),
                     false,
                 )
                 .await;
@@ -584,7 +587,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         "E_MISSING_7Z_PASSWORD",
                     )],
                     preflight_warnings,
-                    job_opts.notify_on_failure,
+                    job_opts.alert_policy(),
                     false,
                 )
                 .await;
@@ -676,7 +679,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         "E_NETWORK_GATE",
                     )],
                     preflight_warnings,
-                    job_opts.notify_on_failure,
+                    job_opts.alert_policy(),
                     false,
                 )
                 .await;
@@ -747,7 +750,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     vec![("7-zip".to_string(), msg)],
                     vec![ProblemKey::new("7-zip", &action_scope, "E_7ZIP")],
                     preflight_warnings,
-                    job_opts.notify_on_failure,
+                    job_opts.alert_policy(),
                     false,
                 )
                 .await;
@@ -785,7 +788,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     vec![("lzlab".to_string(), msg)],
                     vec![ProblemKey::new("lzlab", &action_scope, "E_LZLAB")],
                     preflight_warnings,
-                    job_opts.notify_on_failure,
+                    job_opts.alert_policy(),
                     false,
                 )
                 .await;
@@ -809,7 +812,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     vec![("lzlab".to_string(), msg)],
                     vec![ProblemKey::new("lzlab", &action_scope, "E_LZLAB")],
                     preflight_warnings,
-                    job_opts.notify_on_failure,
+                    job_opts.alert_policy(),
                     false,
                 )
                 .await;
@@ -865,7 +868,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         vec![("storage".to_string(), msg)],
                         vec![ProblemKey::new("storage", &action_scope, "E_STORAGE")],
                         preflight_warnings,
-                        job_opts.notify_on_failure,
+                        job_opts.alert_policy(),
                         false,
                     )
                     .await;
@@ -973,7 +976,7 @@ pub async fn execute_scheduled_action_with_job_options(
                     vec![("storage".to_string(), msg)],
                     vec![ProblemKey::new("storage", &action_scope, "E_RESTORE")],
                     preflight_warnings,
-                    job_opts.notify_on_failure,
+                    job_opts.alert_policy(),
                     false,
                 )
                 .await;
@@ -1551,7 +1554,7 @@ pub async fn execute_scheduled_action_with_job_options(
             failed_dbs,
             problem_keys,
             preflight_warnings,
-            job_opts.notify_on_failure,
+            job_opts.alert_policy(),
             true,
         )
         .await;
@@ -1603,7 +1606,7 @@ pub async fn execute_scheduled_action_with_job_options(
         failed_dbs,
         problem_keys,
         preflight_warnings,
-        job_opts.notify_on_failure,
+        job_opts.alert_policy(),
         job_opts.defer_dms_ping,
     )
     .await
@@ -1860,6 +1863,47 @@ async fn finalize_with_notify(
     .await
 }
 
+/// Whom a result concerns: the operator's choice for alerts, and the databases of a partial run.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AlertPolicy<'a> {
+    notify_on_failure: bool,
+    only_databases: Option<&'a [String]>,
+}
+
+impl From<bool> for AlertPolicy<'_> {
+    fn from(notify_on_failure: bool) -> Self {
+        Self {
+            notify_on_failure,
+            only_databases: None,
+        }
+    }
+}
+
+impl JobExecutionOptions {
+    fn alert_policy(&self) -> AlertPolicy<'_> {
+        AlertPolicy {
+            notify_on_failure: self.notify_on_failure,
+            only_databases: self.only_databases.as_deref(),
+        }
+    }
+}
+
+/// A problem that stopped a partial run as a whole, such as an unreachable storage, is a problem of
+/// each of its databases. That way repeating the run settles it.
+fn problems_per_database(keys: &[ProblemKey], databases: &[String]) -> Vec<ProblemKey> {
+    keys.iter()
+        .flat_map(|key| {
+            if databases.contains(&key.source) {
+                return vec![key.clone()];
+            }
+            databases
+                .iter()
+                .map(|db| ProblemKey::new(db, &key.action, &key.error_code))
+                .collect()
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn finalize_with_notify_opts(
     cfg: &DaemonConfig,
@@ -1870,9 +1914,13 @@ pub(crate) async fn finalize_with_notify_opts(
     failed_dbs: Vec<(String, String)>,
     problem_keys: Vec<ProblemKey>,
     preflight_warnings: Vec<String>,
-    notify_on_failure: bool,
+    policy: impl Into<AlertPolicy<'_>>,
     defer_dms_ping: bool,
 ) -> ActionRunSummary {
+    let AlertPolicy {
+        notify_on_failure,
+        only_databases,
+    } = policy.into();
     let problems: Vec<String> = failed_dbs
         .iter()
         .map(|(db, err)| format!("[{db}] {err}"))
@@ -1887,13 +1935,23 @@ pub(crate) async fn finalize_with_notify_opts(
     let state_path = cfg.data_dir.join("daemon_alert_state.json");
     let current_state = AlertState::load(&state_path).unwrap_or_default();
     // Scope incidents per action using structured `ProblemKey`s (#17, #69).
-    let (decision, mut next_state) = plan_scoped_alert_transition(
-        &current_state,
-        action_scope,
-        &problem_keys,
-        cfg.notify.reminder_hours,
-        Utc::now(),
-    );
+    let (decision, mut next_state) = match only_databases {
+        Some(databases) => plan_partial_alert_transition(
+            &current_state,
+            action_scope,
+            &succeeded_dbs,
+            &problems_per_database(&problem_keys, databases),
+            cfg.notify.reminder_hours,
+            Utc::now(),
+        ),
+        None => plan_scoped_alert_transition(
+            &current_state,
+            action_scope,
+            &problem_keys,
+            cfg.notify.reminder_hours,
+            Utc::now(),
+        ),
+    };
 
     let decision_label = match &decision {
         AlertDecision::SendNewAlert { .. } => "send_new_alert",
@@ -1908,6 +1966,7 @@ pub(crate) async fn finalize_with_notify_opts(
 
     // After the cutover no COPY_ONLY FULL runs any more that could settle its own failure.
     if action == ScheduledAction::FullRegular
+        && only_databases.is_none()
         && problems.is_empty()
         && !succeeded_dbs.is_empty()
         && let Some(prefix) = action_scope.strip_suffix("FullRegular")
@@ -2050,12 +2109,14 @@ pub async fn execute_named_backup_job_with_progress(
         op_id,
         allow_cutover_override,
         false,
+        None,
         progress,
     )
     .await
 }
 
-/// Named-job entrypoint supporting explicit stuck-`.part` circuit-breaker override (CLI `run-once`).
+/// Named-job entrypoint supporting explicit stuck-`.part` circuit-breaker override (CLI `run-once`)
+/// and runs for only some databases of the job (`only_databases`).
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_named_backup_job_with_override(
     cfg: &DaemonConfig,
@@ -2065,6 +2126,7 @@ pub async fn execute_named_backup_job_with_override(
     op_id: OperationId,
     allow_cutover_override: bool,
     override_stuck_part_breaker: bool,
+    only_databases: Option<&[String]>,
     progress: Option<crate::JobProgressHandle>,
 ) -> ActionRunSummary {
     crate::alert_scopes::prune_orphaned_alert_scopes(cfg).await;
@@ -2111,6 +2173,10 @@ pub async fn execute_named_backup_job_with_override(
     let action_scope = format!("{scope_prefix}:{effective_action:?}");
 
     let notify_on_failure = job.notifications.notify_on_failure;
+    let policy = AlertPolicy {
+        notify_on_failure,
+        only_databases,
+    };
     // Enforce Test-mode isolation BEFORE running `before_backup_script` or DB discovery (#37).
     if !allow_cutover_override
         && let Err(reason) = validate_action_for_mode(cfg.mode, effective_action)
@@ -2132,7 +2198,7 @@ pub async fn execute_named_backup_job_with_override(
             vec![("mode".to_string(), reason.to_string())],
             vec![ProblemKey::new("mode", &action_scope, "E_MODE_BLOCKED")],
             Vec::new(),
-            notify_on_failure,
+            policy,
             false,
         )
         .await;
@@ -2165,7 +2231,7 @@ pub async fn execute_named_backup_job_with_override(
             vec![(job.name.clone(), msg)],
             vec![ProblemKey::new(&job.id, &action_scope, "E_CONN_NOT_FOUND")],
             Vec::new(),
-            notify_on_failure,
+            policy,
             false,
         )
         .await;
@@ -2228,7 +2294,7 @@ pub async fn execute_named_backup_job_with_override(
             vec![(job.name.clone(), err)],
             vec![ProblemKey::new(&job.id, &action_scope, "E_PRE_SCRIPT")],
             Vec::new(),
-            notify_on_failure,
+            policy,
             false,
         )
         .await;
@@ -2282,7 +2348,7 @@ pub async fn execute_named_backup_job_with_override(
                     vec![(job.name.clone(), err)],
                     vec![ProblemKey::new(&job.id, &action_scope, "E_DISCOVER")],
                     Vec::new(),
-                    notify_on_failure,
+                    policy,
                     false,
                 )
                 .await;
@@ -2335,7 +2401,53 @@ pub async fn execute_named_backup_job_with_override(
         .map(|name| conn.to_database_target(name, &job.options))
         .collect();
 
+    // The size in the job settings is the total of all its databases.
     let db_count_u64 = (effective_cfg.databases.len() as u64).max(1);
+    if let Some(wanted) = only_databases {
+        let is_wanted = |name: &str| {
+            wanted
+                .iter()
+                .any(|w| db2worm_core::db_names_match(conn.engine, w, name))
+        };
+        let missing: Vec<&str> = wanted
+            .iter()
+            .filter(|w| {
+                !db_names
+                    .iter()
+                    .any(|name| db2worm_core::db_names_match(conn.engine, w, name))
+            })
+            .map(String::as_str)
+            .collect();
+        if !missing.is_empty() || wanted.is_empty() {
+            let msg = format!(
+                "Backup job '{}' does not contain an online database named: {}. Nothing was backed up. Next step: open the backup jobs, choose the databases again and check that they are online",
+                job.name,
+                missing.join(", ")
+            );
+            if let Ok(cat) = catalog.lock() {
+                let _ = cat.record_audit_event(&AuditEvent::failure(
+                    op_id,
+                    "job.run",
+                    "E_DB_NOT_IN_JOB",
+                    msg.clone(),
+                ));
+            }
+            return finalize_with_notify_opts(
+                cfg,
+                op_id,
+                effective_action,
+                &action_scope,
+                Vec::new(),
+                vec![(job.name.clone(), msg)],
+                vec![ProblemKey::new(&job.id, &action_scope, "E_DB_NOT_IN_JOB")],
+                Vec::new(),
+                policy,
+                false,
+            )
+            .await;
+        }
+        effective_cfg.databases.retain(|db| is_wanted(&db.name));
+    }
     let estimated_db_bytes_fallback = job
         .estimated_db_size_gb
         .filter(|&gb| gb > 0)
@@ -2375,6 +2487,13 @@ pub async fn execute_named_backup_job_with_override(
             None
         },
         notify_on_failure,
+        only_databases: only_databases.map(|_| {
+            effective_cfg
+                .databases
+                .iter()
+                .map(|db| db.name.clone())
+                .collect()
+        }),
         allow_restore_test_on_source_server: job.schedule.allow_restore_test_on_source_server,
         defer_dms_ping: true,
         estimated_db_bytes_fallback,
@@ -2487,8 +2606,12 @@ pub async fn execute_named_backup_job_with_override(
             }
         }
         // Ping Dead-Man's-Switch strictly AFTER `after_backup_script` completed cleanly and only
-        // when no failures and no unresolved scoped incidents remain (#17, #37).
-        if summary.failed_dbs.is_empty() && !summary.succeeded_dbs.is_empty() {
+        // when no failures and no unresolved scoped incidents remain (#17, #37). A run for some
+        // databases does not prove that the job as a whole works.
+        if only_databases.is_none()
+            && summary.failed_dbs.is_empty()
+            && !summary.succeeded_dbs.is_empty()
+        {
             let state_path = effective_cfg.data_dir.join("daemon_alert_state.json");
             let no_open_incidents = AlertState::load(&state_path).is_err()
                 || AlertState::load(&state_path).is_ok_and(|st| !st.blocks_heartbeat());
@@ -4644,7 +4767,7 @@ fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
 }
 
 /// Whether a regular FULL of exactly this database, not of a namesake, waits for its upload.
-fn has_pending_full(
+pub(crate) fn has_pending_full(
     data_dir: &std::path::Path,
     database_name: &str,
     engine: DatabaseEngine,
@@ -4662,7 +4785,7 @@ pub(crate) async fn wait_for_operator_cancel(progress: Option<&crate::JobProgres
     }
 }
 
-fn has_stored_full(
+pub(crate) fn has_stored_full(
     catalog: &Mutex<CatalogStore>,
     database_name: &str,
     source_id: &str,
@@ -4714,9 +4837,22 @@ pub(crate) fn broken_chain_detail(
         .map_err(|err| warn!(db = database_name, error = %err, "Could not check the backup chain"))
         .ok()??;
     match (chain_break, kind) {
-        (ChainBreak::LogGap, BackupKind::Log) => Some(format!(
-            "The LOG backup of '{database_name}' is stored, but the one before it is missing, so everything since that gap cannot be restored. Next step: run a DIFF or FULL backup now; it closes the gap for all later backups. If another program backs up the log of this database, switch that off"
-        )),
+        (ChainBreak::LogGap, BackupKind::Log) => {
+            // A DIFF needs a regular FULL. A test FULL (copy-only) is none.
+            let next_step = if has_stored_full(
+                catalog,
+                database_name,
+                source_id,
+                &cfg.storage.target_id,
+            ) {
+                "run a DIFF or FULL backup of this database now"
+            } else {
+                "run a FULL backup of this database now (a DIFF does not help, because DB2WORM has no regular FULL backup of it yet)"
+            };
+            Some(format!(
+                "The LOG backup of '{database_name}' is stored, but the one before it is missing, so everything since that gap cannot be restored. Next step: {next_step}; it closes the gap for all later backups. If another program backs up the log of this database, switch that off"
+            ))
+        }
         (ChainBreak::DiffWithoutBase, BackupKind::Diff) => Some(format!(
             "The DIFF backup of '{database_name}' is stored, but DB2WORM does not have the FULL backup it builds on, so it cannot be restored. Next step: run a FULL backup now. If another program makes FULL backups of this database, set it to copy-only"
         )),

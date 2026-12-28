@@ -7,6 +7,91 @@
 </div>
 {% endif %}
 
+<!-- RUN PART OF A JOB -->
+{% if let Some(choice) = run_choice %}
+<div class="card" id="run-choice">
+  <div class="card-header">
+    <div>
+      <h2>{% if is_de %}Jetzt sichern: {{ choice.name }}{% else %}Back up now: {{ choice.name }}{% endif %}</h2>
+      <div class="card-subtitle">{% if is_de %}Server: {{ choice.connection_name }}. Der Zeitplan des Jobs bleibt, wie er ist.{% else %}Server: {{ choice.connection_name }}. The schedule of the job stays as it is.{% endif %}</div>
+    </div>
+    <a class="btn btn-secondary btn-sm" href="/backup-jobs?lang={{ lang }}&theme={{ theme }}">{% if is_de %}Schließen{% else %}Close{% endif %}</a>
+  </div>
+  {% if choice.databases.is_empty() %}
+  <p class="muted">{% if is_de %}DB2WORM kennt die Datenbanken dieses Servers noch nicht. Die Liste entsteht einmal am Tag. Bis dahin sichert „Starten“ alle Datenbanken des Jobs.{% else %}DB2WORM does not know the databases of this server yet. The list is made once a day. Until then, "Run Now" backs up all databases of the job.{% endif %}</p>
+  {% else %}
+  <form method="post" action="/backup-jobs/run" id="run-choice-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
+    <input type="hidden" name="id" value="{{ choice.id }}" />
+    <fieldset class="radio-fieldset">
+      <legend class="field-label">{% if is_de %}Was?{% else %}What?{% endif %}</legend>
+      <label class="check-row">
+        <input type="radio" name="kind" value="FULL"{% if choice.kind.as_str() == "FULL" %} checked{% endif %} />
+        <span>{% if is_de %}Vollsicherung (FULL){% else %}Full backup (FULL){% endif %} <span class="small muted">{% if choice.is_copy_only %}{% if is_de %}Als Kopie (COPY_ONLY), andere Sicherungsprogramme bleiben unberührt.{% else %}As a copy (COPY_ONLY), other backup programs are not affected.{% endif %}{% else %}{% if is_de %}Alles. Dauert am längsten und behebt jede Lücke.{% else %}Everything. Takes the longest and fixes any gap.{% endif %}{% endif %}</span></span>
+      </label>
+      <label class="check-row">
+        <input type="radio" name="kind" value="DIFF"{% if choice.kind.as_str() == "DIFF" %} checked{% endif %}{% if !choice.blocked.diff.is_empty() %} disabled{% endif %} />
+        <span>{% if is_de %}Zwischensicherung (DIFF){% else %}Changes in between (DIFF){% endif %} <span class="small muted">{% if !choice.blocked.diff.is_empty() %}{{ choice.blocked.diff }}{% else %}{% if is_de %}Änderungen seit der letzten Vollsicherung.{% else %}Changes since the last full backup.{% endif %}{% endif %}</span></span>
+      </label>
+      <label class="check-row">
+        <input type="radio" name="kind" value="LOG"{% if choice.kind.as_str() == "LOG" %} checked{% endif %}{% if !choice.blocked.log.is_empty() %} disabled{% endif %} />
+        <span>{% if is_de %}Protokollsicherung (LOG){% else %}Transaction log (LOG){% endif %} <span class="small muted">{% if !choice.blocked.log.is_empty() %}{{ choice.blocked.log }}{% else %}{% if is_de %}Änderungen seit der letzten LOG-Sicherung.{% else %}Changes since the last LOG backup.{% endif %}{% endif %}</span></span>
+      </label>
+    </fieldset>
+    <div class="table-wrap" style="margin-top:12px;">
+      <table>
+        <thead>
+          <tr>
+            <th>{% if is_de %}Datenbank{% else %}Database{% endif %}</th>
+            <th>{% if is_de %}Letzte FULL{% else %}Last FULL{% endif %}</th>
+            <th>{% if is_de %}Letzte DIFF{% else %}Last DIFF{% endif %}</th>
+            <th>{% if is_de %}Letzte LOG{% else %}Last LOG{% endif %}</th>
+            <th>{% if is_de %}Hinweis{% else %}Note{% endif %}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for db in choice.databases %}
+          <tr>
+            <td class="cell-wrap"><label class="check-row"><input type="checkbox" name="database" value="{{ db.name }}"{% if db.is_checked %} checked{% endif %} data-blocked-diff="{{ db.blocked.diff }}" data-blocked-log="{{ db.blocked.log }}" /><span>{{ db.name }}</span></label></td>
+            <td class="cell-nowrap small">{{ db.last_full }}</td>
+            <td class="cell-nowrap small">{{ db.last_diff }}</td>
+            <td class="cell-nowrap small">{{ db.last_log }}</td>
+            <td class="cell-wrap small">
+              {% if !db.hint.is_empty() %}<span class="badge badge-warn">{{ db.hint }}</span>{% endif %}
+              <div class="muted" data-blocked-reason></div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    <div class="btn-row" style="margin-top:14px;">
+      <button type="submit" class="btn" id="run-choice-submit">{% if is_de %}Sicherung starten{% else %}Start backup{% endif %}</button>
+    </div>
+  </form>
+  <script>
+  (function () {
+    const form = document.getElementById('run-choice-form');
+    const boxes = Array.from(form.querySelectorAll('input[name="database"]'));
+    // Databases that this kind of backup cannot help are greyed out, with the reason beside them.
+    function update() {
+      const kind = form.elements.kind.value;
+      boxes.forEach(function (box) {
+        const reason = kind === 'DIFF' ? box.dataset.blockedDiff : (kind === 'LOG' ? box.dataset.blockedLog : '');
+        box.disabled = Boolean(reason);
+        box.closest('tr').querySelector('[data-blocked-reason]').textContent = reason;
+      });
+      document.getElementById('run-choice-submit').disabled = !boxes.some(function (box) { return box.checked && !box.disabled; });
+    }
+    form.addEventListener('change', update);
+    window.addEventListener('pageshow', update);
+    update();
+  })();
+  </script>
+  {% endif %}
+</div>
+{% endif %}
+
 <!-- LIVE ACTIVITY & RECENT RUNS -->
 <div class="card" id="live-activity">
   <div class="card-header">
@@ -111,8 +196,9 @@
               <form method="post" action="/backup-jobs/run" style="margin:0;">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}" />
                 <input type="hidden" name="id" value="{{ j.id }}" />
-                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Job sofort im Hintergrund starten{% else %}Start this job immediately in background{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
+                <button type="submit" class="btn btn-sm" data-tip="{% if is_de %}Sofort eine Vollsicherung aller Datenbanken dieses Jobs starten{% else %}Start a full backup of all databases of this job now{% endif %}">{% if is_de %}Starten{% else %}Run Now{% endif %}</button>
               </form>
+              <a class="btn btn-secondary btn-sm" href="/backup-jobs?run={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}" data-tip="{% if is_de %}Nur einzelne Datenbanken sichern oder DIFF und LOG statt einer Vollsicherung{% else %}Back up single databases only, or a DIFF or LOG instead of a full backup{% endif %}">{% if is_de %}Auswählen…{% else %}Choose…{% endif %}</a>
               <a class="btn btn-secondary btn-sm" href="/backup-jobs?edit={{ j.id_url }}&lang={{ lang }}&theme={{ theme }}#job-editor">{% if is_de %}Bearbeiten{% else %}Edit{% endif %}</a>
               <form method="post" action="/backup-jobs/delete" style="margin:0;"
                     data-confirm-title="{% if is_de %}Backup-Job löschen?{% else %}Delete Backup Job?{% endif %}"

@@ -982,6 +982,7 @@ async fn dispatch(command: Commands, op_id: OperationId) -> Result<(), Box<dyn s
                     op_id,
                     false,
                     override_stuck_part_breaker,
+                    None,
                     Some(run.progress()),
                 ))
                 .await

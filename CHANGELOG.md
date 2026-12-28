@@ -6,10 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ## [Unreleased]
 
 ### Added
+- **Back Up Only a Part of a Job (`db2worm-daemon`, `db2worm-notify`):** "Choose…" next to "Run Now" starts a FULL, DIFF or LOG backup of single databases of a job. The page shows the last backups of each database, ticks those that need one, and does not offer a DIFF or LOG that could not be restored. Such a run settles only the alerts of its own databases and does not ping the dead-man's-switch.
 - **Files and Folders: Open Files, SQLite and a Second Copy (Beta) (`db2worm-daemon`, `db2worm-core`):**
   - On Windows, files that another program locks are read from a snapshot of the drive (VSS) instead of being skipped. SQL Server is not involved, so its backup chain stays as it is.
   - SQLite databases can be backed up while a program uses them. Where there is no snapshot, SQLite itself makes the copy.
   - A job can keep a second copy of its backups in another folder, for example on a USB drive or in OneDrive, for a chosen number of days.
+
+### Fixed
+- **The Way Out of a LOG Gap Without a Regular Full Backup (`db2worm-daemon`):** If DB2WORM only has a test full backup (copy-only) of a database, the message now asks for a FULL. Before, it also suggested a DIFF, which cannot be restored in that case.
 
 ## [1.0.0-rc.34] - 2026-12-25
 

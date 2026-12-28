@@ -779,6 +779,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_gap_after_a_test_full_asks_for_a_full_and_not_for_a_diff() {
+        let mut fx = Fixture::new();
+        fx.server.is_readable = false;
+        fx.run(Full, true, Works).await.unwrap();
+        fx.works(Log).await;
+        fx.run(Log, false, NeverReturns).await.unwrap();
+        fx.works(Log).await;
+        assert_eq!(fx.chain_break(), Some(ChainBreak::LogGap));
+        let source = fx.server.source_id;
+        let alert =
+            crate::executor::broken_chain_detail(&fx.cfg, &fx.catalog, DB, source, Log).unwrap();
+        assert!(alert.contains("run a FULL backup"), "{alert}");
+        assert!(alert.contains("a DIFF does not help"), "{alert}");
+        fx.works(Full).await;
+        fx.works(Log).await;
+        assert_eq!(fx.chain_break(), None);
+    }
+
+    #[tokio::test]
     async fn files_of_another_server_are_not_used() {
         let mut fx = Fixture::new();
         fx.works(Full).await;
