@@ -85,6 +85,13 @@ Manage multiple MS SQL Server (2019/2022/2025) and PostgreSQL (14+) instances an
 
 Running and recent runs come first, 10 per page. **Newer** and **Older** turn the pages, **Active only** hides finished runs, and older runs are in the history. The jobs follow below. **+ New Backup Job** and **Edit** open the form at the end of the page, **Close** folds it away without saving.
 
+**Run Now** makes a full backup of the whole job. **Choose…** next to it backs up only a part: pick `FULL`, `DIFF` or `LOG` and the databases, for example after you added a database or when DB2WORM reports a gap.
+
+- Databases that need a backup are already ticked, and the last backups of each one are shown.
+- `DIFF` needs a regular full backup by DB2WORM, `LOG` needs a full backup and must be switched on in the job. In test mode, for PostgreSQL and for system databases there is only `FULL`. If a kind is not available, the reason is shown.
+- The server is set by the job. For a job with all databases, the page shows the list that DB2WORM reads from the server once a day, so a brand-new database can be missing until the next day. **Run Now** already includes it.
+- Such a run does not replace a scheduled run. It settles only the alerts of its own databases and does not ping the dead-man's-switch.
+
 <p align="center">
   <img src="docs/assets/ui-backup-jobs.png" alt="DB2WORM Multi-Server Backup Jobs Overview" width="100%" />
 </p>

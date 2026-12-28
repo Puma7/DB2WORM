@@ -13,7 +13,7 @@ pub use dedup::{
     AlertDecision, AlertState, DEFAULT_REMINDER_HOURS, MAX_REMINDER_HOURS, ProblemKey,
     ScopedIncident, diff_max_age_minutes, diff_max_age_minutes_in_window, evaluate_alert_state,
     fingerprint_audit_problems, fingerprint_problem_keys, fingerprint_problems, non_empty_parent,
-    plan_alert_transition, plan_scoped_alert_transition,
+    plan_alert_transition, plan_partial_alert_transition, plan_scoped_alert_transition,
 };
 pub use error::NotifyError;
 

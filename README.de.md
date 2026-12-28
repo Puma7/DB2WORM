@@ -85,6 +85,13 @@ Verwalte mehrere MS SQL Server (2019/2022/2025) und PostgreSQL (14+)-Instanzen s
 
 Laufende und letzte Jobs stehen oben, 10 pro Seite. Mit **Neuere** und **Ältere** blätterst du, **Nur aktive Jobs** blendet beendete Läufe aus, und ältere Läufe stehen im Verlauf. Darunter folgen die Backup-Jobs. **+ Neuer Backup-Job** und **Bearbeiten** öffnen das Formular am Ende der Seite, **Schließen** klappt es ohne Speichern zu.
 
+**Starten** macht eine Vollsicherung des ganzen Jobs. **Auswählen…** daneben sichert nur einen Teil: Wähle `FULL`, `DIFF` oder `LOG` und die Datenbanken, zum Beispiel wenn du eine Datenbank neu aufgenommen hast oder DB2WORM eine Lücke meldet.
+
+- Datenbanken, die eine Sicherung brauchen, sind schon angehakt, und bei jeder stehen ihre letzten Sicherungen.
+- `DIFF` braucht eine reguläre Vollsicherung von DB2WORM, `LOG` braucht eine Vollsicherung und muss im Job eingeschaltet sein. Im Testbetrieb, bei PostgreSQL und bei Systemdatenbanken gibt es nur `FULL`. Geht eine Art nicht, steht der Grund daneben.
+- Den Server legt der Job fest. Bei einem Job mit allen Datenbanken zeigt die Seite die Liste, die DB2WORM einmal am Tag vom Server liest. Eine ganz neue Datenbank kann deshalb bis zum nächsten Tag fehlen. **Starten** nimmt sie schon mit.
+- Ein solcher Lauf ersetzt keinen geplanten Lauf. Er erledigt nur die Warnungen seiner eigenen Datenbanken und löst kein Signal an den Dead-Man's-Switch aus.
+
 <p align="center">
   <img src="docs/assets/ui-backup-jobs.png" alt="DB2WORM Multi-Server Backup-Jobs Übersicht" width="100%" />
 </p>

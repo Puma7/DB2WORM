@@ -1096,6 +1096,7 @@ pub(super) fn render_backup_jobs_page(
         edit_id,
         force_new,
         None,
+        None,
         DEFAULT_PROJECTED_DB_GB,
         status_message,
         status_is_error,
@@ -1122,6 +1123,7 @@ pub(super) fn render_backup_jobs_page_with_draft(
         edit_id,
         force_new,
         draft_job,
+        None,
         DEFAULT_PROJECTED_DB_GB,
         status_message,
         status_is_error,
@@ -1137,6 +1139,7 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
     edit_id: Option<&str>,
     force_new: bool,
     draft_job: Option<BackupJobConfig>,
+    run_choice: Option<run_choice::RunChoiceView>,
     default_projected_db_gb: u64,
     status_message: String,
     status_is_error: bool,
@@ -1211,6 +1214,7 @@ pub(super) fn render_backup_jobs_page_with_draft_and_db_gb(
         status_message,
         status_is_error,
         jobs,
+        run_choice,
         connections: build_connection_views_with_vault(cfg, &vault_snap),
         editing: build_job_editor_view(&editing_job, &clock),
         show_editor,
@@ -1247,6 +1251,10 @@ pub(super) async fn backup_jobs_handler(
     let (locale, theme) = resolve_ui_prefs(&cfg, &headers, Some(&params));
     let (flash_msg, flash_err) = state.take_flash(params.flash_id.as_deref());
     let db_gb = suggested_projected_db_gb(&state.catalog);
+    let choice = params
+        .run
+        .as_deref()
+        .and_then(|id| run_choice::build_run_choice(&state, &cfg, id, locale));
     render_backup_jobs_page_with_draft_and_db_gb(
         &cfg,
         &state,
@@ -1255,6 +1263,7 @@ pub(super) async fn backup_jobs_handler(
         params.edit.as_deref(),
         params.new.is_some(),
         None,
+        choice,
         db_gb,
         flash_msg,
         flash_err,
@@ -1919,10 +1928,78 @@ pub(super) async fn run_backup_job_handler(
         return render_backup_jobs_page(&cfg, &state, ui_locale, ui_theme, None, false, msg, true)
             .into_response();
     }
-    let action = match cfg.mode {
+    let full = match cfg.mode {
         OperatingMode::Test => ScheduledAction::FullCopyOnly,
         OperatingMode::Production => ScheduledAction::FullRegular,
     };
+    // Only the form behind "Choose…" sends a kind; the plain button runs the whole job.
+    if let Some(raw_kind) = extract_urlencoded_field(&body, "kind")
+        && let Some(choice) = run_choice::build_run_choice(&state, &cfg, &id, ui_locale)
+    {
+        let databases = extract_all_urlencoded_fields(&body, "database");
+        let kind = run_choice::parse_kind(&raw_kind);
+        let checked = kind
+            .ok_or_else(|| {
+                say!(
+                    ui_locale,
+                    "Bitte FULL, DIFF oder LOG auswählen.",
+                    "Please choose FULL, DIFF or LOG."
+                )
+            })
+            .and_then(|kind| choice.check(kind, &databases, ui_locale).map(|()| kind));
+        let kind = match checked {
+            Ok(kind) => kind,
+            Err(problem) => {
+                let op_id = OperationId::new();
+                tracing::warn!(%op_id, job_id = %id, %problem, "partial backup run rejected");
+                return render_backup_jobs_page_with_draft_and_db_gb(
+                    &cfg,
+                    &state,
+                    ui_locale,
+                    ui_theme,
+                    None,
+                    false,
+                    None,
+                    Some(choice.with_input(kind, &databases)),
+                    suggested_projected_db_gb(&state.catalog),
+                    say!(
+                        ui_locale,
+                        "Es wurde nichts gestartet. {problem} (op={op_id})",
+                        "Nothing was started. {problem} (op={op_id})"
+                    ),
+                    true,
+                )
+                .into_response();
+            }
+        };
+        let action = match kind {
+            BackupKind::Full => full,
+            BackupKind::Diff => ScheduledAction::Diff,
+            BackupKind::Log => ScheduledAction::Log,
+        };
+        let names = databases.join(", ");
+        let op_id = state.coordinator.spawn_partial_job(
+            Arc::clone(&state),
+            id.trim().to_string(),
+            action,
+            databases,
+        );
+        let msg = say!(
+            ui_locale,
+            "{}-Sicherung gestartet für: {names} (op={op_id}). Den Fortschritt siehst du unter „Laufende & Letzte Jobs“.",
+            "{} backup started for: {names} (op={op_id}). Follow it under 'Live Activity & Recent Runs'.",
+            kind.as_str()
+        );
+        let flash_id = state.push_flash(msg, false);
+        return build_prg_redirect(
+            "/backup-jobs",
+            ui_locale,
+            ui_theme,
+            &flash_id,
+            Some("live-activity"),
+        );
+    }
+    let action = full;
     // Route through JobCoordinator so lanes, /jobs/{id}, /health running_jobs,
     // graceful shutdown drain, and OperationId stay unified (#88).
     let op_id =

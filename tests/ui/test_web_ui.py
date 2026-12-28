@@ -469,6 +469,31 @@ class FreshInstallTests(PageChecks, LabTestCase):
 class BrokenChainTests(PageChecks, LabTestCase):
     scenario = "broken-chain-alert"
 
+    def test_part_of_a_job_can_be_backed_up(self):
+        for lang, link in [("en", "Choose…"), ("de", "Auswählen…")]:
+            for viewport in [DESKTOP, PHONE]:
+                with self.subTest(lang=lang, width=viewport["width"]):
+                    page = self.open("/backup-jobs", lang, viewport)
+                    page.get_by_role("link", name=link).first.click()
+                    submit = page.locator("#run-choice-submit")
+                    boxes = page.locator("#run-choice input[name=database]")
+                    self.assertGreaterEqual(boxes.count(), 2)
+                    for box in boxes.all():
+                        box.uncheck()
+                    expect(submit).to_be_disabled()
+                    boxes.first.check()
+                    expect(submit).to_be_enabled()
+                    # A kind that does not help a database greys it out and says why.
+                    boxes.first.evaluate("box => { box.dataset.blockedLog = 'because'; }")
+                    page.locator("#run-choice input[value=LOG]").check()
+                    expect(boxes.first).to_be_disabled()
+                    expect(page.locator("#run-choice [data-blocked-reason]").first).to_have_text("because")
+                    expect(submit).to_be_disabled()
+                    page.locator("#run-choice input[value=FULL]").check()
+                    expect(boxes.first).to_be_enabled()
+                    expect(submit).to_be_enabled()
+                    self.assert_clean(page)
+
     def test_status_light_is_red_and_offers_one_way_out(self):
         for lang in LANGUAGES:
             page = self.open("/", lang)

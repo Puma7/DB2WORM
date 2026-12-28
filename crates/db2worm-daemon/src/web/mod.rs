@@ -139,6 +139,7 @@ mod fleet;
 mod jobs;
 mod restore;
 mod restore_points;
+mod run_choice;
 mod runs;
 mod settings;
 mod sftp;
@@ -946,6 +947,8 @@ pub struct UiParams {
     pub stop_at: Option<String>,
     pub edit: Option<String>,
     pub new: Option<String>,
+    /// Backup job whose databases and kind of backup the page offers for a run.
+    pub run: Option<String>,
     pub flash_id: Option<String>,
     pub next: Option<String>,
     /// `all` lists LOG runs in the history too.
@@ -1719,6 +1722,7 @@ struct BackupJobsTemplate {
     status_message: String,
     status_is_error: bool,
     jobs: Vec<BackupJobSummaryView>,
+    run_choice: Option<run_choice::RunChoiceView>,
     connections: Vec<DbmsConnectionView>,
     editing: JobEditorView,
     show_editor: bool,
