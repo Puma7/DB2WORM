@@ -7,7 +7,9 @@
 //! - An **emergency** restore starts at once.
 //! - Maintenance (updates, benchmarks, cutover, catalog reconstruction) needs all lanes.
 //!
-//! Two jobs never work on the same database: each one holds the database's lock meanwhile.
+//! Two jobs never work on the same database: each one holds the database's locks meanwhile. The
+//! exception is a LOG backup beside a FULL or DIFF of the same database: SQL Server allows both at
+//! once, and a FULL that takes an hour must not cost an hour of recovery points.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -145,8 +147,14 @@ impl LogDeferral {
         self.lanes.is_heavy_busy()
     }
 
-    pub(crate) fn wait_for_database(&self, lock: Arc<AsyncMutex<()>>) {
-        self.push(LogBlocker::Database(lock));
+    /// Repeats the LOG run once LOG backups of this database are admitted again.
+    pub(crate) fn wait_for_log_gate(&self, locks: &DatabaseLocks) {
+        self.push(LogBlocker::Database(Arc::clone(&locks.log)));
+    }
+
+    /// Repeats the LOG run once the FULL or DIFF of this database is done.
+    pub(crate) fn wait_for_data_backup(&self, locks: &DatabaseLocks) {
+        self.push(LogBlocker::Database(Arc::clone(&locks.data)));
     }
 
     pub(crate) fn wait_for_heavy_lane(&self) {
@@ -184,17 +192,93 @@ impl LogDeferral {
     }
 }
 
-/// The lock of one database on one server. `source_id` comes from `build_source_id`.
-pub(crate) fn database_lock(data_dir: &Path, source_id: &str) -> Arc<AsyncMutex<()>> {
-    static LOCKS: Mutex<Option<HashMap<String, Arc<AsyncMutex<()>>>>> = Mutex::new(None);
+/// The locks of one database on one server.
+///
+/// - `data` is held by everything but a LOG backup, for as long as it runs.
+/// - `log` is held by LOG backups. A FULL or DIFF holds it as well until its own backup starts,
+///   because it first uploads what earlier runs left behind. A restore holds it to its end.
+///
+/// Whoever waits for both takes `data` first. A LOG backup only ever tries `data`.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DatabaseLocks {
+    data: Arc<AsyncMutex<()>>,
+    log: Arc<AsyncMutex<()>>,
+}
+
+impl DatabaseLocks {
+    /// Keeps every other job away from the database.
+    pub(crate) async fn lock_all(&self) -> DatabaseGuard {
+        let data = Arc::clone(&self.data).lock_owned().await;
+        let log = Arc::clone(&self.log).lock_owned().await;
+        DatabaseGuard {
+            data: Some(data),
+            log: LogGate(Arc::new(Mutex::new(Some(log)))),
+        }
+    }
+
+    /// For a LOG backup, which may run beside a FULL or DIFF.
+    pub(crate) async fn lock_for_log(&self) -> DatabaseGuard {
+        self.with_log(Arc::clone(&self.log).lock_owned().await)
+    }
+
+    /// Like [`Self::lock_for_log`], but `None` instead of waiting.
+    pub(crate) fn try_lock_for_log(&self) -> Option<DatabaseGuard> {
+        let log = Arc::clone(&self.log).try_lock_owned().ok()?;
+        Some(self.with_log(log))
+    }
+
+    fn with_log(&self, log: OwnedMutexGuard<()>) -> DatabaseGuard {
+        DatabaseGuard {
+            data: Arc::clone(&self.data).try_lock_owned().ok(),
+            log: LogGate(Arc::new(Mutex::new(Some(log)))),
+        }
+    }
+
+    fn is_in_use(&self) -> bool {
+        Arc::strong_count(&self.data) > 1 || Arc::strong_count(&self.log) > 1
+    }
+}
+
+/// Holds the locks of one database until dropped.
+#[derive(Debug)]
+pub(crate) struct DatabaseGuard {
+    data: Option<OwnedMutexGuard<()>>,
+    log: LogGate,
+}
+
+impl DatabaseGuard {
+    /// `true` for a LOG backup while a FULL or DIFF of the same database runs.
+    pub(crate) const fn is_beside_data_backup(&self) -> bool {
+        self.data.is_none()
+    }
+
+    pub(crate) fn log_gate(&self) -> LogGate {
+        self.log.clone()
+    }
+}
+
+/// Lets a FULL or DIFF admit LOG backups of its database before it is done itself.
+#[derive(Debug, Clone)]
+pub struct LogGate(Arc<Mutex<Option<OwnedMutexGuard<()>>>>);
+
+impl LogGate {
+    pub(crate) fn open(&self) {
+        self.0.lock().unwrap_or_else(|p| p.into_inner()).take();
+    }
+}
+
+/// The locks of one database on one server. `source_id` comes from `build_source_id`.
+pub(crate) fn database_locks(data_dir: &Path, source_id: &str) -> DatabaseLocks {
+    static LOCKS: Mutex<Option<HashMap<String, DatabaseLocks>>> = Mutex::new(None);
     let key = format!("{}|{}", data_dir.display(), source_id.to_lowercase());
     let mut guard = LOCKS.lock().unwrap_or_else(|p| p.into_inner());
     let locks = guard.get_or_insert_with(HashMap::new);
-    locks.retain(|known, lock| *known == key || Arc::strong_count(lock) > 1);
-    Arc::clone(locks.entry(key).or_default())
+    locks.retain(|known, lock| *known == key || lock.is_in_use());
+    locks.entry(key).or_default().clone()
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use std::time::Duration;
@@ -254,31 +338,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn database_lock_is_shared_per_server_database_and_data_dir() {
+    async fn database_locks_are_shared_per_server_database_and_data_dir() {
         let dir = Path::new("/a");
-        let lock = database_lock(dir, "mssql:SRV:1433:-:ERP");
-        let held = lock.lock().await;
+        let held = database_locks(dir, "mssql:SRV:1433:-:ERP").lock_all().await;
         assert!(
-            database_lock(dir, "mssql:srv:1433:-:erp")
-                .try_lock()
-                .is_err()
+            database_locks(dir, "mssql:srv:1433:-:erp")
+                .try_lock_for_log()
+                .is_none()
         );
         assert!(
-            database_lock(dir, "mssql:srv:1433:-:shop")
-                .try_lock()
-                .is_ok()
+            database_locks(dir, "mssql:srv:1433:-:shop")
+                .try_lock_for_log()
+                .is_some()
         );
         assert!(
-            database_lock(Path::new("/b"), "mssql:srv:1433:-:erp")
-                .try_lock()
-                .is_ok()
+            database_locks(Path::new("/b"), "mssql:srv:1433:-:erp")
+                .try_lock_for_log()
+                .is_some()
         );
         drop(held);
         assert!(
-            database_lock(dir, "mssql:srv:1433:-:erp")
-                .try_lock()
-                .is_ok()
+            database_locks(dir, "mssql:srv:1433:-:erp")
+                .try_lock_for_log()
+                .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn a_log_runs_beside_a_full_but_not_beside_a_restore_or_another_log() {
+        let locks = DatabaseLocks::default();
+        let full = locks.lock_all().await;
+        assert!(!full.is_beside_data_backup());
+        // The FULL still uploads what earlier runs left behind.
+        assert!(locks.try_lock_for_log().is_none());
+        assert!(!finishes(locks.lock_for_log()).await);
+
+        full.log_gate().open();
+        let log = locks.lock_for_log().await;
+        assert!(log.is_beside_data_backup());
+        assert!(locks.try_lock_for_log().is_none());
+        drop(full);
+        // A restore or the next FULL waits for the LOG that is still running.
+        assert!(!finishes(locks.lock_all()).await);
+        drop(log);
+
+        // Alone, a LOG keeps the FULL away: it may have to upload an earlier one itself.
+        let log = locks.try_lock_for_log().unwrap();
+        assert!(!log.is_beside_data_backup());
+        assert!(!finishes(locks.lock_all()).await);
+        drop(log);
+        assert!(finishes(locks.lock_all()).await);
     }
 
     #[tokio::test]
@@ -287,14 +396,19 @@ mod tests {
         let empty = LogDeferral::new(lanes.clone());
         assert!(empty.is_empty() && finishes(empty.wait_until_free()).await);
 
-        let lock = Arc::new(AsyncMutex::new(()));
-        let deferral = LogDeferral::new(lanes.clone());
-        deferral.wait_for_database(Arc::clone(&lock));
-        assert!(!deferral.is_empty());
-        let held = lock.lock().await;
-        assert!(!finishes(deferral.wait_until_free()).await);
+        let locks = DatabaseLocks::default();
+        let for_gate = LogDeferral::new(lanes.clone());
+        for_gate.wait_for_log_gate(&locks);
+        let for_full = LogDeferral::new(lanes.clone());
+        for_full.wait_for_data_backup(&locks);
+        assert!(!for_gate.is_empty());
+        let held = locks.lock_all().await;
+        assert!(!finishes(for_gate.wait_until_free()).await);
+        held.log_gate().open();
+        assert!(finishes(for_gate.wait_until_free()).await);
+        assert!(!finishes(for_full.wait_until_free()).await);
         drop(held);
-        assert!(finishes(deferral.wait_until_free()).await);
+        assert!(finishes(for_full.wait_until_free()).await);
 
         let deferral = LogDeferral::new(lanes.clone());
         deferral.wait_for_heavy_lane();

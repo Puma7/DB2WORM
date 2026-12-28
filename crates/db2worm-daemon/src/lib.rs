@@ -757,7 +757,7 @@ impl JobProgressHandle {
         self.real_sample.as_ref()
     }
 
-    fn with_log_deferral(mut self, deferral: Option<LogDeferral>) -> Self {
+    pub(crate) fn with_log_deferral(mut self, deferral: Option<LogDeferral>) -> Self {
         self.log_deferral = deferral;
         self
     }

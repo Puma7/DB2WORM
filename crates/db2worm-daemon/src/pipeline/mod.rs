@@ -83,6 +83,8 @@ pub enum PipelineError {
 
     #[error("Database skipped because it is not ONLINE: {0}")]
     DatabaseSkippedOffline(String),
+    #[error("{0}. The FULL that repairs the chain waits for the running backup of this database")]
+    ChainRepairBlocked(String),
 
     #[error("Remote verification failed before local cleanup for '{0}'")]
     RemoteVerificationFailed(String),

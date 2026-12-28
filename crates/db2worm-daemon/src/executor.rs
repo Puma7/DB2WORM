@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use chrono::Utc;
 use db2worm_archiver::{ArchiveFormatKind, LzLabArchiver, SevenZipArchiver, SevenZipConfig};
@@ -159,6 +159,7 @@ pub(crate) fn pipeline_error_code(err: &PipelineError) -> &'static str {
         PipelineError::MissingArchivePassword => "E_MISSING_7Z_PASSWORD",
         PipelineError::UnencryptedArchiveRejected => "E_UNENCRYPTED_ARCHIVE",
         PipelineError::Producer(_) => "E_PRODUCER",
+        PipelineError::ChainRepairBlocked(_) => "E_BACKUP_CHAIN_BROKEN",
         PipelineError::DatabaseSkippedOffline(_) => "I_SKIPPED_OFFLINE",
         PipelineError::RemoteVerificationFailed(_) => "E_REMOTE_VERIFY",
         PipelineError::Archiver(_) => "E_ARCHIVER",
@@ -1000,32 +1001,44 @@ pub async fn execute_scheduled_action_with_job_options(
             p.set_current_db(Some(db.name.clone()), db_idx, total_dbs);
         }
         let source_id = build_source_id(db, &db.name);
-        // A LOG run in its own lane leaves out a database that a longer job is using; the coordinator
-        // repeats the run for it. Everything else waits for its turn.
+        // A LOG run in its own lane goes on beside a FULL or DIFF of the same database. It leaves the
+        // database out while a restore uses it or a FULL uploads what earlier runs left behind; the
+        // coordinator repeats the run for it. Everything else waits for its turn.
         let log_deferral = job_opts
             .progress
             .as_ref()
             .and_then(crate::JobProgressHandle::log_deferral)
             .filter(|_| action == ScheduledAction::Log);
-        let database_lock = crate::lanes::database_lock(&cfg.data_dir, &source_id);
-        let _database_guard = if action == ScheduledAction::RestoreTest {
+        let database_locks = crate::lanes::database_locks(&cfg.data_dir, &source_id);
+        let database_guard = if action == ScheduledAction::RestoreTest {
             None
-        } else if let Ok(guard) = Arc::clone(&database_lock).try_lock_owned() {
-            Some(guard)
         } else if let Some(deferral) = log_deferral {
-            deferral.wait_for_database(database_lock);
-            deferred_dbs.push(db.name.clone());
-            continue;
+            let Some(guard) = database_locks.try_lock_for_log() else {
+                deferral.wait_for_log_gate(&database_locks);
+                deferred_dbs.push(db.name.clone());
+                continue;
+            };
+            Some(guard)
         } else {
+            let lock = async {
+                if action == ScheduledAction::Log {
+                    database_locks.lock_for_log().await
+                } else {
+                    database_locks.lock_all().await
+                }
+            };
             tokio::select! {
                 biased;
                 () = wait_for_operator_cancel(job_opts.progress.as_ref()) => {
                     cancelled_by_operator = true;
                     break;
                 }
-                guard = database_lock.lock_owned() => Some(guard),
+                guard = lock => Some(guard),
             }
         };
+        let is_beside_data_backup = database_guard
+            .as_ref()
+            .is_some_and(crate::lanes::DatabaseGuard::is_beside_data_backup);
         if let Some(deferral) = log_deferral
             && deferral.is_full_possibly_running()
             && !has_stored_full(catalog, &db.name, &source_id, &cfg.storage.target_id)
@@ -1172,7 +1185,10 @@ pub async fn execute_scheduled_action_with_job_options(
                             continue;
                         }
                     }
+                    // The journal of a FULL that is running right now is no leftover, and that run has
+                    // already dealt with older ones.
                     if !is_storage_offline
+                        && !is_beside_data_backup
                         && let Err(err) = replay_pending_uploads_filtered(
                             cfg,
                             archiver.as_ref(),
@@ -1330,6 +1346,7 @@ pub async fn execute_scheduled_action_with_job_options(
                         }),
                     ignore_offline_databases: job_opts.ignore_offline_databases,
                     broken_chain_behavior: job_opts.broken_chain_behavior,
+                    is_beside_data_backup,
                     before_backup_sql: job_opts.before_backup_sql.clone(),
                     after_backup_sql: job_opts.after_backup_sql.clone(),
                     secrets_data_dir: Some(cfg.data_dir.clone()),
@@ -1361,6 +1378,10 @@ pub async fn execute_scheduled_action_with_job_options(
                     override_stuck_part_breaker: job_opts.override_stuck_part_breaker,
                     network_path_label: network_path_label.clone(),
                     full_max_age_hours: job_opts.full_max_age_hours,
+                    log_gate: database_guard
+                        .as_ref()
+                        .map(crate::lanes::DatabaseGuard::log_gate),
+                    is_beside_data_backup,
                 };
                 let result = Box::pin(execute_backup_pipeline_with_options(
                     cfg,
@@ -1481,6 +1502,18 @@ pub async fn execute_scheduled_action_with_job_options(
                             }
                         }
                         succeeded_dbs.push(db.name.clone());
+                    }
+                    // The chain needs a FULL: the running one, or a new one after it.
+                    Err(err)
+                        if is_beside_data_backup
+                            && needs_full_first(&err)
+                            && log_deferral.is_some() =>
+                    {
+                        info!(operation_id = %op_id, db = %db.name, error = %err, "The LOG chain needs a FULL; the LOG backup follows the running backup");
+                        if let Some(deferral) = log_deferral {
+                            deferral.wait_for_data_backup(&database_locks);
+                        }
+                        deferred_dbs.push(db.name.clone());
                     }
                     Err(err) => {
                         error!(operation_id = %op_id, db = %db.name, error = %err, "Scheduled backup failed");
@@ -3993,16 +4026,16 @@ pub async fn take_over_from_point(
         () = wait_for_operator_cancel(progress.as_ref()) => return cancelled(),
         guard = crate::standby::STANDBY_LOCK.lock() => guard,
     };
-    let target_lock = {
+    let target_locks = {
         let target =
             target_conn.to_database_target(&request.target_database, &JobOptionsConfig::default());
         let source_id = build_source_id(&target, &request.target_database);
-        crate::lanes::database_lock(&cfg.data_dir, &source_id)
+        crate::lanes::database_locks(&cfg.data_dir, &source_id)
     };
     let _isolation = tokio::select! {
         biased;
         () = wait_for_operator_cancel(progress.as_ref()) => return cancelled(),
-        guards = async { (crate::lanes::RETENTION_GATE.read().await, target_lock.lock_owned().await) } => guards,
+        guards = async { (crate::lanes::RETENTION_GATE.read().await, target_locks.lock_all().await) } => guards,
     };
     match check_network_gate_with_outage_retry(
         cfg,
@@ -4349,16 +4382,16 @@ pub async fn execute_one_time_disaster_restore_with_storage_and_progress(
 
     // Runs beside backups: wait for a backup of the target database, and keep retention away from
     // the archives that this restore reads.
-    let target_lock = {
+    let target_locks = {
         let target =
             target_conn.to_database_target(&req.target_database, &JobOptionsConfig::default());
         let source_id = build_source_id(&target, &req.target_database);
-        crate::lanes::database_lock(&cfg.data_dir, &source_id)
+        crate::lanes::database_locks(&cfg.data_dir, &source_id)
     };
     let _isolation = tokio::select! {
         biased;
         () = wait_for_operator_cancel(progress.as_ref()) => return make_cancelled(),
-        guards = async { (crate::lanes::RETENTION_GATE.read().await, target_lock.lock_owned().await) } => guards,
+        guards = async { (crate::lanes::RETENTION_GATE.read().await, target_locks.lock_all().await) } => guards,
     };
 
     match check_network_gate_with_outage_retry(
@@ -4766,6 +4799,19 @@ fn pending_failure_affects_new_uploads(err: &PipelineError) -> bool {
     )
 }
 
+/// A LOG backup makes no sense before the next FULL. Another program broke the chain, or `BACKUP LOG`
+/// has no FULL to build on, for example after the database was restored or its recovery model was
+/// changed. The check before the backup says so or SQL Server itself (error 4214).
+fn needs_full_first(err: &PipelineError) -> bool {
+    match err {
+        PipelineError::ChainRepairBlocked(_) => true,
+        PipelineError::Producer(detail) => {
+            detail.contains("pseudo-simple state") || detail.contains("(code: 4214,")
+        }
+        _ => false,
+    }
+}
+
 /// Whether a regular FULL of exactly this database, not of a namesake, waits for its upload.
 pub(crate) fn has_pending_full(
     data_dir: &std::path::Path,
@@ -5152,6 +5198,112 @@ mod tests {
         for action in [FullRegular, Log] {
             assert_eq!(run_without_storage(action, true).await, ["storage", "shop"]);
         }
+    }
+
+    #[test]
+    fn a_log_that_needs_a_full_first_is_told_from_other_errors() {
+        for (detail, is_missing) in [
+            (
+                "Database 'shop' is in pseudo-simple state (no initial regular FULL backup yet)",
+                true,
+            ),
+            ("Token error: '...' (code: 4214, state: 1, class: 16)", true),
+            ("cannot write 'shop_4214.trn' (code: 3201, state: 1)", false),
+        ] {
+            let err = PipelineError::Producer(detail.to_string());
+            assert_eq!(needs_full_first(&err), is_missing, "{detail}");
+        }
+        let foreign_log = PipelineError::ChainRepairBlocked("shop".to_string());
+        assert!(needs_full_first(&foreign_log));
+        assert!(!needs_full_first(&PipelineError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn a_log_only_waits_for_a_full_that_has_to_come_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("nas");
+        std::fs::create_dir_all(&storage).unwrap();
+        let mut cfg = DaemonConfig {
+            data_dir: dir.path().join("data"),
+            mode: crate::config::OperatingMode::Production,
+            network_profile: db2worm_core::NetworkProfile::OfflineLan,
+            encrypt_archives: false,
+            ..DaemonConfig::default()
+        };
+        std::fs::create_dir_all(&cfg.data_dir).unwrap();
+        cfg.server.min_free_disk_gb = 0;
+        cfg.storage.local_path = Some(storage.clone());
+        // Nothing listens there, so a LOG that starts fails at once.
+        let db: crate::config::DatabaseTargetConfig = serde_json::from_value(serde_json::json!({
+            "name": "shop", "engine": "mssql", "host": "127.0.0.1", "port": 1,
+            "username": "backup", "trust_server_certificate": true
+        }))
+        .unwrap();
+        cfg.databases = vec![db.clone()];
+        let source_id = build_source_id(&db, "shop");
+        let catalog = Mutex::new(CatalogStore::open_in_memory().unwrap());
+        let lanes = crate::lanes::ExecutionLanes::default();
+        let run_log = async || {
+            let progress = crate::JobCoordinator::new()
+                .make_progress_handle(OperationId::new(), crate::JobCancelHandle::new())
+                .with_log_deferral(Some(crate::lanes::LogDeferral::new(lanes.clone())));
+            let options = JobExecutionOptions {
+                archive_format: ArchiveFormat::None,
+                progress: Some(progress),
+                ..JobExecutionOptions::default()
+            };
+            let action = ScheduledAction::Log;
+            let run =
+                execute_scheduled_action_with_job_options(&cfg, &catalog, action, true, &options)
+                    .await;
+            assert!(run.succeeded_dbs.is_empty());
+            let failed: Vec<String> = run.failed_dbs.into_iter().map(|(who, _)| who).collect();
+            (failed, run.alert_decision == "postponed")
+        };
+        let postponed = (Vec::new(), true);
+        let started = (vec!["shop".to_string()], false);
+
+        let _heavy = lanes.enter(crate::lanes::Lane::Heavy).await;
+        let full = crate::lanes::database_locks(&cfg.data_dir, &source_id)
+            .lock_all()
+            .await;
+        assert_eq!(run_log().await, postponed, "the FULL has not started yet");
+        full.log_gate().open();
+        assert_eq!(run_log().await, postponed, "it is the very first FULL");
+
+        let now = chrono::Utc::now();
+        let manifest: db2worm_core::BackupManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": db2worm_core::MANIFEST_SCHEMA_VERSION,
+            "backup_id": db2worm_core::BackupId::new(),
+            "engine": "mssql",
+            "database_name": "shop",
+            "backup_kind": BackupKind::Full,
+            "is_copy_only": false,
+            "created_at_utc": now,
+            "created_at_epoch": now.timestamp(),
+            "archive_file_name": "shop.bak",
+            "archive_size_bytes": 1,
+            "archive_sha256": "0".repeat(64),
+            "original_file_name": "shop.bak",
+            "original_size_bytes": 1,
+            "encrypted": false,
+            "header_encrypted": false,
+            "compression_level": 0,
+            "server_free_bytes": 1,
+            "worm_level_at_upload": db2worm_core::WormProtectionLevel::Standard,
+            "tool_version": "1.0.0",
+            "source_id": source_id,
+        }))
+        .unwrap();
+        std::fs::write(storage.join("shop.bak"), b"x").unwrap();
+        catalog
+            .lock()
+            .unwrap()
+            .record_backup(&cfg.storage.target_id, "shop.bak", &manifest)
+            .unwrap();
+        assert_eq!(run_log().await, started, "beside the FULL");
+        drop(full);
+        assert_eq!(run_log().await, started);
     }
 
     #[tokio::test]

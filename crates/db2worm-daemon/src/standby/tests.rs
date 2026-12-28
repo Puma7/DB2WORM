@@ -8061,11 +8061,11 @@ async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
 
     // An emergency restore into the same database keeps the sync waiting.
     let target = conn.to_database_target("erp", &Default::default());
-    let restoring = crate::lanes::database_lock(
+    let restoring = crate::lanes::database_locks(
         &data_dir,
         &crate::producers::build_source_id(&target, "erp"),
     )
-    .lock_owned()
+    .lock_all()
     .await;
     let mut first_sync = Box::pin(sync());
     let wait = std::time::Duration::from_millis(300);
@@ -8080,6 +8080,9 @@ async fn mssql_mirror_follows_the_log_chain_across_a_new_full() {
     manifests.push(publish(BackupKind::Diff, 25, 350, 360, Some("guid-20")).await);
     manifests.push(publish(BackupKind::Log, 30, 300, 400, None).await);
     assert_eq!(sync().await, ("incremental".to_string(), 1));
+    assert_eq!(sync().await, ("up_to_date".to_string(), 0));
+    // LOGs go on beside a FULL, so a long upload brings the FULL after the LOGs that reach past it.
+    publish(BackupKind::Full, 28, 360, 390, None).await;
     assert_eq!(sync().await, ("up_to_date".to_string(), 0));
     let state = StandbyStateStore::load(&data_dir);
     let cursor = state.get("rt-sql", "erp").unwrap().clone();

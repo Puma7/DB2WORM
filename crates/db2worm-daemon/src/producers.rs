@@ -42,6 +42,8 @@ pub struct ProducerExecutionOptions {
     pub sql_compression: SqlServerCompressionMode,
     pub ignore_offline_databases: bool,
     pub broken_chain_behavior: BrokenChainBehavior,
+    /// A FULL or DIFF of the same database runs, so a FULL that repairs the chain has to wait.
+    pub is_beside_data_backup: bool,
     pub before_backup_sql: Option<String>,
     pub after_backup_sql: Option<String>,
     pub secrets_data_dir: Option<PathBuf>,
@@ -69,6 +71,7 @@ impl ProducerExecutionOptions {
             },
             ignore_offline_databases: false,
             broken_chain_behavior: BrokenChainBehavior::GenerateWarning,
+            is_beside_data_backup: false,
             before_backup_sql: None,
             after_backup_sql: None,
             secrets_data_dir: None,
@@ -494,6 +497,11 @@ impl BackupProducer for MsSqlBackupProducer {
                                 "{}. This job makes copy-only backups, so it cannot make that FULL itself",
                                 describe_foreign_backups(database_name, effective_kind, &foreign)
                             )));
+                        }
+                        if self.options.is_beside_data_backup {
+                            return Err(PipelineError::ChainRepairBlocked(
+                                describe_foreign_backups(database_name, effective_kind, &foreign),
+                            ));
                         }
                         warn!(
                             database = database_name,

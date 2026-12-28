@@ -188,12 +188,17 @@ pub fn list_pending_uploads_checked(
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let raw = std::fs::read_to_string(&path).map_err(|e| {
-            PipelineError::Producer(format!(
-                "Failed reading pending LOG upload journal '{}': {e}",
-                path.display()
-            ))
-        })?;
+        let raw = match read_journal(&path) {
+            Ok(raw) => raw,
+            // A backup that runs beside this one has just finished its upload.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(PipelineError::Producer(format!(
+                    "Failed reading pending LOG upload journal '{}': {e}",
+                    path.display()
+                )));
+            }
+        };
         let rec: PendingUploadRecord = match serde_json::from_str(&raw) {
             Ok(rec) => rec,
             Err(e) => {
@@ -222,6 +227,21 @@ pub fn list_pending_uploads_checked(
     }
     records.sort_by_key(|r| r.created_at_utc);
     Ok(records)
+}
+
+/// Reads a journal. On Windows the file is locked for a moment while another run replaces or deletes
+/// it.
+fn read_journal(path: &Path) -> std::io::Result<String> {
+    let mut attempts_left = if cfg!(windows) { 5 } else { 0 };
+    loop {
+        match std::fs::read_to_string(path) {
+            Err(e) if attempts_left > 0 && e.kind() != std::io::ErrorKind::NotFound => {
+                attempts_left -= 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 /// Database a pending journal belongs to when the journal as a whole no longer parses.

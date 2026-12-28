@@ -95,6 +95,10 @@ pub struct PipelineExecutionOptions {
     pub network_path_label: Option<String>,
     /// Old backups are only removed if the newest regular FULL is not older than this.
     pub full_max_age_hours: i64,
+    /// Opened when a FULL or DIFF starts its own backup, so that LOG backups go on beside it.
+    pub log_gate: Option<crate::lanes::LogGate>,
+    /// This is a LOG backup beside a FULL or DIFF of the same database, whose files are off limits.
+    pub is_beside_data_backup: bool,
 }
 
 impl Default for PipelineExecutionOptions {
@@ -118,6 +122,8 @@ impl Default for PipelineExecutionOptions {
             override_stuck_part_breaker: false,
             network_path_label: None,
             full_max_age_hours: db2worm_catalog::DEFAULT_FRESH_FULL_MAX_HOURS,
+            log_gate: None,
+            is_beside_data_backup: false,
         }
     }
 }
@@ -286,22 +292,23 @@ pub async fn execute_backup_pipeline_with_options(
                     other?;
                 }
             }
-            if let Err(err) = replay_pending_uploads_filtered(
-                cfg,
-                archiver,
-                backend,
-                catalog,
-                Some(database_name),
-                own_source_id.as_deref(),
-                archive_password,
-                observed_worm_level,
-                Some(disk_guard),
-                opts.progress.as_ref(),
-                opts.override_stuck_part_breaker,
-                PendingReplayKindFilter::NonLogOnly,
-                &mut missed_copies,
-            )
-            .await
+            if !opts.is_beside_data_backup
+                && let Err(err) = replay_pending_uploads_filtered(
+                    cfg,
+                    archiver,
+                    backend,
+                    catalog,
+                    Some(database_name),
+                    own_source_id.as_deref(),
+                    archive_password,
+                    observed_worm_level,
+                    Some(disk_guard),
+                    opts.progress.as_ref(),
+                    opts.override_stuck_part_breaker,
+                    PendingReplayKindFilter::NonLogOnly,
+                    &mut missed_copies,
+                )
+                .await
             {
                 if matches!(
                     err,
@@ -347,6 +354,13 @@ pub async fn execute_backup_pipeline_with_options(
                 }
             }
         }
+    }
+
+    // From here on this run only touches its own files. Neither does a LOG backup touch them.
+    if backup_kind != BackupKind::Log
+        && let Some(ref gate) = opts.log_gate
+    {
+        gate.open();
     }
 
     // 2. Dynamic DiskGuard check on an isolated per-DB staging directory (never shared across DBs in a batch, #89, #114)
